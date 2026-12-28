@@ -514,23 +514,28 @@ endif()
 if(HOVERDICT_BUILD_TESTS AND BUILD_TESTING)
     add_executable(hoverdict_tests
         tests/test_main.cpp
+        tests/test_net_mocks.cpp
+        tests/test_codebase_invariants.cpp
         tests/test_common.cpp
         tests/test_dict.cpp
         tests/test_ocr.cpp
-        tests/test_ocr_multilingual.cpp
-        tests/test_ai_highlight.cpp
-        tests/test_ai_runtime.cpp
-        tests/test_ollama.cpp
-        tests/test_smart_cloud.cpp
-        tests/test_input_audio.cpp
-        tests/test_ui_core.cpp
         tests/test_word_locator.cpp
-        tests/test_word_locator_multilingual.cpp
-        tests/test_caption.cpp
-        tests/test_caption_realtime.cpp
+        tests/test_input_audio.cpp
+        tests/test_tts_audio.cpp
+        tests/test_ui_core.cpp
+        tests/test_lookup_orchestrator.cpp
+        tests/test_ai_connectors.cpp
+        tests/test_ai_transport.cpp
+        tests/test_ai_pipeline.cpp
+        tests/test_ai_highlight.cpp
+        tests/test_ai_local_runtime.cpp
+        tests/test_caption_protocol.cpp
+        tests/test_caption_reconciler.cpp
+        tests/test_caption_format_vad.cpp
         tests/test_caption_context.cpp
         tests/test_caption_ui.cpp
-        tests/test_e2e_user_journey.cpp
+        tests/test_caption_realtime_ws.cpp
+        tests/test_caption_translation_pool.cpp
         $<$<BOOL:${WIN32}>:src/ocr/win/winrt_ocr.cpp>
     )
     target_link_libraries(hoverdict_tests PRIVATE hoverdict_core)

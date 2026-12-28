@@ -66,6 +66,7 @@ struct GeminiLiveServerEvent {
     bool isGoAway = false;
     bool turnComplete = false;
     bool generationComplete = false;
+    bool interrupted = false;
     bool inputFinished = false;
     bool outputFinished = false;
     bool voiceActivityStart = false;
@@ -114,7 +115,9 @@ std::string buildGeminiLiveTranslateSetupJson(const std::string& modelName,
                                               bool minimalSetup,
                                               const std::string& resumptionHandle = {},
                                               const std::string& promptHint = {},
-                                              const std::string& glossaryHint = {});
+                                              const std::string& glossaryHint = {},
+                                              const std::vector<std::string>& languageCodes = {});
+std::string sanitizeRealtimeGlossaryHint(const std::string& raw, size_t maxBytes = 960);
 std::string buildGeminiLiveAudioChunkJson(const int16_t* pcm16Mono16k, size_t sampleCount);
 std::string buildGeminiLiveAudioStreamEndJson();
 std::string buildGeminiLiveActivityStartJson();
@@ -182,6 +185,7 @@ private:
         std::string promptHint;
         bool isAudible = false;
         bool hasVoice = false;
+        bool isPreRoll = false;
     };
 
     struct WsConnState {
@@ -246,19 +250,24 @@ private:
     std::atomic<bool> manualVadActive_{ false };
     std::atomic<bool> oaiServerInSpeech_{ false };
     std::atomic<uint64_t> serverFinalSeq_{ 0 };
+    std::atomic<uint64_t> serverTrueFinalSeq_{ 0 };
     std::atomic<uint64_t> serverVadEndSeq_{ 0 };
     std::atomic<uint64_t> serverTranscriptRxSeq_{ 0 };
     std::atomic<uint64_t> serverRxSeq_{ 0 };
     std::atomic<uint32_t> manualEmptyTurnStreak_{ 0 };
     std::atomic<uint64_t> lastServerRxMs_{ 0 };
     std::atomic<uint64_t> openTurnLastTextChangeMs_{ 0 };
-    std::atomic<uint8_t> openTurnPunctState_{ 0 };
     std::atomic<uint64_t> promptHintSeq_{ 0 };
+    std::atomic<uint64_t> turnDiscardedSeq_{ 0 };
     std::atomic<bool> sawServerVadEvent_{ false };
     std::atomic<bool> serverInActivity_{ false };
     std::atomic<bool> hasVadEndAudioOffset_{ false };
+    std::atomic<bool> awaitingCommitVadEndOffset_{ false };
     std::atomic<uint64_t> lastVadEndAudioOffsetMs_{ 0 };
     std::atomic<uint64_t> sessionCumTokens_{ 0 }; // Cumulative per-turn tokens from server `usageMetadata`
+    std::atomic<uint64_t> totalAudioSentMs_{ 0 };
+    std::atomic<uint64_t> audioSentAtLastUsageMs_{ 0 };
+    std::atomic<uint64_t> preUsageAudioAnchorMs_{ 0 };
     std::atomic<uint64_t> openInterimEstTokens_{ 0 };
 
     mutable std::mutex metaMu_;
@@ -271,7 +280,6 @@ private:
     std::mutex audioMu_;
     std::vector<int16_t> chunkAccum_;
     std::deque<std::vector<int16_t>> preRoll_;
-    std::deque<std::vector<int16_t>> recentTurnTail_;
     bool streamAwake_ = false;
     uint32_t silentChunksSinceVoice_ = 0;
     uint32_t activeChunksSinceCommit_ = 0;
@@ -299,13 +307,12 @@ private:
     std::mutex parseMu_;
     uint64_t nextTurnId_ = 0; // Strictly monotonic across reconnects & rollovers
     uint64_t geminiTurnId_ = 0;
+    std::vector<std::string> uncommittedVadSpans_;
+    bool vadSpanClosed_ = false;
     std::string lastEmittedInterim_;
     std::string lastInterimLangCode_;
-    uint32_t interimStableFrames_ = 0;
-    bool hadInterimInOpenTurn_ = false;
-    bool manualTurnHadSpeech_ = false;
-    bool serverActivityEndPending_ = false;
-    uint64_t activityEndPendingMs_ = 0; // Deferred ACTIVITY_END watchdog (zero premature fake-sealing!)
+    bool manualTurnAccounted_ = false;
+    bool oaiHadOpenInterim_ = false;
 
     std::unordered_map<std::string, std::string> openaiItemDeltas_;
     std::unordered_map<std::string, uint64_t> openaiItemTurnIds_;

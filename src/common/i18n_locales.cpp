@@ -4,7 +4,6 @@ namespace hoverdict::i18n_detail {
 
 // Columns: Ja, Ko, Es, Fr, De, Ru, Ar, Pt, It
 static constexpr LocaleRow kLocaleTable[] = {
-    { StrId::Ok, { nullptr, "확인", nullptr, nullptr, nullptr, nullptr, "موافق", nullptr, nullptr } },
     { StrId::Cancel, { "キャンセル", "취소", "Cancelar", "Annuler", "Abbrechen", "Отмена", "إلغاء", "Cancelar", "Annulla" } },
     { StrId::SaveAndApply, { "保存して適用", "저장 및 적용", "Guardar y aplicar", "Enregistrer", "Speichern", "Сохранить", "حفظ وتطبيق", "Salvar e aplicar", "Salva e applica" } },
     { StrId::Close, { "閉じる", "닫기", "Cerrar", "Fermer", "Schließen", "Закрыть", "إغلاق", "Fechar", "Chiudi" } },

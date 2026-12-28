@@ -1,10 +1,12 @@
 #include "caption/caption_text_format.h"
+#include "ai/ai_chat_transport.h"
 #include "caption/caption_reconciler.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_translator.h"
 #include "common/utf8.h"
 
 #include <algorithm>
+#include <cstring>
 #include <unordered_set>
 #include <vector>
 
@@ -16,11 +18,20 @@ bool isAsciiAlnumCh(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
 
+bool isInlineIdentByte(unsigned char u) {
+    return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+           (u >= '0' && u <= '9') || u == '_' || u >= 0x80u;
+}
+
 bool hasMarkdownSyntax(const std::string& s) {
     for (size_t i = 0; i < s.size(); ++i) {
         const char c = s[i];
-        if (c == '`' || c == '[') return true;
-        if ((c == '*' || c == '_' || c == '~') && i + 1 < s.size() && s[i + 1] == c) return true;
+        if (c == '`' || c == '[' || c == '*') return true;
+        if ((c == '_' || c == '~') && i + 1 < s.size() && s[i + 1] == c) return true;
+        if (c == '-' && i + 1 < s.size() && s[i + 1] == ' ' &&
+            (i == 0 || s[i - 1] == '\n' || s[i - 1] == ' ' || s[i - 1] == '\t')) {
+            return true;
+        }
     }
     return false;
 }
@@ -29,7 +40,25 @@ std::string stripSafeInlineMarkdown(const std::string& in, bool streamingPartial
     std::string out;
     out.reserve(in.size());
     size_t i = 0;
+    bool atLineLead = true;
     while (i < in.size()) {
+        if (atLineLead) {
+            size_t ws = i;
+            while (ws < in.size() && (in[ws] == ' ' || in[ws] == '\t')) ++ws;
+            if (ws + 2 <= in.size() && in[ws] == '-' && in[ws + 1] == ' ') {
+                i = ws + 2;
+                while (i < in.size() && (in[i] == ' ' || in[i] == '\t')) ++i;
+                atLineLead = false;
+                continue;
+            }
+            atLineLead = false;
+        }
+        if (in[i] == '\n') {
+            out.push_back(in[i++]);
+            atLineLead = true;
+            continue;
+        }
+
         // Inline code: `code`
         if (in[i] == '`') {
             const size_t close = in.find('`', i + 1);
@@ -61,12 +90,10 @@ std::string stripSafeInlineMarkdown(const std::string& in, bool streamingPartial
             }
         }
 
-        // Doubled emphasis markers only: **bold**, __bold__, ~~strike~~
-        // (Avoids single `*` / `_` which corrupt snake_case identifiers and "C* algebra".)
+        // Doubled emphasis markers: **bold**, __bold__, ~~strike~~
         if ((in[i] == '*' || in[i] == '_' || in[i] == '~') &&
             i + 1 < in.size() && in[i + 1] == in[i]) {
             const char d = in[i];
-            // Never strip `__` inside an identifier like `foo__bar`.
             if (d == '_' && i > 0 && isAsciiAlnumCh(in[i - 1])) {
                 out.push_back(in[i++]);
                 continue;
@@ -88,10 +115,35 @@ std::string stripSafeInlineMarkdown(const std::string& in, bool streamingPartial
             }
         }
 
+        // CommonMark-safe single *italic* (closed pairs only; preserves `*ptr1 + deref*ptr2`, `2 * 3`, `C* algebra`)
+        if (in[i] == '*' && i + 1 < in.size() && in[i + 1] != '*' &&
+            in[i + 1] != ' ' && in[i + 1] != '\t' && in[i + 1] != '\r' && in[i + 1] != '\n' &&
+            (i == 0 || !isInlineIdentByte(static_cast<unsigned char>(in[i - 1])))) {
+            size_t close = i + 2;
+            size_t foundClose = std::string::npos;
+            while (close < in.size() && in[close] != '\n' && in[close] != '\r') {
+                if (in[close] == '*' && close + 1 < in.size() && in[close + 1] == '*') {
+                    close += 2;
+                    continue;
+                }
+                if (in[close] == '*' &&
+                    in[close - 1] != ' ' && in[close - 1] != '\t' && in[close - 1] != '*' &&
+                    (close + 1 >= in.size() || !isInlineIdentByte(static_cast<unsigned char>(in[close + 1])))) {
+                    foundClose = close;
+                    break;
+                }
+                ++close;
+            }
+            if (foundClose != std::string::npos) {
+                out.append(in, i + 1, foundClose - (i + 1));
+                i = foundClose + 1;
+                continue;
+            }
+        }
+
         out.push_back(in[i++]);
     }
 
-    // Suppress dangling single half-marker at end of streaming partial (`*`, `~`) only if preceded by space.
     if (streamingPartial && !out.empty() && (out.back() == '*' || out.back() == '~')) {
         if (out.size() == 1 || out[out.size() - 2] == ' ') {
             out.pop_back();
@@ -101,6 +153,59 @@ std::string stripSafeInlineMarkdown(const std::string& in, bool streamingPartial
 }
 
 } // namespace
+
+std::string stripWireProtocolArtifacts(const std::string& s) {
+    size_t lead = 0;
+    while (lead < s.size() && (s[lead] == ' ' || s[lead] == '\t')) ++lead;
+    if (lead + 3u < s.size() && (s[lead] == '*' || s[lead] == '-' || s[lead] == '+') &&
+        (s[lead + 1u] == ' ' || s[lead + 1u] == '\t')) {
+        size_t b = lead + 1u;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+        if (b + 1u < s.size() && s[b] == '*' && s[b + 1u] == '*') return {};
+    }
+    if (s.find("{}") == std::string::npos && s.find(':') == std::string::npos) return s;
+    auto isIdentAscii = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    auto matchOneSpk = [&](size_t pos, size_t& outEnd) -> bool {
+        if (pos + 4u >= s.size()) return false;
+        if ((s[pos] != 's' && s[pos] != 'S') ||
+            (s[pos + 1u] != 'p' && s[pos + 1u] != 'P') ||
+            (s[pos + 2u] != 'k' && s[pos + 2u] != 'K') ||
+            s[pos + 3u] != ':' || s[pos + 4u] < '0' || s[pos + 4u] > '9') {
+            return false;
+        }
+        size_t j = pos + 4u;
+        while (j < s.size() && j - (pos + 4u) < 3u && s[j] >= '0' && s[j] <= '9') ++j;
+        if (j < s.size() && s[j] >= '0' && s[j] <= '9') return false;
+        outEnd = j;
+        return true;
+    };
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '{' && i + 1u < s.size() && s[i + 1u] == '}') {
+            i += 2u;
+            while (i < s.size() && s[i] == ' ') ++i;
+            if (!out.empty() && out.back() != ' ' && i < s.size()) out.push_back(' ');
+            continue;
+        }
+        if (i == 0 || !isIdentAscii(s[i - 1u])) {
+            size_t endK = i, nextEnd = 0;
+            while (matchOneSpk(endK, nextEnd)) endK = nextEnd;
+            if (endK > i && (endK == s.size() || !isIdentAscii(s[endK]))) {
+                i = endK;
+                while (i < s.size() && s[i] == ' ') ++i;
+                if (!out.empty() && out.back() != ' ' && i < s.size()) out.push_back(' ');
+                continue;
+            }
+        }
+        out.push_back(s[i++]);
+    }
+    return trimAscii(out);
+}
 
 std::string normalizeCaptionRichText(const std::string& raw, bool streamingPartial) {
     if (raw.empty()) return {};
@@ -114,196 +219,13 @@ std::string normalizeCaptionRichText(const std::string& raw, bool streamingParti
     return stripSafeInlineMarkdown(raw, streamingPartial);
 }
 
-namespace {
-
-struct AsrTrapRule {
-    std::vector<uint32_t> misLowCps;
-    std::string canonical;
-    bool leftSpaced = false;
-    bool leftHangul = false;
-    bool rightSpaced = false;
-};
-
-bool isSpacedWordCp(uint32_t cp) {
-    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') || cp == '_') return true;
-    return cp >= 0x80u && isUnicodeLetterCp(cp) && !isCjkIdeographCp(cp) && !isKanaCp(cp) && !isHangulCp(cp);
+std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::string& /*glossary*/) {
+    return text;
 }
 
-} // namespace
-
-std::string applyGlossaryAsrTrapRepairs(const std::string& text, const std::string& glossary) {
-    if (text.empty() || glossary.size() < 7) return text;
-    const std::string gLow = toLowerAscii(glossary);
-    if (gLow.find("asr:") == std::string::npos && gLow.find("asr\xEF\xBC\x9A") == std::string::npos) return text;
-
-    std::vector<AsrTrapRule> rules;
-    for (size_t pos = 0; pos < glossary.size(); ) {
-        size_t sep = glossary.find(';', pos);
-        if (sep == std::string::npos) sep = glossary.size();
-        const std::string item = trimAscii(glossary.substr(pos, sep - pos));
-        pos = sep + 1;
-        const size_t eq = item.find('=');
-        const std::string lhs = (eq == std::string::npos) ? item : trimAscii(item.substr(0, eq));
-        const std::string rhs = (eq == std::string::npos || eq + 1 >= item.size()) ? std::string{} : trimAscii(item.substr(eq + 1));
-        size_t op = lhs.find('('), opLen = 1;
-        if (const size_t fw = lhs.find("\xEF\xBC\x88"); fw != std::string::npos && (op == std::string::npos || fw < op)) {
-            op = fw; opLen = 3;
-        }
-        if (op == std::string::npos) continue;
-        size_t cl = lhs.find(')', op + opLen);
-        if (const size_t fw = lhs.find("\xEF\xBC\x89", op + opLen); fw != std::string::npos && (cl == std::string::npos || fw < cl)) {
-            cl = fw;
-        }
-        if (cl == std::string::npos || cl <= op + opLen) continue;
-        const std::string canon = trimAscii(lhs.substr(0, op));
-        const std::string inside = trimAscii(lhs.substr(op + opLen, cl - (op + opLen)));
-        const size_t pLen = asciiStartsWithIgnoreCase(inside, "asr:") ? 4u
-            : ((inside.size() >= 6u && asciiStartsWithIgnoreCase(inside, "asr") && inside.compare(3, 3, "\xEF\xBC\x9A") == 0) ? 6u : 0u);
-        if (canon.empty() || pLen == 0) continue;
-
-        std::string vars;
-        for (size_t i = pLen; i < inside.size(); ) {
-            if (inside[i] == ',' || inside[i] == '|') { vars.push_back('/'); ++i; }
-            else if (i + 3 <= inside.size() && (inside.compare(i, 3, "\xEF\xBC\x8C") == 0 || inside.compare(i, 3, "\xE3\x80\x81") == 0)) {
-                vars.push_back('/'); i += 3;
-            } else vars.push_back(inside[i++]);
-        }
-        const ScriptCounts rSc = countScriptsUtf8(rhs), cSc = countScriptsUtf8(canon);
-        const std::string canonLow = toLowerUtf8(canon), rhsLow = toLowerUtf8(rhs);
-        for (size_t vp = 0; vp < vars.size(); ) {
-            size_t vs = vars.find('/', vp);
-            if (vs == std::string::npos) vs = vars.size();
-            const std::string mis = trimAscii(vars.substr(vp, vs - vp));
-            vp = vs + 1;
-            bool allAsc = true, hasLet = false;
-            std::vector<uint32_t> cps;
-            for (size_t mi = 0; mi < mis.size(); ) {
-                const uint32_t cp = decodeUtf8Codepoint(mis, mi);
-                if (cp >= 0x80u) allAsc = false;
-                if (isUnicodeLetterCp(cp)) hasLet = true;
-                cps.push_back(toLowerCodepoint(cp));
-            }
-            if (!hasLet || cps.size() < (allAsc ? 3u : 2u)) continue;
-            const std::string mLow = toLowerUtf8(mis);
-            if (mLow == canonLow || (!rhsLow.empty() && mLow == rhsLow)) continue;
-            if (canonLow.find(mLow) != std::string::npos || (!rhsLow.empty() && rhsLow.find(mLow) != std::string::npos)) continue;
-            const ScriptCounts mSc = countScriptsUtf8(mis);
-            if (cSc.cjk > 0 && cSc.cjk == cSc.total() && mSc.cjk > 0 && mSc.cjk == mSc.total() && mSc.cjk != cSc.cjk) continue;
-            if (!rhs.empty() && ((rSc.cjk && !cSc.cjk && mSc.cjk) || (rSc.kana && !cSc.kana && mSc.kana) ||
-                (rSc.hangul && !cSc.hangul && mSc.hangul) || (rSc.cyrillic && !cSc.cyrillic && mSc.cyrillic) ||
-                (rSc.arabic && !cSc.arabic && mSc.arabic))) continue;
-            const bool leftSp = isSpacedWordCp(cps.front());
-            const bool leftHg = isHangulCp(cps.front());
-            const bool rightSp = isSpacedWordCp(cps.back());
-            rules.push_back(AsrTrapRule{ std::move(cps), canon, leftSp, leftHg, rightSp });
-        }
-    }
-    if (rules.empty()) return text;
-    std::sort(rules.begin(), rules.end(), [](const AsrTrapRule& a, const AsrTrapRule& b) {
-        return a.misLowCps.size() > b.misLowCps.size();
-    });
-
-    std::string out = text;
-    struct Span { uint32_t raw, low; size_t b0, b1; };
-    for (const auto& r : rules) {
-        std::vector<Span> sp;
-        for (size_t i = 0; i < out.size(); ) {
-            const size_t b0 = i;
-            const uint32_t cp = decodeUtf8Codepoint(out, i);
-            sp.push_back(Span{ cp, toLowerCodepoint(cp), b0, i });
-        }
-        const size_t K = r.misLowCps.size();
-        if (sp.size() < K) continue;
-        std::string reb;
-        size_t curB = 0, idx = 0;
-        bool hitAny = false;
-        while (idx + K <= sp.size()) {
-            bool ok = true;
-            for (size_t k = 0; k < K; ++k) if (sp[idx + k].low != r.misLowCps[k]) { ok = false; break; }
-            const bool lOk = idx == 0 || ((!r.leftSpaced || !isSpacedWordCp(sp[idx - 1].raw)) &&
-                                          (!r.leftHangul || !isHangulCp(sp[idx - 1].raw)));
-            const bool rOk = (idx + K >= sp.size()) || !r.rightSpaced || !isSpacedWordCp(sp[idx + K].raw);
-            if (!ok || !lOk || !rOk) { ++idx; continue; }
-            if (!hitAny) { reb.reserve(out.size() + 16); hitAny = true; }
-            reb.append(out, curB, sp[idx].b0 - curB);
-            std::string rep = r.canonical;
-            if (!rep.empty() && rep[0] >= 'a' && rep[0] <= 'z' && sp[idx].raw >= 'A' && sp[idx].raw <= 'Z') {
-                rep[0] = static_cast<char>(rep[0] - 'a' + 'A');
-            }
-            reb += rep;
-            curB = sp[idx + K - 1].b1;
-            idx += K;
-        }
-        if (hitAny) { reb.append(out, curB, out.size() - curB); out = std::move(reb); }
-    }
-    return out;
-}
-
-std::string stabilizeFinalAgainstConvergedInterim(const std::string& settledInterim,
+std::string stabilizeFinalAgainstConvergedInterim(const std::string& /*settledInterim*/,
                                                   const std::string& finalText,
-                                                  uint32_t interimFrames) {
-    if (settledInterim.empty() || finalText.empty() || interimFrames < 4u) return finalText;
-
-    const ScriptCounts iSc = countScriptsUtf8(settledInterim);
-    const ScriptCounts fSc = countScriptsUtf8(finalText);
-
-    // 1) Guard against pure-CJK converged speech being hallucinatory-translated into Latin on FINAL.
-    if (iSc.cjk >= 6u && iSc.cjk * 3u >= iSc.total() * 2u && fSc.cjk == 0u && fSc.latin >= 10u) {
-        return sanitizeCaptionTranscript(settledInterim, /*streamingPartial=*/false);
-    }
-
-    // 2) Guard against anchored interior CJK syllable collapse on multi-sentence turns
-    //    (e.g. 18 frames of "我来西班牙 26 年了" collapsing to "我来西卖26年了", or "一把钥匙。它是一种" -> "一把药。它是一种").
-    if (interimFrames < 5u || iSc.cjk < 8u || fSc.cjk < 7u) return finalText;
-
-    struct NonSpaceCp { uint32_t cp; size_t b0, b1; };
-    auto extractNonSpace = [](const std::string& s) {
-        std::vector<NonSpaceCp> out;
-        for (size_t i = 0; i < s.size(); ) {
-            const size_t b0 = i;
-            const uint32_t cp = decodeUtf8Codepoint(s, i);
-            if (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n') continue;
-            out.push_back(NonSpaceCp{ cp, b0, i });
-        }
-        return out;
-    };
-    const auto iTok = extractNonSpace(settledInterim);
-    const auto fTok = extractNonSpace(finalText);
-    if (iTok.size() <= fTok.size() || fTok.size() < 7u) return finalText;
-
-    size_t pref = 0;
-    const size_t maxPref = std::min(iTok.size(), fTok.size());
-    while (pref < maxPref && iTok[pref].cp == fTok[pref].cp) ++pref;
-    if (pref < 2u || pref + 5u > fTok.size() || pref + 6u > iTok.size()) return finalText;
-
-    for (size_t fGap = 1u; fGap <= 2u && pref + fGap + 4u <= fTok.size(); ++fGap) {
-        bool fAllCjk = true;
-        for (size_t k = 0; k < fGap; ++k) {
-            if (!isCjkIdeographCp(fTok[pref + k].cp)) { fAllCjk = false; break; }
-        }
-        if (!fAllCjk) break;
-
-        for (size_t iGap = fGap + 1u; iGap <= 3u && pref + iGap + 4u <= iTok.size(); ++iGap) {
-            bool iAllCjk = true;
-            for (size_t k = 0; k < iGap; ++k) {
-                if (!isCjkIdeographCp(iTok[pref + k].cp)) { iAllCjk = false; break; }
-            }
-            if (!iAllCjk) continue;
-
-            bool rightAnchorOk = true;
-            for (size_t a = 0; a < 4u; ++a) {
-                if (iTok[pref + iGap + a].cp != fTok[pref + fGap + a].cp) { rightAnchorOk = false; break; }
-            }
-            if (rightAnchorOk) {
-                std::string patched;
-                patched.reserve(finalText.size() + 8u);
-                patched.append(finalText, 0, fTok[pref].b0);
-                patched.append(settledInterim, iTok[pref].b0, iTok[pref + iGap - 1u].b1 - iTok[pref].b0);
-                patched.append(finalText, fTok[pref + fGap - 1u].b1, finalText.size() - fTok[pref + fGap - 1u].b1);
-                return patched;
-            }
-        }
-    }
+                                                  uint32_t /*interimFrames*/) {
     return finalText;
 }
 
@@ -314,7 +236,7 @@ std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, cons
         "Rules:\n"
         "1. If <speech> ITSELF is already completely in " + destLang + ": set \"same_lang\": true, \"merge_prev\": false, \"lines\": [].\n"
         "2. Set \"merge_prev\": true ONLY when <prev> ends mid-clause AND <speech>'s opening directly completes that exact clause (put combined <prev>+completing clause in lines[0].\"o\" and full translation in lines[0].\"t\"; later units in lines[1..]). Otherwise \"merge_prev\": false and NEVER repeat <prev>.\n"
-        "3. Judge line breaks purely from content, grammar, and meaning (fast or jump-cut edited speech often lacks pauses or ASR punctuation between sentences): retrospectively split <speech> into concise readable subtitle lines (1 sentence or self-contained clause per line) wherever subsequent words confirm a clear breakpoint, without splitting mid-clause or at uncertain boundaries. Keep \"o\" verbatim in source language; write natural pure " + destLang + " in \"t\". Fix obvious ASR homophones using <scene>; never invent content from <scene> not spoken in <speech>. Plain text only (no Markdown/LaTeX).\n"
+        "3. Split <speech> retrospectively ONLY at complete semantic sentence or independent-clause boundaries once trailing words confirm the boundary is grammatically complete (1 self-contained sentence or independent clause per line; never split mid-clause, inside subordinate/modifier clauses, or at uncertain boundaries). Keep \"o\" strictly as the exact verbatim source slice from <speech> so it aligns with ASR; apply <scene> domain/homophone inference in \"t\" (natural pure " + destLang + ", never inventing unspoken content). Plain text only (no Markdown/LaTeX).\n"
         "Examples:\n"
         "- <speech>First point is clear now let's check the data</speech> -> {\"same_lang\":false,\"merge_prev\":false,\"lines\":[{\"o\":\"First point is clear\",\"t\":\"<" + destLang + " 1>\"},{\"o\":\"now let's check the data\",\"t\":\"<" + destLang + " 2>\"}]}\n"
         "- <prev>Because the cache</prev> + <speech>was cold, latency spiked.</speech> -> {\"same_lang\":false,\"merge_prev\":true,\"lines\":[{\"o\":\"Because the cache was cold, latency spiked.\",\"t\":\"<merged " + destLang + ">\"}]}";
@@ -325,30 +247,28 @@ std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, cons
 std::string buildGeminiLiveDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
     std::string prompt = "Live simultaneous subtitle segmenter and translator to " + destLang + ".\n"
         "Input: optional <ctx>, optional <prev> (immediately preceding line, possibly cut mid-clause), optional Previous speech / Already on screen (temporary draft of the current unsplit row), and Current speech.\n"
-        "Judge segmentation and completeness purely from the content, grammar, and meaning of Current speech (fast or jump-cut edited speech often lacks pauses or ASR punctuation between sentences).\n"
         "1) \"merge_prev\": true ONLY when <prev> ended mid-clause AND Current speech's opening directly completes that clause (put FULL merged <prev>+completing clause as completed[0] with FULL " + destLang + " translation). Otherwise false and NEVER repeat <prev>.\n"
         "2) Retrospective split (scan ALL of Current speech left-to-right FIRST, even inside text already covered by Already on screen):\n"
-        "   - Split at EVERY boundary where a sentence, speaker turn, or self-contained clause is syntactically/semantically complete AND subsequent words in Current speech already begin the next thought with enough context that the breakpoint is certain and will never need to be undone (1 concise sentence/thought per completed item; never lump multiple completed sentences into one completed item or into live_t).\n"
-        "   - Put every confirmed leading unit into \"completed\" ({o: exact verbatim source, t: natural " + destLang + " or \"\" if already " + destLang + "}), and set live_op/live_t for ONLY the final trailing thought after the last confirmed breakpoint (\"replace\"=trailing translation; \"already_target_lang\"=trailing speech already " + destLang + "; \"keep\"=empty tail when completed covers a merged <prev>+Current unit).\n"
-        "   - Hold off splitting a boundary if it is still grammatically ambiguous or mid-clause.\n"
-        "3) No confirmed internal breakpoint yet (Current speech is still one single subtitle thought, completed is empty & !merge_prev): set live_op/live_t to \"append\" (ONLY new suffix after Already on screen when accurate and still one single thought), \"replace\" (full translation; keep Already on screen's opening wording if accurate), \"keep\" (unchanged), or \"already_target_lang\".\n"
-        "4) Natural pure " + destLang + " (omit trailing period on unfinished fragments; punctuate completed thoughts naturally). Fix obvious ASR homophones using <scene>; never echo or invent content from <ctx>/<scene> not grounded in Current speech. Plain text only.";
+        "   - Split ONLY at complete semantic sentence or independent-clause boundaries where trailing words in Current speech already begin the next independent thought so the breakpoint is certain (1 complete sentence or independent clause per completed item; never split inside subordinate/modifier clauses that invert target-language word order, and never lump multiple independent sentences together).\n"
+        "   - Keep each completed item's \"o\" strictly as the exact verbatim source slice from Current speech (never rewrite or paraphrase \"o\"), put natural " + destLang + " in \"t\" (or \"\" if already " + destLang + "), and set live_op/live_t for ONLY the trailing thought after the last confirmed breakpoint (\"replace\"=trailing translation; \"already_target_lang\"=trailing speech already " + destLang + "; \"keep\"=empty tail).\n"
+        "   - Hold off splitting if a boundary is still grammatically incomplete or mid-clause.\n"
+        "3) No confirmed internal breakpoint yet (Current speech is still one single subtitle thought, completed is empty & !merge_prev): set live_op/live_t to \"append\" (ONLY new suffix after Already on screen when accurate), \"replace\" (full translation; preserve Already on screen's opening wording if accurate), \"keep\" (unchanged), or \"already_target_lang\".\n"
+        "4) Write natural pure " + destLang + " in \"t\"/\"live_t\" (omit trailing period on unfinished fragments; punctuate completed thoughts naturally). Apply <scene> and <ctx> domain/homophone inference in \"t\"/\"live_t\" to resolve noisy ASR mishearings without inventing unspoken content. Plain text only.";
     if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
     return prompt;
 }
 
 std::string buildGeminiHeliumDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
     std::string prompt = "Live subtitle segmenter & translator to " + destLang + ". Output ONLY tagged lines (no markdown, no JSON, no extra text):\n"
-        "Judge segmentation and completeness purely from the content, grammar, and meaning of Current speech (fast or jump-cut edited speech often lacks pauses or ASR punctuation between sentences).\n"
         "Optional line 1: P (ONLY if <prev> was cut mid-clause AND Current speech's opening directly completes that exact clause; first O:/T: MUST cover ALL of <prev>+completing clause; omit P otherwise and NEVER repeat <prev>).\n"
         "1) Retrospective split (scan ALL of Current speech left-to-right FIRST, even inside text already covered by Already on screen):\n"
-        "   - Split at EVERY boundary where a sentence, speaker turn, or self-contained clause is syntactically/semantically complete AND subsequent words in Current speech already begin the next thought with enough context that the breakpoint is certain and will never need to be undone (1 concise sentence/thought per O:/T:; never lump multiple completed sentences into one O: or into R:).\n"
-        "   - Output repeating O:<exact verbatim source slice> + T:<natural " + destLang + " translation, or S if already " + destLang + "> pairs for every confirmed leading unit, followed by R:<translation of ONLY the final trailing thought after the last confirmed breakpoint> (or R:S).\n"
-        "   - Hold off splitting a boundary if it is still grammatically ambiguous or mid-clause (wait until trailing words make it certain).\n"
+        "   - Split ONLY at complete semantic sentence or independent-clause boundaries where trailing words in Current speech already begin the next independent thought so the breakpoint is certain (1 complete sentence or independent clause per O:/T:; never split inside subordinate/modifier clauses that invert target-language word order, and never let A:/R: accumulate multiple independent sentences).\n"
+        "   - Output repeating O:<exact verbatim source slice from Current speech> + T:<natural " + destLang + " translation, or S if already " + destLang + "> pairs for every confirmed leading unit, followed by R:<translation of ONLY the trailing thought after the last confirmed breakpoint> (or R:S).\n"
+        "   - Hold off splitting if a boundary is still grammatically ambiguous or mid-clause.\n"
         "2) No confirmed internal breakpoint yet (Current speech is still one single subtitle thought):\n"
-        "   - If P applies and <prev>+Current speech is one unit: P then O:<merged source> + T:<merged translation>.\n"
-        "   - Otherwise output ONE line: A:<exact new suffix after Already-on-screen> (ONLY when Current speech remains one single subtitle thought and Already on screen accurately translates Previous speech), R:<full translation of Current speech; keep Already on screen's opening wording verbatim if accurate and still one single thought>, K (Already on screen already covers Current speech), or S (already " + destLang + ").\n"
-        "Keep O: verbatim (preserve stutters/wording); write pure natural " + destLang + " in T:/A:/R: (omit trailing period on unfinished fragments; punctuate completed thoughts naturally); fix obvious ASR homophones using <scene>; never echo or invent names/content from <ctx>/<scene> not grounded in Current speech.";
+        "   - If P applies and <prev>+Current speech is one unit: P then O:<merged verbatim source> + T:<merged translation>.\n"
+        "   - Otherwise output ONE line: A:<exact new suffix after Already on screen> (ONLY when Current speech remains one single thought and Already on screen accurately translates Previous speech), R:<full translation of Current speech; keep Already on screen's opening wording verbatim if accurate>, K (Already on screen already covers Current speech), or S (already " + destLang + ").\n"
+        "Keep O: strictly as the verbatim source slice from Current speech (preserve exact ASR wording so O: aligns cleanly); apply <scene> and <ctx> domain/homophone inference in T:/A:/R: (natural pure " + destLang + ", omit trailing period on unfinished fragments, never invent unspoken content).";
     if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
     return prompt;
 }
@@ -360,7 +280,7 @@ std::string buildFastCaptionTranslateSystemPrompt(const std::string& destLang,
         "- Translate ONLY <text> faithfully; never repeat or extrapolate from <ctx>/<scene>.\n"
         "- Judge completeness purely from content: omit a trailing period if <text> ends mid-sentence; punctuate naturally when syntactically complete.\n"
         "- If <draft> is given: keep its opening verbatim and smoothly append new words; revise only if meaning changed.\n"
-        "- Fix obvious ASR homophones using <scene>/<ctx> when confident. Plain text only (no Markdown/LaTeX).";
+        "- Apply <scene>/<ctx> domain and homophone inference in the translation rather than translating literal ASR mishearings. Plain text only (no Markdown/LaTeX).";
     if (!allowSameSentinel) {
         prompt += "\n- Always translate into " + destLang + ". Output ONLY the translation.";
     } else {
@@ -413,11 +333,22 @@ bool isUnrelatedTurnRewrite(const std::string& priorText, const std::string& can
     if (oldNorm.find(newNorm) != std::string::npos && newCps.size() * 2u >= oldCps.size()) return false;
 
     const size_t minLen = std::min(oldCps.size(), newCps.size());
-    if (minLen < 4u) return oldCps.size() >= 8u && newCps.size() < 4u;
+    const size_t maxLen = std::max(oldCps.size(), newCps.size());
+    auto has60PctLcs = [&]() -> bool {
+        if (maxLen == 0 || maxLen > 20u) return false;
+        size_t dp[21]{};
+        for (size_t ai = 0; ai < oldCps.size(); ++ai) {
+            size_t prevDiag = 0;
+            for (size_t bi = 1; bi <= newCps.size(); ++bi) {
+                const size_t tmp = dp[bi];
+                dp[bi] = (oldCps[ai] == newCps[bi - 1]) ? (prevDiag + 1u) : std::max(dp[bi], dp[bi - 1]);
+                prevDiag = tmp;
+            }
+        }
+        return dp[newCps.size()] * 5u >= maxLen * 3u;
+    };
     if (minLen < 6u) {
-        size_t head = 0;
-        while (head < minLen && oldCps[head] == newCps[head]) ++head;
-        return head * 2u < minLen;
+        return !has60PctLcs();
     }
 
     const bool cjk = isUnspacedCjkUtf8(priorText) || isUnspacedCjkUtf8(candidateText);
@@ -438,7 +369,8 @@ bool isUnrelatedTurnRewrite(const std::string& priorText, const std::string& can
     for (size_t i = 0; i < oldTotal; ++i) {
         if (newGrams.find(hashN(oldCps, i)) != newGrams.end()) ++oldHits;
     }
-    return oldHits * 100u < oldTotal * 35u;
+    if (oldHits * 100u >= oldTotal * 35u) return false;
+    return !has60PctLcs();
 }
 
 namespace {
@@ -466,6 +398,28 @@ bool isTerminalSentencePunctCp(uint32_t cp) {
     return cp == '.' || cp == '?' || cp == '!' ||
            cp == 0x3002u || cp == 0xFF1Fu || cp == 0xFF01u ||
            cp == 0x061Fu || cp == 0x06D4u || cp == 0x0964u;
+}
+
+bool isPostSpaceClosingPunctCp(uint32_t cp,
+                               bool sawTerminalPunct,
+                               bool doubleQuoteOdd,
+                               bool singleQuoteOdd) {
+    if (isTerminalSentencePunctCp(cp)) {
+        return !(cp == '.' && sawTerminalPunct);
+    }
+    if (cp == ',' || cp == ';' || cp == ':' ||
+        cp == 0xFF0Cu || cp == 0x3001u || cp == 0xFF1Bu || cp == 0xFF1Au) {
+        return true;
+    }
+    if (cp == ')' || cp == ']' ||
+        cp == 0x201Du || cp == 0x2019u || cp == 0x00BBu ||
+        cp == 0x300Du || cp == 0x300Fu || cp == 0xFF09u ||
+        cp == 0x3011u || cp == 0x300Bu) {
+        return true;
+    }
+    if (cp == '"' && doubleQuoteOdd) return true;
+    if (cp == '\'' && singleQuoteOdd) return true;
+    return false;
 }
 
 } // namespace
@@ -533,12 +487,13 @@ size_t findUncommittedTurnTailByteOffset(const std::string& fullText,
             if (!matchedAnchor && !uncommittedTailHint.empty()) {
                 const std::string tailNorm = normalizeCaptionCompareKey(uncommittedTailHint);
                 const auto tPos = buildCpByteOffsets(tailNorm);
-                if (tPos.size() >= 6u) {
+                if (tPos.size() >= 3u) {
                     const size_t fullHead = std::min<size_t>(16u, tPos.size());
-                    for (size_t hc : { fullHead, size_t{ 10u }, size_t{ 7u } }) {
-                        if (matchedAnchor || hc < 6u || hc > tPos.size()) continue;
+                    for (size_t hc : { fullHead, size_t{ 10u }, size_t{ 7u }, size_t{ 5u }, size_t{ 4u }, size_t{ 3u } }) {
+                        if (matchedAnchor || hc < 3u || hc > tPos.size()) continue;
                         const std::string head = (hc < tPos.size()) ? tailNorm.substr(0, tPos[hc]) : tailNorm;
-                        const size_t lim = (hc >= 12u) ? static_cast<size_t>(-1) : driftLim;
+                        const size_t lim = (hc >= 12u) ? std::max<size_t>(48u, driftLim)
+                            : ((hc >= 6u) ? driftLim : std::min<size_t>(driftLim, 10u));
                         matchedAnchor = findClosest(head, false, false, committedNormCps, lim, targetCps);
                     }
                 }
@@ -598,7 +553,6 @@ size_t findUncommittedTurnTailByteOffset(const std::string& fullText,
         }
     }
 
-    // On raw-count fallback (unmatched anchor), never slice mid-word, mid-contraction, mid-hyphen, or mid-decimal.
     if (!matchedAnchor && lastWordCp != 0 && !isCjkIdeographCp(lastWordCp) && !isKanaCp(lastWordCp)) {
         while (i < fullText.size()) {
             size_t probe = i;
@@ -621,7 +575,6 @@ size_t findUncommittedTurnTailByteOffset(const std::string& fullText,
         }
     }
 
-    // Advance past trailing punctuation/closing quotes glued to the committed line, then whitespace.
     bool sawSpace = false, sawTerminalPunct = isTerminalSentencePunctCp(prevRawCp);
     while (i < fullText.size()) {
         size_t probe = i;
@@ -631,7 +584,7 @@ size_t findUncommittedTurnTailByteOffset(const std::string& fullText,
             i = probe;
             continue;
         }
-        if (sawSpace) break;
+        if (sawSpace && !isPostSpaceClosingPunctCp(cp, sawTerminalPunct, doubleQuoteOdd, singleQuoteOdd)) break;
         const bool isOpeningAsciiDoubleQuote = (cp == '"' && !doubleQuoteOdd && sawTerminalPunct);
         const bool isOpeningAsciiSingleQuote = (cp == '\'' && !singleQuoteOdd && sawTerminalPunct);
         const bool isWordOrOpen =
@@ -702,6 +655,154 @@ size_t advanceCommittedTurnCursor(const std::string& fullText,
         }
     }
     return std::min(expectedEndCps, fullTotalCps);
+}
+
+std::string stripAdjacentTurnBoundaryEcho(const std::string& prevOrig,
+                                          bool prevClosed,
+                                          const std::string& cleanFull) {
+    if (prevOrig.empty() || cleanFull.empty()) return cleanFull;
+    const std::string nPrev = normalizeCaptionCompareKey(prevOrig);
+    const std::string nCur = normalizeCaptionCompareKey(cleanFull);
+    if (nPrev.empty() || nCur.empty()) return cleanFull;
+
+    std::vector<uint32_t> pCps, cCps;
+    for (size_t i = 0; i < nPrev.size(); ) pCps.push_back(decodeUtf8Codepoint(nPrev, i));
+    for (size_t i = 0; i < nCur.size(); ) cCps.push_back(decodeUtf8Codepoint(nCur, i));
+    if (pCps.empty() || cCps.empty()) return cleanFull;
+
+    if (pCps.size() >= 2u && cCps.size() >= pCps.size() &&
+        std::equal(pCps.begin(), pCps.end(), cCps.begin())) {
+        if (cCps.size() == pCps.size()) return {};
+        return sliceUncommittedTurnTail(cleanFull, pCps.size(), buildCommittedTurnAnchor({ { prevOrig, {} } }));
+    }
+
+    const auto curParts = splitCaptionSentences(cleanFull);
+    if (curParts.size() >= 2u) {
+        size_t lastClausePos = 0;
+        for (size_t i = 0; i < prevOrig.size(); ) {
+            const size_t cpStart = i;
+            const uint32_t cp = decodeUtf8Codepoint(prevOrig, i);
+            const bool inlineAsciiDot = (cp == '.' && cpStart > 0 && i < prevOrig.size() &&
+                                         isAsciiAlnumCh(prevOrig[cpStart - 1u]) && isAsciiAlnumCh(prevOrig[i]));
+            if (!inlineAsciiDot &&
+                (cp == ',' || cp == ';' || cp == ':' || cp == 0xFF0Cu || cp == 0x3001u || cp == 0xFF1Bu || cp == 0xFF1Au ||
+                 isTerminalSentencePunctCp(cp))) {
+                std::string after = trimAscii(prevOrig.substr(i));
+                if (!normalizeCaptionCompareKey(after).empty()) lastClausePos = i;
+            }
+        }
+        const std::string prevTailClause = trimAscii(prevOrig.substr(lastClausePos));
+        const size_t prevClauseCps = countUtf8Codepoints(normalizeCaptionCompareKey(prevTailClause));
+        const std::string p0Norm = normalizeCaptionCompareKey(curParts[0]);
+        const size_t p0Cps = countUtf8Codepoints(p0Norm);
+        const bool exactShortSuffix = (p0Cps >= 1u && p0Cps <= 3u && nPrev.size() >= p0Norm.size() &&
+                                       nPrev.compare(nPrev.size() - p0Norm.size(), p0Norm.size(), p0Norm) == 0);
+        const bool echoClauseMatch = (prevClauseCps >= 3u && p0Cps >= 3u && p0Cps <= prevClauseCps + 3u &&
+                                      !isUnrelatedTurnRewrite(prevTailClause, curParts[0]) &&
+                                      !isUnrelatedTurnRewrite(curParts[0], prevTailClause));
+        if (p0Cps >= 1u && (exactShortSuffix || echoClauseMatch)) {
+            const std::string tail = sliceUncommittedTurnTail(cleanFull, p0Cps);
+            if (!tail.empty()) return tail;
+        }
+    }
+
+    const bool unspaced = isUnspacedCjkUtf8(prevOrig) || isUnspacedCjkUtf8(cleanFull);
+    const size_t maxK = std::min(pCps.size(), cCps.size());
+    for (size_t k = maxK; k >= 1u; --k) {
+        if (!std::equal(pCps.end() - static_cast<std::ptrdiff_t>(k), pCps.end(), cCps.begin())) continue;
+        if (unspaced) {
+            if (k < 2u) break;
+            if (k == cCps.size()) return {};
+            return sliceUncommittedTurnTail(cleanFull, k);
+        }
+        // Spaced script: require clean word boundaries on both sides, and only strip short 1-word overlaps
+        // when the preceding turn ended mid-phrase (`!prevClosed`, e.g. "...Set the" + "The tone").
+        if (prevClosed && k < 6u) break;
+        const size_t prevCut = (k == pCps.size()) ? 0u : findUncommittedTurnTailByteOffset(prevOrig, pCps.size() - k);
+        if (prevCut > 0 && static_cast<unsigned char>(prevOrig[prevCut - 1]) > 0x20u) {
+            size_t probe = prevCut - 1;
+            while (probe > 0 && (static_cast<unsigned char>(prevOrig[probe]) & 0xC0u) == 0x80u) --probe;
+            if (isWordCharCp(decodeUtf8Codepoint(prevOrig, probe))) continue;
+        }
+        size_t rawEnd = 0, seen = 0;
+        while (rawEnd < cleanFull.size() && seen < k) {
+            if (isWordCharCp(decodeUtf8Codepoint(cleanFull, rawEnd))) ++seen;
+        }
+        if (rawEnd < cleanFull.size()) {
+            size_t peek = rawEnd;
+            if (isWordCharCp(decodeUtf8Codepoint(cleanFull, peek))) continue;
+        }
+        if (k == cCps.size()) return {};
+        return sliceUncommittedTurnTail(cleanFull, k);
+    }
+    return cleanFull;
+}
+
+bool isSameLanguageCaptionSentinel(const std::string& raw) {
+    const std::string lo = toLowerAscii(trimAscii(raw));
+    return lo == "[same]" || lo == "[same_lang]" || lo == "[no_translation]";
+}
+
+namespace {
+
+void stripXmlBlock(std::string& s, const char* openTag, const char* closeTag) {
+    if (s.find('<') == std::string::npos) return;
+    const size_t openLen = std::strlen(openTag);
+    const size_t closeLen = std::strlen(closeTag);
+    while (true) {
+        const std::string lo = toLowerAscii(s);
+        const size_t p = lo.find(openTag);
+        if (p == std::string::npos) break;
+        const size_t q = lo.find(closeTag, p + openLen);
+        if (q != std::string::npos) s.erase(p, (q + closeLen) - p);
+        else s.erase(p, openLen);
+    }
+}
+
+} // namespace
+
+std::string cleanTranslatedCaptionOutput(std::string raw, bool streamingPartial) {
+    raw = ai_detail::stripThinkBlocks(std::move(raw));
+    if (isSameLanguageCaptionSentinel(raw)) return {};
+    stripXmlBlock(raw, "<scene>", "</scene>");
+    stripXmlBlock(raw, "<ctx>", "</ctx>");
+    stripXmlBlock(raw, "<draft>", "</draft>");
+    raw = trimAscii(raw);
+    if (isSameLanguageCaptionSentinel(raw)) return {};
+    if (asciiStartsWithIgnoreCase(raw, "<text")) {
+        const size_t gt = raw.find('>');
+        if (gt != std::string::npos && gt <= 32 && (gt == 5 || raw[5] == ' ')) {
+            raw = trimAscii(raw.substr(gt + 1));
+        } else if (streamingPartial && raw.size() <= 32 && (raw.size() == 5 || raw[5] == ' ')) {
+            return {};
+        }
+    } else if (streamingPartial && !raw.empty() && raw.front() == '<' && raw.size() < 7) {
+        const std::string lowHead = toLowerAscii(raw);
+        for (const char* tag : { "<text", "<ctx>", "<scene>", "<draft>" }) {
+            if (std::strncmp(tag, lowHead.c_str(), lowHead.size()) == 0) return {};
+        }
+    }
+    if (raw.size() >= 7 && asciiStartsWithIgnoreCase(raw.substr(raw.size() - 7), "</text>")) {
+        raw = trimAscii(raw.substr(0, raw.size() - 7));
+    } else if (streamingPartial && !raw.empty()) {
+        static constexpr const char* kCloseTag = "</text>";
+        for (size_t k = std::min<size_t>(6, raw.size()); k >= 1; --k) {
+            if (std::strncmp(kCloseTag, toLowerAscii(raw.substr(raw.size() - k)).c_str(), k) == 0) {
+                raw = trimAscii(raw.substr(0, raw.size() - k));
+                break;
+            }
+        }
+    }
+    if (isSameLanguageCaptionSentinel(raw)) return {};
+    raw = sanitizeCaptionTranscript(std::move(raw), streamingPartial, /*isTranslation=*/true);
+    if (asciiStartsWithIgnoreCase(raw, "t:")) raw = trimAscii(raw.substr(2));
+    else if (asciiStartsWithIgnoreCase(raw, "translation:")) raw = trimAscii(raw.substr(12));
+    if (raw.size() >= 2 &&
+        ((raw.front() == '"' && raw.back() == '"') || (raw.front() == '\'' && raw.back() == '\''))) {
+        raw = trimAscii(raw.substr(1, raw.size() - 2));
+    }
+    if (isSameLanguageCaptionSentinel(raw)) return {};
+    return raw;
 }
 
 } // namespace hoverdict

@@ -469,7 +469,7 @@ void CaptionContextAccumulator::workerLoop() {
         req.cancelFlag = cancel.get();
         req.schema = useHeliumJson ? ai_detail::AiJsonSchemaKind::GenericJson : ai_detail::AiJsonSchemaKind::None;
         req.allowLocalTransientRetry = false;
-        req.preferLowThinking = !isLocal && !isHeliumCtx;
+        req.preferLowThinking = false;
         req.allowHedge = false;
         if (hasScreenshot) { req.jpegImage = &jpeg; req.imageDetail = (isLocal || isHeliumCtx) ? "low" : "medium"; }
         buildCaptionContextReasonerPrompts(cfg.targetLanguage, hardWipePrior ? CaptionSessionContext{} : prevCtx,
@@ -495,7 +495,7 @@ void CaptionContextAccumulator::workerLoop() {
             if (parsedOk) {
                 if (reason == RefreshReason::VisualWarmup || hasScreenshot) visualWarmupAttempted_ = true;
                 parsed.speechGrounded = !recentDialogue.empty();
-                CaptionSessionContext merged = mergeCaptionContextTurn(ctx_, parsed, hasScreenshot, hardWipePrior);
+                CaptionSessionContext merged = mergeCaptionContextTurn(ctx_, parsed, hasScreenshot, hardWipePrior, recentDialogue);
                 merged.revision = ctx_.revision + 1;
                 merged.updatedAtMs = nowDone;
                 ctx_ = merged;

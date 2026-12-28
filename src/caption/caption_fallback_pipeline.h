@@ -96,6 +96,9 @@ public:
                       bool isLocalEndpoint = false,
                       bool forceImmediate = false);
 
+    uint64_t nextPendingDueMs() const;
+    std::vector<uint64_t> collectDueSegments(uint64_t nowMs) const;
+
     void erase(uint64_t segId) { stateBySeg_.erase(segId); }
     void clear() { stateBySeg_.clear(); }
     size_t trackedCount() const { return stateBySeg_.size(); }
@@ -105,8 +108,11 @@ private:
         uint64_t firstSeenMs = 0;
         uint64_t lastSubmitMs = 0;
         std::string lastText;
+        std::string pendingText;
+        bool isLocal = false;
     };
 
+    static uint64_t computeSegDueMs(const SegState& st);
     std::unordered_map<uint64_t, SegState> stateBySeg_;
 };
 
@@ -124,6 +130,7 @@ public:
 
     struct SessionContextSnapshot {
         uint64_t gen = 0;
+        uint64_t clearEpoch = 0;
         bool active = false;
         CaptionDisplayMode displayMode = CaptionDisplayMode::Bilingual;
         AppConfig cfg;
@@ -166,6 +173,7 @@ public:
     void shutdownWorkers();
 
     bool hasActiveWork() const;
+    bool isCurrentCallbackCancelled(uint64_t expectedClearEpoch = 0) const;
 
     static bool coalesceQueuedAudioChunk(SpeechAudioChunk& tail,
                                          SpeechAudioChunk&& incoming,
@@ -175,8 +183,11 @@ private:
     struct QueuedAudioChunk {
         SpeechAudioChunk chunk;
         uint64_t gen = 0;
+        uint64_t epoch = 0;
     };
 
+    void rotateQueueEpochLocked();
+    bool isChunkEpochCurrent(uint64_t gen, uint64_t epoch) const;
     void ensureWorkersStartedLocked();
     bool peerOwnsLatestTurnLocked(size_t selfIdx) const;
     void workerLoop(size_t workerIdx);
@@ -195,6 +206,8 @@ private:
     std::condition_variable idleCv_;
     std::deque<QueuedAudioChunk> chunkQueue_;
     uint64_t activeQueueGen_ = 0;
+    uint64_t queueEpoch_ = 1;
+    std::shared_ptr<std::atomic<bool>> decodeCancel_;
     bool workerExit_ = false;
     size_t busyWorkers_ = 0;
     uint64_t workerOwnedSegId_[2]{ 0, 0 };

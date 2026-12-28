@@ -551,17 +551,40 @@ void CaptionWindow::renderFrame(bool isRetry) {
                     drawnViaBitmap = true;
                 };
 
-                // Fast path 1: reuse persistent ActiveLineSurface for actively typing lines (zero per-char RT allocation)
-                // and for just-settled lines that already match the active slot.
-                auto& activeSlot = activeLineSurfs_[rl.isTranslation ? 1u : 0u];
-                const bool activeMatches =
-                    activeSlot.bitmap && activeSlot.parentRt == rt &&
-                    activeSlot.key == lineKey && activeSlot.layoutVersion == rl.layoutVersion &&
-                    activeSlot.styleKey == styleKey && std::fabs(activeSlot.dpiScale - sc) <= 1e-3f;
-                if (activeMatches) {
-                    blitCachedBitmap(activeSlot.bitmap.Get(), activeSlot.widthDip, activeSlot.heightDip,
-                                     activeSlot.padDip, /*hasSubRect=*/true);
+                // Fast path 1: 4-slot LRU ActiveLineSurface pool for actively typing lines (prevents
+                // offscreen RT thrashing when 2 rows animate simultaneously on the same track).
+                ActiveLineSurface* hitSlot = nullptr;
+                for (auto& slot : activeLineSurfs_) {
+                    if (slot.bitmap && slot.parentRt == rt &&
+                        slot.key == lineKey && slot.layoutVersion == rl.layoutVersion &&
+                        slot.styleKey == styleKey && std::fabs(slot.dpiScale - sc) <= 1e-3f) {
+                        hitSlot = &slot;
+                        break;
+                    }
+                }
+                if (hitSlot) {
+                    hitSlot->lastUsedGen = ++activeSurfUseSeq_;
+                    blitCachedBitmap(hitSlot->bitmap.Get(), hitSlot->widthDip, hitSlot->heightDip,
+                                     hitSlot->padDip, /*hasSubRect=*/true);
                 } else if (state_.textAnim.isLineAnimating(rl.segmentId, rl.isTranslation)) {
+                    ActiveLineSurface* targetSlot = nullptr;
+                    for (auto& slot : activeLineSurfs_) {
+                        if (slot.key == lineKey) { targetSlot = &slot; break; }
+                    }
+                    if (!targetSlot) {
+                        for (auto& slot : activeLineSurfs_) {
+                            if (!slot.rt || slot.key == 0) { targetSlot = &slot; break; }
+                        }
+                    }
+                    if (!targetSlot) {
+                        targetSlot = &activeLineSurfs_[0];
+                        for (size_t si = 1; si < activeLineSurfs_.size(); ++si) {
+                            if (activeLineSurfs_[si].lastUsedGen < targetSlot->lastUsedGen) {
+                                targetSlot = &activeLineSurfs_[si];
+                            }
+                        }
+                    }
+                    auto& activeSlot = *targetSlot;
                     const float padDip = std::ceil(5.0f * sc) / sc;
                     const float rawW = std::max(16.0f, std::min(rl.rectDip.width(), rl.contentWidthDip) + 4.0f) + padDip * 2.0f;
                     const float rawH = std::max(14.0f, lh) + padDip * 2.0f;
@@ -605,6 +628,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                             SUCCEEDED(activeSlot.rt->GetBitmap(&activeSlot.bitmap)) && activeSlot.bitmap) {
                             activeSlot.key = lineKey;
                             activeSlot.layoutVersion = rl.layoutVersion;
+                            activeSlot.lastUsedGen = ++activeSurfUseSeq_;
                             activeSlot.styleKey = styleKey;
                             activeSlot.widthDip = exactDipW;
                             activeSlot.heightDip = exactDipH;
@@ -736,7 +760,8 @@ void CaptionWindow::renderFrame(bool isRetry) {
             const float focus = state_.textAnim.segmentFocusFactor(blk.segmentId, blk.isTail, chrome_.tallFeedMode);
             const float cardSlotAlpha = 0.72f + 0.28f * focus;
             const float fillAlpha = cardSlotAlpha + (1.0f - cardSlotAlpha) * transMix;
-            const bool singleLineSeg = (blk.origLineIdx < 0 || blk.transLineIdx < 0);
+            const bool origIsPrimary = (blk.origLineIdx >= 0) &&
+                renderedLines_[static_cast<size_t>(blk.origLineIdx)].singlePrimary;
             const bool origHasCaret = (blk.origLineIdx >= 0 && blk.segmentId == srcCurSnap.segId && srcCurSnap.alpha > 0.02f);
             const bool transUsesSrcCaret = (blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
                                             blk.segmentId == srcCurSnap.segId && srcCurSnap.alpha > 0.02f &&
@@ -751,7 +776,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
 
             float ox = 0.0f, oy = 0.0f, tx = 0.0f, ty = 0.0f;
             bool oGlide = false, tGlide = false;
-            bp.hasOrig = drawLine(blk.origLineIdx, fillAlpha, singleLineSeg ? focus : 0.0f, origHasCaret, ox, oy, oGlide);
+            bp.hasOrig = drawLine(blk.origLineIdx, fillAlpha, origIsPrimary ? focus : 0.0f, origHasCaret, ox, oy, oGlide);
             bp.origX = ox;
             bp.origY = oy;
             bp.hasTrans = drawLine(blk.transLineIdx, fillAlpha, focus, transHasCaret, tx, ty, tGlide);

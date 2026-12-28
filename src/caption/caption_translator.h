@@ -191,6 +191,15 @@ private:
         bool fromHeldMultiLine = false;
     };
 
+    struct StreamedSegDraft {
+        std::string origText;
+        std::string transText;
+        std::string targetLang;
+        std::string model;
+        uint64_t revision = 0;
+    };
+
+    void resetQueueAndCachesLocked();
     void ensureWorkersStartedLocked();
     void workerMain();
     bool popNextJob(QueuedEntry& outEntry,
@@ -216,6 +225,7 @@ private:
     std::unordered_map<uint64_t, uint64_t> latestAppliedRevBySeg_;
     std::unordered_map<uint64_t, uint32_t> consecutiveSpecCancelsBySeg_;
     std::unordered_map<uint64_t, CompletedSegCache> completedBySeg_;
+    std::unordered_map<uint64_t, StreamedSegDraft> streamedBySeg_;
     std::unordered_map<std::string, std::string> activeModelFallback_;
     std::vector<InFlightSlot> inFlight_;
     size_t activeLocalCount_ = 0;

@@ -17,6 +17,9 @@ namespace hoverdict {
 
 namespace {
 
+thread_local const LocalSpeechStream* g_activeLocalCbStream = nullptr;
+thread_local uint64_t g_activeLocalCbEpoch = 0;
+
 bool isExplicitMultipartAsrEndpoint(const std::string& endpoint) {
     const std::string lowPath = ai_detail::parseEndpointUrl(ai_detail::normalizeEndpointUrl(endpoint)).pathLower;
     return lowPath.find("/audio/transcriptions") != std::string::npos ||
@@ -172,11 +175,23 @@ std::string filterLocalAsrDetectedLang(const std::string& langHeader, const std:
 
 } // namespace
 
-LocalSpeechStream::LocalSpeechStream() = default;
+LocalSpeechStream::LocalSpeechStream() {
+    decodeCancel_ = std::make_shared<std::atomic<bool>>(false);
+}
 
 LocalSpeechStream::~LocalSpeechStream() {
     shutdownBlocking();
     shutdownWorker();
+}
+
+void LocalSpeechStream::rotateWindowEpochLocked() {
+    windowEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    if (decodeCancel_) decodeCancel_->store(true, std::memory_order_release);
+    decodeCancel_ = std::make_shared<std::atomic<bool>>(false);
+}
+
+uint64_t LocalSpeechStream::activeCallbackEpoch() const {
+    return (g_activeLocalCbStream == this) ? g_activeLocalCbEpoch : 0ULL;
 }
 
 void LocalSpeechStream::setCallbacks(Callbacks cbs) {
@@ -231,7 +246,8 @@ void LocalSpeechStream::configureSession(uint64_t gen,
         cancelFlag_ = cancelFlag;
         sessionReady_ = true;
         unloadRequested_ = false;
-        if (newGen) { paused_ = false; window_.reset(); speechLeveler_.reset(); }
+        lastActivityMs_ = platform::monotonicMs();
+        if (newGen) { paused_ = false; rotateWindowEpochLocked(); window_.reset(); speechLeveler_.reset(); }
         if (!useExternal && (requestWarmup || modelChanged) && testEndpointOverride_.empty()) {
             warmupPending_ = true;
             warmupReqGen_ = gen;
@@ -252,6 +268,7 @@ bool LocalSpeechStream::pushPcm16(const int16_t* samples, size_t count, bool acc
         window_.feedPcm16(levelScratch_.data(), levelScratch_.size());
         hearing = window_.isHearingSpeech();
         notify = window_.hasPendingWork();
+        if (hearing || notify || window_.isInUtterance()) lastActivityMs_ = platform::monotonicMs();
     }
     if (notify) cv_.notify_one();
     return hearing;
@@ -261,6 +278,8 @@ void LocalSpeechStream::setPaused(bool paused) {
     std::lock_guard<std::mutex> lk(mu_);
     if (paused_ == paused) return;
     paused_ = paused;
+    if (paused) rotateWindowEpochLocked();
+    else lastActivityMs_ = platform::monotonicMs();
     window_.reset();
     speechLeveler_.reset();
 }
@@ -277,6 +296,7 @@ void LocalSpeechStream::flushActiveSpeech() {
 
 void LocalSpeechStream::resetWindow() {
     std::lock_guard<std::mutex> lk(mu_);
+    rotateWindowEpochLocked();
     window_.reset();
     speechLeveler_.reset();
 }
@@ -287,6 +307,7 @@ void LocalSpeechStream::requestStopAndUnload(uint64_t newGen) {
         std::lock_guard<std::mutex> lk(mu_);
         activeGen_ = newGen;
         unloadReqGen_ = newGen;
+        rotateWindowEpochLocked();
         sessionReady_ = false;
         paused_ = false;
         warmupPending_ = false;
@@ -296,10 +317,32 @@ void LocalSpeechStream::requestStopAndUnload(uint64_t newGen) {
     cv_.notify_all();
 }
 
+bool LocalSpeechStream::unloadIfIdle(uint64_t idleTimeoutMs) {
+    if (!speechRuntime_.isRunning()) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (workerExit_ || workerBusy_ || warmupPending_ || unloadRequested_ ||
+            decoding_.load(std::memory_order_acquire) ||
+            window_.isInUtterance() || window_.hasPendingWork()) {
+            return false;
+        }
+        if (idleTimeoutMs > 0 && sessionReady_ && !paused_) {
+            const uint64_t now = platform::monotonicMs();
+            if (lastActivityMs_ != 0 && now < lastActivityMs_ + idleTimeoutMs) return false;
+        }
+        unloadReqGen_ = activeGen_;
+        unloadRequested_ = true;
+        ensureWorkerStartedLocked();
+    }
+    cv_.notify_one();
+    return true;
+}
+
 void LocalSpeechStream::shutdownBlocking() {
     speechRuntime_.requestAbort();
     {
         std::unique_lock<std::mutex> lk(mu_);
+        rotateWindowEpochLocked();
         sessionReady_ = paused_ = warmupPending_ = unloadRequested_ = false;
         window_.reset();
         cv_.notify_all();
@@ -313,6 +356,7 @@ void LocalSpeechStream::shutdownWorker() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         workerExit_ = true;
+        rotateWindowEpochLocked();
         sessionReady_ = warmupPending_ = unloadRequested_ = false;
         window_.reset();
     }
@@ -328,29 +372,32 @@ bool LocalSpeechStream::hasActiveWork() const {
 }
 
 void LocalSpeechStream::workerLoop() {
-    uint64_t streamGen = 0, streamUttId = 0;
+    uint64_t streamGen = 0, streamEpoch = 0, streamUttId = 0;
     uint32_t uttDecodeCount = 0, uttLangStreak = 0;
     std::string uttLangHeader, uttConfirmedLangHeader, uttLockedPrefix;
     uint64_t uttLockedAtFrames = 0, uttPrevTotalFrames = 0;
     size_t uttLockedAtSamples = 0, uttPrevSamples = 0;
     std::vector<std::string> uttPrevTailBpeTokens;
     bool uttHadSseTokenChunks = false;
-    std::string uttPrevRawText, uttFrozenSysCtx, uttFrozenAsrHint;
+    std::string uttPrevRawText, uttPrev2RawText;
+    std::string uttFrozenSysCtx, uttFrozenWhisperPrompt, uttFrozenAsrHint;
 
     auto resetUttStreamState = [&]() {
         streamUttId = 0; uttDecodeCount = 0; uttLangStreak = 0;
         uttLangHeader.clear(); uttConfirmedLangHeader.clear(); uttLockedPrefix.clear();
         uttLockedAtFrames = uttPrevTotalFrames = 0; uttLockedAtSamples = uttPrevSamples = 0;
         uttPrevTailBpeTokens.clear(); uttHadSseTokenChunks = false;
-        uttPrevRawText.clear(); uttFrozenSysCtx.clear(); uttFrozenAsrHint.clear();
+        uttPrevRawText.clear(); uttPrev2RawText.clear();
+        uttFrozenSysCtx.clear(); uttFrozenWhisperPrompt.clear(); uttFrozenAsrHint.clear();
     };
 
     while (true) {
         bool doUnload = false, doWarmup = false, hasTask = false;
-        uint64_t gen = 0, unloadGen = 0, warmupGen = 0;
+        uint64_t gen = 0, taskEpoch = 0, unloadGen = 0, warmupGen = 0;
         AppConfig cfg;
         InstalledModel speechModel;
         std::shared_ptr<std::atomic<bool>> cancel;
+        std::shared_ptr<std::atomic<bool>> taskDecodeCancel;
         std::string testEp, testMd, extEp, extMd, extKey;
         LocalAsrDecodeTask task;
 
@@ -370,7 +417,9 @@ void LocalSpeechStream::workerLoop() {
                 gen = activeGen_; cfg = cfgSnap_; speechModel = speechModel_; cancel = cancelFlag_;
                 doWarmup = true;
             } else if (sessionReady_ && window_.tryPopNextTask(task)) {
-                gen = activeGen_; cfg = cfgSnap_; speechModel = speechModel_; cancel = cancelFlag_;
+                gen = activeGen_; taskEpoch = windowEpoch_.load(std::memory_order_acquire);
+                cfg = cfgSnap_; speechModel = speechModel_;
+                cancel = cancelFlag_; taskDecodeCancel = decodeCancel_;
                 testEp = testEndpointOverride_; testMd = testModelOverride_;
                 extEp = externalEndpoint_; extMd = externalModel_; extKey = externalApiKey_;
                 hasTask = true;
@@ -405,9 +454,13 @@ void LocalSpeechStream::workerLoop() {
         if (!cancel || cancel->load(std::memory_order_acquire)) continue;
 
         auto emitTurn = [&](const CaptionTurnUpdate& upd) {
+            const LocalSpeechStream* prevS = g_activeLocalCbStream;
+            const uint64_t prevEp = g_activeLocalCbEpoch;
+            g_activeLocalCbStream = this; g_activeLocalCbEpoch = taskEpoch;
             if (cbs.onTurnUpdate) cbs.onTurnUpdate(gen, upd);
             else if (upd.isFinal) { if (cbs.onFinalTranscript) cbs.onFinalTranscript(gen, upd.fullText); }
             else { if (cbs.onInterimTranscript) cbs.onInterimTranscript(gen, upd.fullText); }
+            g_activeLocalCbStream = prevS; g_activeLocalCbEpoch = prevEp;
         };
 
         if (doWarmup) {
@@ -426,18 +479,27 @@ void LocalSpeechStream::workerLoop() {
             continue;
         }
         if (!hasTask) continue;
+        if (taskDecodeCancel && taskDecodeCancel->load(std::memory_order_acquire)) {
+            resetUttStreamState();
+            continue;
+        }
 
-        if (gen != streamGen || task.utteranceId != streamUttId) {
+        if (gen != streamGen || taskEpoch != streamEpoch || task.utteranceId != streamUttId) {
             streamGen = gen;
+            streamEpoch = taskEpoch;
             resetUttStreamState();
             streamUttId = task.utteranceId;
             std::string asrHint, priorTail;
             if (cbs.queryContext) cbs.queryContext(gen, asrHint, priorTail);
             uttFrozenAsrHint = std::move(asrHint);
             uttFrozenSysCtx = buildLocalAsrSystemContext(uttFrozenAsrHint, priorTail, 280);
+            uttFrozenWhisperPrompt = buildWhisperNaturalPrompt(uttFrozenAsrHint, priorTail, 240);
         }
 
         if (task.reuseCachedTranscript && !task.cachedFinalTranscript.empty()) {
+            bool epochValid = false;
+            { std::lock_guard<std::mutex> lk(mu_); epochValid = (activeGen_ == gen && windowEpoch_.load(std::memory_order_acquire) == taskEpoch); }
+            if (!epochValid) { resetUttStreamState(); continue; }
             CaptionTurnUpdate upd;
             upd.turnId = task.utteranceId;
             upd.stablePrefix = task.cachedFinalTranscript;
@@ -479,7 +541,11 @@ void LocalSpeechStream::workerLoop() {
             }
             if (emittedWarmupStatus && cbs.onStatus) cbs.onStatus(gen, false, false, {}, true);
         }
-        if (cancel->load(std::memory_order_acquire)) continue;
+        if (cancel->load(std::memory_order_acquire) ||
+            (taskDecodeCancel && taskDecodeCancel->load(std::memory_order_acquire))) {
+            resetUttStreamState();
+            continue;
+        }
 
         const bool isQwenAsrModel = toLowerAscii(speechAlias).find("qwen3-asr") != std::string::npos;
         const bool isSlightlyTrimmedFinal =
@@ -487,9 +553,9 @@ void LocalSpeechStream::workerLoop() {
             ((uttPrevTotalFrames > 0 && task.totalFramesAtSnap > 0 && task.totalFramesAtSnap < uttPrevTotalFrames) ||
              (uttPrevSamples > 0 && task.pcm16Mono.size() < uttPrevSamples));
         if (isQwenAsrModel && uttDecodeCount >= 2u && !uttConfirmedLangHeader.empty() &&
-            !uttPrevRawText.empty() && !isSlightlyTrimmedFinal) {
+            !uttPrevRawText.empty() && !uttPrev2RawText.empty() && !isSlightlyTrimmedFinal) {
             constexpr size_t kUnfixedBpeTokens = 5u;
-            std::string cand;
+            std::string rollbackCand;
             if (uttHadSseTokenChunks) {
                 if (uttPrevTailBpeTokens.size() > kUnfixedBpeTokens) {
                     size_t safeKeep = uttPrevTailBpeTokens.size() - kUnfixedBpeTokens;
@@ -507,11 +573,16 @@ void LocalSpeechStream::workerLoop() {
                     if (safeKeep > 0) {
                         std::string addition;
                         for (size_t k = 0; k < safeKeep; ++k) addition += uttPrevTailBpeTokens[k];
-                        cand = trimAscii(uttLockedPrefix + addition);
+                        rollbackCand = trimAscii(uttLockedPrefix + addition);
                     }
                 }
             } else {
-                cand = computeQwenAsrStablePrefix(uttPrevRawText, 5, 8);
+                rollbackCand = computeQwenAsrStablePrefix(uttPrevRawText, 5, 8);
+            }
+            const std::string la2Cand = computeLocalAgreementPrefix(uttPrev2RawText, uttPrevRawText);
+            std::string cand;
+            if (!rollbackCand.empty() && !la2Cand.empty()) {
+                cand = (rollbackCand.size() <= la2Cand.size()) ? rollbackCand : la2Cand;
             }
             if (!cand.empty() &&
                 (uttLockedPrefix.empty() ||
@@ -560,9 +631,10 @@ void LocalSpeechStream::workerLoop() {
         asrReq.audioBytes = &wav.bytes;
         asrReq.audioMimeType = "audio/wav";
         asrReq.audioFormatTag = "wav";
+        const std::atomic<bool>* httpCancel = taskDecodeCancel ? taskDecodeCancel.get() : cancel.get();
         asrReq.maxTokens = 320;
         asrReq.timeoutMs = timeoutMs;
-        asrReq.cancelFlag = cancel.get();
+        asrReq.cancelFlag = httpCancel;
         asrReq.schema = ai_detail::AiJsonSchemaKind::None;
         asrReq.allowLocalTransientRetry = true;
         asrReq.allowHedge = false;
@@ -578,17 +650,22 @@ void LocalSpeechStream::workerLoop() {
         std::vector<std::string> streamedDeltas;
         std::string transcript, decodeErr;
         bool nativeSilence = false;
+        auto onStreamDelta = [&](const std::string& delta) {
+            if (cancel && cancel->load(std::memory_order_relaxed) && taskDecodeCancel) {
+                taskDecodeCancel->store(true, std::memory_order_release);
+                return;
+            }
+            acc += delta;
+            if (!delta.empty()) streamedDeltas.push_back(delta);
+        };
 
         if (preferMultipart) {
-            if (executeAudioTranscriptionsMultipart(speechEp, speechAlias, speechKey, wav, uttFrozenSysCtx, timeoutMs,
-                                                    cancel.get(), transcript, decodeErr, /*sendTemperatureZero=*/true)) {
+            if (executeAudioTranscriptionsMultipart(speechEp, speechAlias, speechKey, wav, uttFrozenWhisperPrompt, timeoutMs,
+                                                    httpCancel, transcript, decodeErr, /*sendTemperatureZero=*/true)) {
                 transcript = sanitizeCaptionTranscript(stripQwenAsrWireHeader(std::move(transcript)), !task.isFinal);
-            } else if (!explicitMultipartUrl && !(cancel && cancel->load(std::memory_order_acquire))) {
-                ai_detail::ChatCallResponse fbResp = ai_detail::executeChatCompletionStream(
-                    asrReq, [&](const std::string& delta) {
-                        acc += delta;
-                        if (!delta.empty()) streamedDeltas.push_back(delta);
-                    });
+            } else if (!explicitMultipartUrl && !cancel->load(std::memory_order_acquire) &&
+                       !(taskDecodeCancel && taskDecodeCancel->load(std::memory_order_acquire))) {
+                ai_detail::ChatCallResponse fbResp = ai_detail::executeChatCompletionStream(asrReq, onStreamDelta);
                 if (fbResp.ok) {
                     decodeErr.clear();
                     const std::string rawBody = acc.empty() ? fbResp.assistantText : acc;
@@ -596,17 +673,13 @@ void LocalSpeechStream::workerLoop() {
                 }
             }
         } else {
-            ai_detail::ChatCallResponse resp = ai_detail::executeChatCompletionStream(
-                asrReq, [&](const std::string& delta) {
-                    acc += delta;
-                    if (!delta.empty()) streamedDeltas.push_back(delta);
-                });
+            ai_detail::ChatCallResponse resp = ai_detail::executeChatCompletionStream(asrReq, onStreamDelta);
 
             if (!resp.ok) {
                 // Clear failed stream deltas so partial tokens never corrupt BPE rollback state!
                 streamedDeltas.clear();
-                if (!executeAudioTranscriptionsMultipart(speechEp, speechAlias, speechKey, wav, uttFrozenSysCtx, timeoutMs,
-                                                         cancel.get(), transcript, decodeErr, /*sendTemperatureZero=*/true)) {
+                if (!executeAudioTranscriptionsMultipart(speechEp, speechAlias, speechKey, wav, uttFrozenWhisperPrompt, timeoutMs,
+                                                         httpCancel, transcript, decodeErr, /*sendTemperatureZero=*/true)) {
                     if (decodeErr.empty()) decodeErr = resp.error;
                 } else {
                     ExternalAsrMultipartCache::instance().rememberMultipart(asrCapKey);
@@ -632,11 +705,19 @@ void LocalSpeechStream::workerLoop() {
         }
 
         const uint64_t elapsedMs = platform::monotonicMs() - t0;
-        if (cancel->load(std::memory_order_acquire)) continue;
+        if (cancel->load(std::memory_order_acquire) ||
+            (taskDecodeCancel && taskDecodeCancel->load(std::memory_order_acquire))) {
+            resetUttStreamState();
+            continue;
+        }
 
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (activeGen_ != gen) continue;
+            if (activeGen_ != gen || windowEpoch_.load(std::memory_order_acquire) != taskEpoch) {
+                resetUttStreamState();
+                continue;
+            }
+            lastActivityMs_ = platform::monotonicMs();
             window_.adaptToDecodeLatencyMs(elapsedMs);
         }
 
@@ -695,6 +776,7 @@ void LocalSpeechStream::workerLoop() {
         }
 
         ++uttDecodeCount;
+        uttPrev2RawText = std::move(uttPrevRawText);
         uttPrevRawText = transcript;
         uttPrevTotalFrames = task.totalFramesAtSnap;
         uttPrevSamples = task.pcm16Mono.size();
@@ -752,7 +834,7 @@ void LocalSpeechStream::workerLoop() {
             bool deliverInterim = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (activeGen_ == gen &&
+                if (activeGen_ == gen && windowEpoch_.load(std::memory_order_acquire) == taskEpoch &&
                     window_.recordInterimResult(task.utteranceId, task.totalVoicedAtSnap,
                                                 task.trailingSilenceFrames, transcript,
                                                 task.totalFramesAtSnap, cacheLangHeader)) {

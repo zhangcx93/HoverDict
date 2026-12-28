@@ -95,13 +95,13 @@ public:
         }
         const int floorMs = isSlowReasoning
             ? (isStream ? 4500 : 5500)
-            : (isVision ? (isStream ? 2300 : 2800) : (isStream ? 1700 : 2200));
-        const int ceilMs  = isSlowReasoning ? 9500 : (isVision ? 6000 : 4800);
+            : (isStream ? 3400 : (isVision ? 2800 : 2200));
+        const int ceilMs  = isSlowReasoning ? 9500 : (isVision ? 6000 : 5500);
         const int coldMs  = isSlowReasoning
             ? (isStream ? 6500 : 8000)
-            : (isVision ? (isStream ? 3400 : 4600) : (isStream ? 2300 : 4000));
+            : (isVision ? (isStream ? 3800 : 4600) : (isStream ? 3600 : 4000));
         int delay = (count >= 4) ? std::max(p90 + 350, (p50 * 7) / 4) : coldMs;
-        const int maxAllowed = std::max(floorMs, std::min(ceilMs, std::min(budgetMs - 2000, (budgetMs * 50) / 100)));
+        const int maxAllowed = std::max(floorMs, std::min(ceilMs, std::min(budgetMs - 1500, (budgetMs * 65) / 100)));
         return std::clamp(delay, floorMs, maxAllowed);
     }
 
@@ -156,8 +156,6 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
     const int initRem = remMs();
     const int hedgeDelayMs = AdaptiveHedgeTracker::instance().computeDelayMs(
         hedgeKey, p.hasImage, p.isSlowReasoning, false, p.isLocal, initRem);
-    const int fallbackSplitMs = (initRem >= 5000)
-        ? std::min(initRem - 2200, std::max(2500, (initRem * 55) / 100)) : initRem;
 
     auto st = std::make_shared<PostRaceState>();
     std::thread t0, t1;
@@ -183,8 +181,7 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
 
     const uint64_t raceStart = platform::monotonicMs();
     bool specHedgeExhausted = !AdaptiveHedgeTracker::instance().hasToken(hedgeKey);
-    bool abortedForSplit = false;
-    launch(0, false, specHedgeExhausted ? fallbackSplitMs : initRem);
+    launch(0, false, initRem);
 
     int chosen = -1;
     bool hedged = false;
@@ -212,13 +209,12 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
         if (d1 && st->resp[1].ok()) { chosen = 1; break; }
 
         if (d0 && !st->started[1]) {
-            const bool retryable = abortedForSplit || isHedgeTransientFailure(st->resp[0], p.cancelFlag);
-            if (!retryable || remMs() < 2000) {
+            if (!isHedgeTransientFailure(st->resp[0], p.cancelFlag) || remMs() < 2000) {
                 chosen = 0;
                 break;
             }
-            const int sc = abortedForSplit ? 0 : st->resp[0].statusCode;
-            const std::string err = abortedForSplit ? "Receive timed out [phase=server_ttfb]" : st->resp[0].error;
+            const int sc = st->resp[0].statusCode;
+            const std::string err = st->resp[0].error;
             lk.unlock();
             logInfo("AI transient failure (" + (sc > 0 ? ("HTTP " + std::to_string(sc)) : err) + "); retrying once...");
             if (sc > 0 && !sleepInterruptibleHedgeMs(280, p.cancelFlag)) {
@@ -227,7 +223,7 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
                 return cancelled;
             }
             if (int r = remMs(); r >= 1500) {
-                launch(1, true, r);
+                launch(1, false, r);
                 continue;
             }
             chosen = 0;
@@ -248,14 +244,10 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
                 lk.unlock();
                 logInfo("AI TTFB hedge launched after " + std::to_string(elapsed) +
                         "ms (threshold=" + std::to_string(hedgeDelayMs) + "ms)");
-                launch(1, true, r);
+                launch(1, false, r);
             } else {
                 specHedgeExhausted = true;
             }
-        } else if (specHedgeExhausted && !abortedForSplit && !d0 && !st->started[1] &&
-                   elapsed >= static_cast<uint64_t>(fallbackSplitMs) && remMs() >= 2000) {
-            abortedForSplit = true;
-            st->cancel[0].store(true, std::memory_order_release);
         }
     }
 
@@ -302,8 +294,6 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
     const int initRem = remMs();
     const int hedgeDelayMs = AdaptiveHedgeTracker::instance().computeDelayMs(
         hedgeKey, p.hasImage, p.isSlowReasoning, true, p.isLocal, initRem);
-    const int fallbackSplitMs = (initRem >= 5000)
-        ? std::min(initRem - 2200, std::max(2500, (initRem * 55) / 100)) : initRem;
 
     auto st = std::make_shared<StreamRaceState>();
     std::thread t0, t1;
@@ -375,8 +365,7 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
 
     const uint64_t raceStart = platform::monotonicMs();
     bool specHedgeExhausted = !AdaptiveHedgeTracker::instance().hasToken(hedgeKey);
-    bool abortedForSplit = false;
-    launch(0, false, specHedgeExhausted ? fallbackSplitMs : initRem);
+    launch(0, false, initRem);
 
     int chosen = -1;
     bool hedged = false;
@@ -404,13 +393,12 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
         const bool d0 = st->slots[0].done;
         const bool d1 = st->slots[1].started && st->slots[1].done;
         if (d0 && !st->slots[1].started) {
-            const bool retryable = abortedForSplit || isHedgeTransientFailure(st->slots[0].resp, p.cancelFlag);
-            if (!retryable || remMs() < 2000) {
+            if (!isHedgeTransientFailure(st->slots[0].resp, p.cancelFlag) || remMs() < 2000) {
                 chosen = 0;
                 break;
             }
-            const int sc = abortedForSplit ? 0 : st->slots[0].resp.statusCode;
-            const std::string err = abortedForSplit ? "Receive timed out [phase=server_ttfb]" : st->slots[0].resp.error;
+            const int sc = st->slots[0].resp.statusCode;
+            const std::string err = st->slots[0].resp.error;
             lk.unlock();
             logInfo("AI stream transient failure (" + (sc > 0 ? ("HTTP " + std::to_string(sc)) : err) + "); retrying once...");
             if (sc > 0 && !sleepInterruptibleHedgeMs(280, p.cancelFlag)) {
@@ -419,7 +407,7 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
                 return out;
             }
             if (int rem = remMs(); rem >= 1500) {
-                launch(1, true, rem);
+                launch(1, false, rem);
                 continue;
             }
             chosen = 0;
@@ -440,14 +428,10 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
                 lk.unlock();
                 logInfo("AI stream TTFB hedge launched after " + std::to_string(elapsed) +
                         "ms (threshold=" + std::to_string(hedgeDelayMs) + "ms)");
-                launch(1, true, rem);
+                launch(1, false, rem);
             } else {
                 specHedgeExhausted = true;
             }
-        } else if (specHedgeExhausted && !abortedForSplit && !d0 && !st->slots[1].started &&
-                   elapsed >= static_cast<uint64_t>(fallbackSplitMs) && remMs() >= 2000) {
-            abortedForSplit = true;
-            st->slots[0].cancel.store(true, std::memory_order_release);
         }
     }
 

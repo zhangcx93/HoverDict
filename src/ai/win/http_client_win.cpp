@@ -442,9 +442,14 @@ public:
         return openRequestOnConnect(conn_->hConnect, u, verb, resolveMs, connectMs, sendMs, recvMs, outErr);
     }
 
+    bool hasTransportFailure() const { return transportFailed_; }
+
     bool waitForStep(DWORD expected, const char* stepName, uint64_t deadline, DWORD pollSliceMs,
                      const std::atomic<bool>* cancelFlag, bool& outCancelled, std::string& outErr,
                      const char* defaultPhase = nullptr, uint64_t postSendDeadline = 0) {
+        const auto isRecvPhase = [](const char* ph) {
+            return ph && (std::strcmp(ph, "server_ttfb") == 0 || std::strcmp(ph, "read") == 0);
+        };
         while (true) {
             if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
                 outCancelled = true;
@@ -457,6 +462,7 @@ public:
             const char* activePhase = switchedToRecv ? "server_ttfb" : defaultPhase;
             uint64_t now = GetTickCount64();
             if (now >= activeDeadline) {
+                if (!isRecvPhase(activePhase)) transportFailed_ = true;
                 outErr = std::string(activeStep) + " timed out" + describePhaseTag(activePhase);
                 return false;
             }
@@ -469,12 +475,17 @@ public:
                         outCancelled = true;
                         outErr = "Cancelled";
                     } else {
+                        if (err != ERROR_WINHTTP_OPERATION_CANCELLED &&
+                            (err != ERROR_WINHTTP_TIMEOUT || !isRecvPhase(activePhase))) {
+                            transportFailed_ = true;
+                        }
                         outErr = std::string(activeStep) + " failed (" + describeWinHttpError(err) + ")" +
                                  describePhaseTag(activePhase);
                     }
                     return false;
                 }
                 if (st == expected) return true;
+                transportFailed_ = true;
                 outErr = std::string(activeStep) + " unexpected status (" + std::to_string(st) + ")";
                 return false;
             }
@@ -487,6 +498,7 @@ public:
         headers_ = headers;
         const DWORD totalBytes = (body && !body->empty()) ? static_cast<DWORD>(body->size()) : 0;
 
+        transportFailed_ = false;
         state_.requestSent.store(false, std::memory_order_release);
         state_.lastPhase.store(0, std::memory_order_release);
         resetStep();
@@ -495,6 +507,7 @@ public:
         // after transport I/O; for bodyless requests (GET), switch to recvDeadline once REQUEST_SENT fires.
         if (!WinHttpSendRequest(hRequest_, headers_.c_str(), static_cast<DWORD>(headers_.size()),
                                 WINHTTP_NO_REQUEST_DATA, 0, totalBytes, ctxVal)) {
+            transportFailed_ = true;
             outErr = "Send failed (" + describeWinHttpError(GetLastError()) + ")" + describePhaseTag("connect");
             return false;
         }
@@ -506,19 +519,22 @@ public:
             DWORD chunkLen = static_cast<DWORD>(std::min<size_t>(32768, body->size() - offset));
             resetStep();
             if (!WinHttpWriteData(hRequest_, body->data() + offset, chunkLen, nullptr)) {
+                transportFailed_ = true;
                 outErr = "Write failed (" + describeWinHttpError(GetLastError()) + ")" + describePhaseTag("upload");
                 return false;
             }
             if (!waitForStep(WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, "Write", transportDeadline,
                              pollSliceMs, cancelFlag, outCancelled, outErr, "upload")) return false;
             DWORD written = state_.bytesResult.load(std::memory_order_acquire);
-            if (written == 0) { outErr = "Write stalled (0 bytes written)"; return false; }
+            if (written == 0) { transportFailed_ = true; outErr = "Write stalled (0 bytes written)"; return false; }
             offset += written;
         }
 
         resetStep();
         if (!WinHttpReceiveResponse(hRequest_, nullptr)) {
-            outErr = "Receive failed (" + describeWinHttpError(GetLastError()) + ")" + describePhaseTag("server_ttfb");
+            const DWORD err = GetLastError();
+            if (err != ERROR_WINHTTP_OPERATION_CANCELLED) transportFailed_ = true;
+            outErr = "Receive failed (" + describeWinHttpError(err) + ")" + describePhaseTag("server_ttfb");
             return false;
         }
         return waitForStep(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, "Receive", recvDeadline,
@@ -559,7 +575,9 @@ public:
         }
         resetStep();
         if (!WinHttpQueryDataAvailable(hRequest_, nullptr)) {
-            outErr = "QueryData failed (" + std::to_string(GetLastError()) + ")";
+            const DWORD err = GetLastError();
+            if (err != ERROR_WINHTTP_OPERATION_CANCELLED) transportFailed_ = true;
+            outErr = "QueryData failed (" + std::to_string(err) + ")";
             return -1;
         }
         if (!waitForStep(WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, "QueryData", deadline,
@@ -572,7 +590,9 @@ public:
         if (toRead > buf.size()) buf.resize(toRead);
         resetStep();
         if (!WinHttpReadData(hRequest_, buf.data(), toRead, nullptr)) {
-            outErr = "ReadData failed (" + std::to_string(GetLastError()) + ")";
+            const DWORD err = GetLastError();
+            if (err != ERROR_WINHTTP_OPERATION_CANCELLED) transportFailed_ = true;
+            outErr = "ReadData failed (" + std::to_string(err) + ")";
             return -1;
         }
         if (!waitForStep(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, "ReadData", deadline,
@@ -656,6 +676,7 @@ private:
     HINTERNET hRequest_ = nullptr;
     bool callbackInstalled_ = false;
     bool isHttps_ = false;
+    bool transportFailed_ = false;
 };
 
 HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const std::string* body,
@@ -711,7 +732,7 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
     };
     bool cancelled = false;
     if (!req.sendAndReceive(headers, body, transportDeadline, hdrDeadline, 15, cancelFlag, cancelled, resp.error)) {
-        if (!cancelled) evictConnection();
+        if (!cancelled && req.hasTransportFailure()) evictConnection();
         return resp;
     }
     resp.statusCode = static_cast<int>(req.queryStatusCode());
@@ -730,7 +751,7 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
         if (rc < 0) {
             resp.error = chunkErr;
             resp.statusCode = 0;
-            if (!cancelled) evictConnection();
+            if (!cancelled && req.hasTransportFailure()) evictConnection();
             break;
         }
         if (streamToCaller) {

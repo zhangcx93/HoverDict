@@ -171,6 +171,7 @@ struct StreamTaskContext {
     bool detachedByCaller = false;
     bool inChunkCallback = false;
     bool abortedByClient = false;
+    bool transportFailure = false;
     bool isStreamMode = false;
     int statusCode = 0;
     uint64_t lastActivityMs = 0;
@@ -316,8 +317,12 @@ didReceiveResponse:(NSURLResponse*)response
     if (!ctx) return;
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
-        if (err && !ctx->abortedByClient && ctx->error.empty()) {
-            ctx->error = hoverdict::describeNsUrlError(err);
+        if (err && !ctx->abortedByClient) {
+            const bool isUrlDomain = [err.domain isEqualToString:NSURLErrorDomain];
+            const bool isCancelOrTimeout = isUrlDomain &&
+                (err.code == NSURLErrorCancelled || err.code == NSURLErrorTimedOut);
+            if (!isCancelOrTimeout) ctx->transportFailure = true;
+            if (ctx->error.empty()) ctx->error = hoverdict::describeNsUrlError(err);
         }
         ctx->done = true;
     }
@@ -573,7 +578,7 @@ HttpResponse executeRequest(const std::string& method,
             : hdrDeadline;
 
         bool clientCancelled = false;
-        bool timedOutOrNetErr = false;
+        bool transportFailed = false;
         {
             std::unique_lock<std::mutex> lk(ctx->mu);
             while (!ctx->done) {
@@ -593,7 +598,6 @@ HttpResponse executeRequest(const std::string& method,
                 }
                 if (timedOut) {
                     ctx->error = "timed out";
-                    timedOutOrNetErr = true;
                     break;
                 }
                 ctx->cv.wait_for(lk, std::chrono::milliseconds(15));
@@ -607,8 +611,8 @@ HttpResponse executeRequest(const std::string& method,
                 ctx->cv.wait(lk);
             }
             ctx->onChunk = nullptr;
-            if (!ctx->error.empty() && ctx->statusCode == 0 && !clientCancelled) {
-                timedOutOrNetErr = true;
+            if (ctx->transportFailure && !clientCancelled) {
+                transportFailed = true;
             }
             resp.statusCode = ctx->statusCode;
             resp.body = std::move(ctx->body);
@@ -622,11 +626,12 @@ HttpResponse executeRequest(const std::string& method,
         [handle.delegate unregisterTaskId:task.taskIdentifier];
         if (isolatedConnection) {
             [handle.session invalidateAndCancel];
-        } else if (timedOutOrNetErr) {
+        } else if (transportFailed) {
             if (isLocal && resolvedPort > 0) {
                 shouldRewriteMacLocalhostToV4(resolvedPort, /*invalidateOnly=*/true);
             }
-            // Evict half-open/stalled HTTP/2 or keep-alive sockets without aborting healthy in-flight tasks.
+            // Only flush the shared host HTTP/2 session pool on genuine socket/transport errors
+            // (never on single-request application receive timeouts, which cancel only that stream).
             [handle.session flushWithCompletionHandler:^{}];
         }
     }

@@ -25,17 +25,23 @@ int16_t clampToInt16(float x) {
     return static_cast<int16_t>(std::lround(scaled));
 }
 
+// C^1-continuous soft-knee limiter above +-0.88 full scale (asymptote +-0.999, tangent slope 1.0 at knee).
+inline float softKneeLimitUnit(float x) {
+    if (x > 0.88f) return 0.88f + 0.119f * std::tanh((x - 0.88f) / 0.119f);
+    if (x < -0.88f) return -0.88f - 0.119f * std::tanh((-x - 0.88f) / 0.119f);
+    return x;
+}
+
 // ITU-R BS.775 speech-preserving multi-channel downmix:
 // On 5.1 / 7.1 surround mixes (FL=0, FR=1, FC=2, LFE=3, BL=4, BR=5), Channel 2 (Front Center)
 // carries primary spoken dialogue while Channel 3 (LFE) is subwoofer bass rumble.
 inline float downmixFrameToMono(const float* row, uint32_t channels) {
     if (channels == 1) return row[0];
     if (channels == 2) return 0.5f * (row[0] + row[1]);
-    if (channels == 3) return 0.5f * (row[0] + row[1]) + 0.78f * row[2];
+    if (channels == 3) return softKneeLimitUnit(0.5f * (row[0] + row[1]) + 0.78f * row[2]);
     if (channels >= 6) {
         // Unity gain for stereo-on-5.1 (0.5*(FL+FR)) + strong Center dialogue (0.78*FC), zero LFE (ch 3)
-        const float m = 0.5f * (row[0] + row[1]) + 0.78f * row[2] + 0.32f * (row[4] + row[5]);
-        return (std::fabs(m) > 0.92f) ? std::tanh(m) : m;
+        return softKneeLimitUnit(0.5f * (row[0] + row[1]) + 0.78f * row[2] + 0.32f * (row[4] + row[5]));
     }
     float acc = 0.0f;
     for (uint32_t c = 0; c < channels; ++c) acc += row[c];
@@ -62,6 +68,16 @@ float computePcm16MeterLevel(const int16_t* samples, size_t count) {
     return std::clamp((db + 56.0f) / 46.0f, 0.0f, 1.0f);
 }
 
+float smoothPcm16MeterLevel(float prevLevel, const int16_t* samples, size_t count) {
+    const float rawLvl = computePcm16MeterLevel(samples, count);
+    const float dt = std::clamp(
+        static_cast<float>(count) / static_cast<float>(kCaptionSampleRate), 0.001f, 0.500f);
+    // Reference time constants: tauAttack = 9.5 ms (~0.35 keep @ 10 ms), tauRelease = 40 ms (~0.78 keep @ 10 ms).
+    const float tau = (rawLvl >= prevLevel) ? 0.0095f : 0.040f;
+    const float keep = std::exp(-dt / tau);
+    return prevLevel * keep + rawLvl * (1.0f - keep);
+}
+
 void StreamingResampler16k::processFloat(const float* interleaved,
                                          size_t frameCount,
                                          uint32_t channels,
@@ -70,12 +86,15 @@ void StreamingResampler16k::processFloat(const float* interleaved,
     if (!interleaved || frameCount == 0 || channels == 0 || srcRate == 0) return;
 
     if (srcRate == kCaptionSampleRate) {
+        filterRate = 0;
+        z1 = z2 = 0.0f;
         appendOutMono16k.reserve(appendOutMono16k.size() + frameCount);
+        float lastMono = 0.0f;
         for (size_t i = 0; i < frameCount; ++i) {
-            const float m = downmixFrameToMono(interleaved + i * channels, channels);
-            appendOutMono16k.push_back(clampToInt16(m));
+            lastMono = downmixFrameToMono(interleaved + i * channels, channels);
+            appendOutMono16k.push_back(clampToInt16(lastMono));
         }
-        prevMono = downmixFrameToMono(interleaved + (frameCount - 1) * channels, channels);
+        prevMono = lastMono;
         hasPrev = true;
         srcPhase = 0.0;
         return;
@@ -145,6 +164,8 @@ void StreamingResampler16k::processInt16(const int16_t* interleaved,
                                          std::vector<int16_t>& appendOutMono16k) {
     if (!interleaved || frameCount == 0 || channels == 0 || srcRate == 0) return;
     if (srcRate == kCaptionSampleRate && channels == 1) {
+        filterRate = 0;
+        z1 = z2 = 0.0f;
         appendOutMono16k.insert(appendOutMono16k.end(), interleaved, interleaved + frameCount);
         prevMono = static_cast<float>(interleaved[frameCount - 1]) / 32768.0f;
         hasPrev = true;
@@ -165,6 +186,8 @@ void StreamingResampler16k::processSilence(size_t frameCount,
                                            std::vector<int16_t>& appendOutMono16k) {
     if (frameCount == 0 || srcRate == 0) return;
     if (srcRate == kCaptionSampleRate) {
+        filterRate = 0;
+        z1 = z2 = 0.0f;
         appendOutMono16k.insert(appendOutMono16k.end(), frameCount, 0);
         prevMono = 0.0f;
         hasPrev = true;
@@ -180,23 +203,34 @@ void StreamingResampler16k::processSilence(size_t frameCount,
     }
 }
 
+void IdleSilencePacer16k::onRealSamples(uint64_t nowMs, size_t sampleCount) {
+    if (sampleCount == 0) {
+        coveredUntilMs = nowMs;
+        return;
+    }
+    const uint64_t baseMs = (coveredUntilMs > nowMs)
+        ? std::min(coveredUntilMs, nowMs + 250ULL)
+        : nowMs;
+    coveredUntilMs = baseMs + (static_cast<uint64_t>(sampleCount) * 1000ULL) / kCaptionSampleRate;
+}
+
 size_t IdleSilencePacer16k::pollSilenceSamples(uint64_t nowMs, uint64_t idleThresholdMs) {
-    if (lastSampleClockMs == 0) {
-        lastSampleClockMs = nowMs;
+    if (coveredUntilMs == 0) {
+        coveredUntilMs = nowMs;
         return 0;
     }
-    if (nowMs <= lastSampleClockMs || (nowMs - lastSampleClockMs) < idleThresholdMs) {
+    if (nowMs <= coveredUntilMs || (nowMs - coveredUntilMs) <= idleThresholdMs) {
         return 0;
     }
-    uint64_t elapsedMs = nowMs - lastSampleClockMs;
+    uint64_t elapsedMs = nowMs - coveredUntilMs;
     if (elapsedMs > 80ULL) {
-        lastSampleClockMs = nowMs - 80ULL;
+        coveredUntilMs = nowMs - 80ULL;
         elapsedMs = 80ULL;
     }
     const size_t samples = static_cast<size_t>((elapsedMs * kCaptionSampleRate) / 1000ULL);
     if (samples == 0) return 0;
     const uint64_t emittedMs = (static_cast<uint64_t>(samples) * 1000ULL) / kCaptionSampleRate;
-    lastSampleClockMs += emittedMs;
+    coveredUntilMs += emittedMs;
     return samples;
 }
 
@@ -204,12 +238,20 @@ void DualStreamAudioMixer16k::pushSystem(const int16_t* samples, size_t count, u
     if (!samples || count == 0) return;
     sysFifo.insert(sysFifo.end(), samples, samples + count);
     lastSysPushMs = nowMs;
+    const uint64_t baseMs = (sysCoveredUntilMs > nowMs)
+        ? std::min(sysCoveredUntilMs, nowMs + 250ULL)
+        : nowMs;
+    sysCoveredUntilMs = baseMs + (static_cast<uint64_t>(count) * 1000ULL) / kCaptionSampleRate;
 }
 
 void DualStreamAudioMixer16k::pushMic(const int16_t* samples, size_t count, uint64_t nowMs) {
     if (!samples || count == 0) return;
     micFifo.insert(micFifo.end(), samples, samples + count);
     lastMicPushMs = nowMs;
+    const uint64_t baseMs = (micCoveredUntilMs > nowMs)
+        ? std::min(micCoveredUntilMs, nowMs + 250ULL)
+        : nowMs;
+    micCoveredUntilMs = baseMs + (static_cast<uint64_t>(count) * 1000ULL) / kCaptionSampleRate;
 }
 
 void DualStreamAudioMixer16k::drainReady(uint64_t nowMs, bool sysActive, bool micActive,
@@ -233,16 +275,19 @@ void DualStreamAudioMixer16k::drainReady(uint64_t nowMs, bool sysActive, bool mi
     }
 
     constexpr uint64_t kIdlePadAfterMs = 32ULL;
-    constexpr size_t kInitialIdlePadSamples = (kCaptionSampleRate * 30) / 1000; // 480 samples (30ms)
-    constexpr size_t kMaxDriftSamples = (kCaptionSampleRate * 80) / 1000;       // 1280 samples (80ms)
-    constexpr size_t kTargetDriftSamples = (kCaptionSampleRate * 40) / 1000;    // 640 samples (40ms)
+    constexpr uint64_t kCoveredGraceMs = 24ULL;
+    constexpr size_t kInitialIdlePadSamples = (kCaptionSampleRate * 120) / 1000; // 1920 samples (120ms)
+    constexpr size_t kMaxDriftSamples = (kCaptionSampleRate * 240) / 1000;       // 3840 samples (240ms)
+    constexpr size_t kTargetDriftSamples = (kCaptionSampleRate * 100) / 1000;    // 1600 samples (100ms)
 
     const bool sysIdle = (lastSysPushMs == 0)
         ? (micFifo.size() >= kInitialIdlePadSamples)
-        : (nowMs >= lastSysPushMs && (nowMs - lastSysPushMs) >= kIdlePadAfterMs);
+        : (nowMs >= lastSysPushMs && (nowMs - lastSysPushMs) >= kIdlePadAfterMs &&
+           nowMs >= sysCoveredUntilMs && (nowMs - sysCoveredUntilMs) >= kCoveredGraceMs);
     const bool micIdle = (lastMicPushMs == 0)
         ? (sysFifo.size() >= kInitialIdlePadSamples)
-        : (nowMs >= lastMicPushMs && (nowMs - lastMicPushMs) >= kIdlePadAfterMs);
+        : (nowMs >= lastMicPushMs && (nowMs - lastMicPushMs) >= kIdlePadAfterMs &&
+           nowMs >= micCoveredUntilMs && (nowMs - micCoveredUntilMs) >= kCoveredGraceMs);
 
     if (sysIdle && sysFifo.size() < micFifo.size()) {
         sysFifo.resize(micFifo.size(), 0);
@@ -337,90 +382,190 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
     static constexpr size_t kLookaheadFrames = 3;       // +60 ms intra-chunk lookahead
     static constexpr float kHpAlpha = 0.958f;           // ~110 Hz high-pass @ 16 kHz
     static constexpr float kLpAlpha = 0.650f;           // ~3800 Hz low-pass @ 16 kHz
-    static constexpr float kQuietSpeechRms = 0.018f;    // -34.9 dBFS: normal/loud audio above this stays bit-exact 1.0x
-    static constexpr float kTargetQuietRms = 0.055f;    // -25.2 dBFS target for genuinely ultra-quiet streams
+    static constexpr float kTargetQuietRms = 0.042f;    // -27.5 dBFS smooth monotonic unity knee & target floor
+    static constexpr float kMaxBoostedFloor = 0.020f;   // -34.0 dBFS steady background noise ceiling
     static constexpr float kMaxGain = 14.0f;            // +22.9 dB cap for -50..-38 dBFS mic/in-app slider speech
     static constexpr uint32_t kQuietConfirmFrames = 7u; // 140 ms sustained quiet speech (ignores 60ms ambient clinks)
 
-    struct SubAnalysis {
+    struct SubSlice {
         size_t off = 0;
         size_t n = 0;
         int32_t rawPeak = 0;
-        float rawRms = 0.0f;
-        float bandRms = 0.0f;
-        float bandRatio = 0.0f;
-        float zcr = 0.0f;
-        bool bandShapeOk = false;
+        double rawSq = 0.0;
+        double bandSq = 0.0;
+        uint32_t zc = 0;
     };
 
-    const size_t subCount = (count + kSubSamples - 1u) / kSubSamples;
-    std::vector<SubAnalysis> subs(subCount);
+    // Partition buffer aligned to exact 320-sample (20 ms) stream boundaries across arbitrary OS packet sizes.
+    std::vector<SubSlice> subs;
+    subs.reserve((count / kSubSamples) + 2u);
+    {
+        size_t curOff = 0;
+        uint32_t simProg = subSampleProgress;
+        while (curOff < count) {
+            const size_t remInFrame = kSubSamples - std::min<size_t>(simProg, kSubSamples - 1u);
+            const size_t take = std::min(count - curOff, remInFrame);
+            SubSlice ss;
+            ss.off = curOff;
+            ss.n = take;
+            subs.push_back(ss);
+            curOff += take;
+            simProg += static_cast<uint32_t>(take);
+            if (simProg >= kSubSamples) simProg = 0;
+        }
+    }
+
+    const size_t subCount = subs.size();
     double totalRawSq = 0.0, totalLevSq = 0.0;
 
     for (size_t k = 0; k < subCount; ++k) {
-        SubAnalysis& sa = subs[k];
-        sa.off = k * kSubSamples;
-        sa.n = std::min(kSubSamples, count - sa.off);
+        SubSlice& sa = subs[k];
         const int16_t* sub = samples + sa.off;
-
-        double subRawSq = 0.0, subBandSq = 0.0;
-        size_t zc = 0;
         float prevBp = lpPrevOut;
         for (size_t i = 0; i < sa.n; ++i) {
             const int32_t sv = sub[i];
             const int32_t av = (sv == -32768) ? 32767 : (sv < 0 ? -sv : sv);
             if (av > sa.rawPeak) sa.rawPeak = av;
             const float x = static_cast<float>(sv) / 32768.0f;
-            subRawSq += static_cast<double>(x) * static_cast<double>(x);
+            sa.rawSq += static_cast<double>(x) * static_cast<double>(x);
 
             const float hp = kHpAlpha * (hpPrevOut + x - hpPrevIn);
             hpPrevIn = x;
             hpPrevOut = hp;
             const float bp = lpPrevOut + kLpAlpha * (hp - lpPrevOut);
             lpPrevOut = bp;
-            subBandSq += static_cast<double>(bp) * static_cast<double>(bp);
-            if ((bp >= 0.0f && prevBp < 0.0f) || (bp < 0.0f && prevBp >= 0.0f)) ++zc;
+            sa.bandSq += static_cast<double>(bp) * static_cast<double>(bp);
+            if ((bp >= 0.0f && prevBp < 0.0f) || (bp < 0.0f && prevBp >= 0.0f)) ++sa.zc;
             prevBp = bp;
         }
         if (sa.rawPeak > st.rawPeak) st.rawPeak = sa.rawPeak;
-        totalRawSq += subRawSq;
-
-        sa.rawRms = static_cast<float>(std::sqrt(subRawSq / static_cast<double>(sa.n)));
-        sa.bandRms = static_cast<float>(std::sqrt(subBandSq / static_cast<double>(sa.n)));
-        if (sa.rawPeak < 16 && sa.rawRms < 0.0003f) {
+        totalRawSq += sa.rawSq;
+        const float sliceRawRms = static_cast<float>(std::sqrt(sa.rawSq / static_cast<double>(sa.n)));
+        if (sa.rawPeak < 16 && sliceRawRms < 0.0003f) {
             hpPrevIn = hpPrevOut = lpPrevOut = 0.0f;
         }
-        sa.bandRatio = sa.bandRms / std::max(sa.rawRms, 1e-5f);
-        sa.zcr = static_cast<float>(zc) / static_cast<float>(sa.n);
-        sa.bandShapeOk = (sa.rawPeak >= 20 && sa.bandRms >= 0.00040f) &&
-                         (sa.bandRatio >= 0.28f) && (sa.zcr >= 0.0092f && sa.zcr <= 0.55f);
     }
 
-    size_t voicedSubCount = 0;
+    size_t voicedWeightSamples = 0;
     float maxSnr = 1.0f;
     for (size_t k = 0; k < subCount; ++k) {
-        const SubAnalysis& sa = subs[k];
+        const SubSlice& sa = subs[k];
         int16_t* sub = samples + sa.off;
 
-        if (sa.bandRms < 0.00025f) {
-            const float low = std::max(sa.bandRms, 0.00035f);
-            for (size_t b = 0; b < kMinBuckets; ++b) minBuckets[b] = std::min(minBuckets[b], low);
-        } else {
-            minBuckets[curBucket] = std::min(minBuckets[curBucket], sa.bandRms);
-        }
-        if (++bucketFrames >= 8u) {
-            bucketFrames = 0;
-            curBucket = (curBucket + 1u) % static_cast<uint32_t>(kMinBuckets);
-            minBuckets[curBucket] = std::max(sa.bandRms, 0.00035f);
-        }
-        float minFloor = 1.0f;
-        for (size_t b = 0; b < kMinBuckets; ++b) minFloor = std::min(minFloor, minBuckets[b]);
-        noiseFloorBandRms = std::clamp(minFloor, 0.00035f, 0.042f);
+        winRawSq += sa.rawSq;
+        winBandSq += sa.bandSq;
+        winZc += sa.zc;
+        if (sa.rawPeak > winRawPeak) winRawPeak = sa.rawPeak;
+        subSampleProgress += static_cast<uint32_t>(sa.n);
 
-        const float subSnr = sa.bandRms / std::max(noiseFloorBandRms, 0.0004f);
-        maxSnr = std::max(maxSnr, subSnr);
-        const float reqSnr = (voiceHoldFrames > 0) ? 1.40f : 1.52f;
-        const bool subIsVoice = sa.bandShapeOk && (subSnr >= reqSnr);
+        bool sliceIsVoice = lastFrameIsVoice;
+        if (subSampleProgress >= static_cast<uint32_t>(kSubSamples)) {
+            const double invWin = 1.0 / static_cast<double>(subSampleProgress);
+            const float fRawRms = static_cast<float>(std::sqrt(winRawSq * invWin));
+            const float fBandRms = static_cast<float>(std::sqrt(winBandSq * invWin));
+            const float fBandRatio = fBandRms / std::max(fRawRms, 1e-5f);
+            const float fZcr = static_cast<float>(winZc) / static_cast<float>(subSampleProgress);
+            const int32_t fPeak = winRawPeak;
+
+            const float floorDenom = std::max(noiseFloorBandRms, 0.0004f);
+            const float subSnr = fBandRms / floorDenom;
+            const float sibilantSnr = std::max(fBandRms, fRawRms * 0.45f) / floorDenom;
+            maxSnr = std::max(maxSnr, subSnr);
+
+            const float reqSnr = (voiceHoldFrames > 0) ? 1.40f : 1.52f;
+            const bool voicedFormant = (fPeak >= 20 && fBandRms >= 0.00040f) &&
+                                       (fBandRatio >= 0.28f) &&
+                                       (fZcr >= 0.0092f && fZcr <= 0.58f) &&
+                                       (subSnr >= reqSnr);
+            const bool unvoicedSibilant = (fPeak >= 28 && fRawRms >= 0.00055f) &&
+                                          (fBandRatio >= 0.16f) &&
+                                          (fZcr > 0.58f && fZcr <= 0.88f) &&
+                                          (sibilantSnr >= (voiceHoldFrames > 0 ? 1.80f : 2.30f));
+            const bool subIsVoice = voicedFormant || unvoicedSibilant;
+            lastFrameIsVoice = subIsVoice;
+            sliceIsVoice = subIsVoice;
+
+            // Update minimum-statistics noise floor: downward drops always apply, but never rotate or
+            // overwrite buckets upward during confirmed voiced speech (prevents >1.92s speech self-poisoning).
+            if (fBandRms < 0.00025f) {
+                const float low = std::max(fBandRms, 0.00035f);
+                for (size_t b = 0; b < kMinBuckets; ++b) minBuckets[b] = std::min(minBuckets[b], low);
+            } else {
+                minBuckets[curBucket] = std::min(minBuckets[curBucket], std::max(fBandRms, 0.00035f));
+            }
+            if (!subIsVoice && ++bucketFrames >= 8u) {
+                bucketFrames = 0;
+                curBucket = (curBucket + 1u) % static_cast<uint32_t>(kMinBuckets);
+                minBuckets[curBucket] = std::max(fBandRms, 0.00035f);
+            }
+            float minFloor = 1.0f;
+            for (size_t b = 0; b < kMinBuckets; ++b) minFloor = std::min(minFloor, minBuckets[b]);
+            noiseFloorBandRms = std::clamp(minFloor, 0.00035f, 0.042f);
+
+            // Smooth monotonic boost-only envelope: signals above kTargetQuietRms taper smoothly to 1.0x
+            // without wiping quietSpeechRms on single stressed-syllable peaks.
+            const float effSnr = std::max(subSnr, sibilantSnr);
+            if (subIsVoice) {
+                if (fRawRms < kTargetQuietRms && effSnr >= 1.52f) {
+                    if (quietVoiceFrames == 0) {
+                        quietSpeechRms = fRawRms;
+                    } else {
+                        quietSpeechRms = quietSpeechRms * 0.65f + fRawRms * 0.35f;
+                    }
+                    quietVoiceFrames = std::min(quietVoiceFrames + 1u, 100u);
+                } else {
+                    quietSpeechRms = (quietSpeechRms <= 0.0f)
+                        ? fRawRms
+                        : (quietSpeechRms * 0.65f + fRawRms * 0.35f);
+                    if (quietSpeechRms >= kTargetQuietRms) {
+                        voiceHoldFrames = 0;
+                        if (currentGain <= 1.01f) quietVoiceFrames = 0;
+                        else if (quietVoiceFrames > 0) --quietVoiceFrames;
+                    } else if (currentGain <= 1.01f && quietVoiceFrames > 0) {
+                        --quietVoiceFrames;
+                    }
+                }
+            } else if (quietVoiceFrames > 0 && voiceHoldFrames == 0) {
+                --quietVoiceFrames;
+                if (quietVoiceFrames == 0) quietSpeechRms = 0.0f;
+            }
+
+            float targetGain = 1.0f;
+            if (subIsVoice && quietVoiceFrames >= kQuietConfirmFrames && quietSpeechRms < kTargetQuietRms) {
+                voiceHoldFrames = 24u; // 480 ms inter-syllable hold while quiet speaker is active
+                const float noiseSafeCap = std::clamp(
+                    kMaxBoostedFloor / std::max(noiseFloorBandRms, 0.00045f), 1.0f, kMaxGain);
+                const float desired = std::pow(kTargetQuietRms / std::max(quietSpeechRms, 0.0020f), 0.95f);
+                targetGain = std::clamp(desired, 1.0f, noiseSafeCap);
+            } else if (!subIsVoice && currentGain > 1.0f) {
+                if (voiceHoldFrames > 0) {
+                    --voiceHoldFrames;
+                    targetGain = currentGain;
+                } else {
+                    targetGain = 1.0f + (currentGain - 1.0f) * 0.96f;
+                    if (targetGain < 1.02f) targetGain = 1.0f;
+                }
+            }
+            latchedTargetGain = targetGain;
+
+            subSampleProgress = 0;
+            winZc = 0;
+            winRawPeak = 0;
+            winRawSq = 0.0;
+            winBandSq = 0.0;
+        } else if (subSampleProgress >= 160u) {
+            const double invWin = 1.0 / static_cast<double>(subSampleProgress);
+            const float pRawRms = static_cast<float>(std::sqrt(winRawSq * invWin));
+            const float pBandRms = static_cast<float>(std::sqrt(winBandSq * invWin));
+            const float pBandRatio = pBandRms / std::max(pRawRms, 1e-5f);
+            const float pZcr = static_cast<float>(winZc) / static_cast<float>(subSampleProgress);
+            const float pSnr = pBandRms / std::max(noiseFloorBandRms, 0.0004f);
+            maxSnr = std::max(maxSnr, pSnr);
+            sliceIsVoice = (winRawPeak >= 20 && pBandRms >= 0.00040f && pBandRatio >= 0.28f &&
+                            pZcr >= 0.0092f && pZcr <= 0.65f && pSnr >= 1.52f);
+        }
+
+        if (sliceIsVoice) voicedWeightSamples += sa.n;
 
         const size_t lookEnd = std::min(subCount - 1u, k + kLookaheadFrames);
         int32_t lookaheadMaxPeak = sa.rawPeak;
@@ -428,48 +573,13 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
             if (subs[j].rawPeak > lookaheadMaxPeak) lookaheadMaxPeak = subs[j].rawPeak;
         }
 
-        // Transparent boost-only tracking: normal/loud audio (>= -35 dBFS) resets quiet state
-        // immediately so gain stays strictly 1.0x (bit-exact raw PCM). Only genuinely sustained
-        // ultra-quiet voiced speech (< -35 dBFS for >= 140 ms) engages floor-safe lift.
-        const bool loudAudio = (sa.rawRms >= kQuietSpeechRms || sa.rawPeak >= 6000);
-        if (subIsVoice) {
-            ++voicedSubCount;
-            if (loudAudio) {
-                quietVoiceFrames = 0;
-                voiceHoldFrames = 0;
-                quietSpeechRms = 0.0f;
-            } else if (subSnr >= 1.52f) {
-                quietVoiceFrames = std::min(quietVoiceFrames + 1u, 100u);
-                quietSpeechRms = (quietSpeechRms <= 0.0f) ? sa.rawRms : (quietSpeechRms * 0.65f + sa.rawRms * 0.35f);
-            }
-        } else if (loudAudio) {
-            quietVoiceFrames = 0;
-            voiceHoldFrames = 0;
-            quietSpeechRms = 0.0f;
-        } else if (quietVoiceFrames > 0 && voiceHoldFrames == 0) {
-            --quietVoiceFrames;
-        }
-
-        float targetGain = 1.0f;
-        if (!loudAudio && subIsVoice && quietVoiceFrames >= kQuietConfirmFrames) {
-            voiceHoldFrames = 24u; // 480 ms inter-syllable hold while quiet speaker is active
-            const float maxBoostedFloor = (noiseFloorBandRms >= 0.0022f) ? 0.045f : 0.020f;
-            const float noiseSafeCap = std::clamp(maxBoostedFloor / std::max(noiseFloorBandRms, 0.00045f), 1.0f, kMaxGain);
-            const float desired = kTargetQuietRms / std::max(quietSpeechRms, 0.0022f);
-            targetGain = std::clamp(desired, 1.0f, noiseSafeCap);
-        } else if (!loudAudio && currentGain > 1.0f) {
-            if (voiceHoldFrames > 0) {
-                --voiceHoldFrames;
-                targetGain = currentGain;
-            } else {
-                targetGain = 1.0f + (currentGain - 1.0f) * 0.96f;
-                if (targetGain < 1.02f) targetGain = 1.0f;
-            }
-        }
-
-        const float peakSafeGain = (lookaheadMaxPeak > 0) ? (27800.0f / static_cast<float>(lookaheadMaxPeak)) : kMaxGain;
+        float targetGain = latchedTargetGain;
+        const float peakSafeGain = (lookaheadMaxPeak > 0)
+            ? (27800.0f / static_cast<float>(lookaheadMaxPeak))
+            : kMaxGain;
         if (targetGain > peakSafeGain) targetGain = std::max(1.0f, peakSafeGain);
 
+        const float stepFrac = static_cast<float>(sa.n) / static_cast<float>(kSubSamples);
         float startGain = currentGain;
         float nextGain = currentGain;
         if (targetGain < currentGain) {
@@ -477,16 +587,18 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
                 startGain = std::min(currentGain, std::max(1.0f, 29000.0f / static_cast<float>(sa.rawPeak)));
                 nextGain = targetGain;
             } else {
-                nextGain = currentGain * 0.45f + targetGain * 0.55f;
+                const float keep = (sa.n == kSubSamples) ? 0.45f : std::pow(0.45f, stepFrac);
+                nextGain = currentGain * keep + targetGain * (1.0f - keep);
                 if (targetGain <= 1.0f && nextGain < 1.015f) nextGain = 1.0f;
             }
         } else {
-            nextGain = currentGain * 0.55f + targetGain * 0.45f;
+            const float keep = (sa.n == kSubSamples) ? 0.55f : std::pow(0.55f, stepFrac);
+            nextGain = currentGain * keep + targetGain * (1.0f - keep);
         }
 
         if (std::fabs(startGain - 1.0f) < 1e-4f && std::fabs(nextGain - 1.0f) < 1e-4f) {
             if (sa.rawPeak > st.leveledPeak) st.leveledPeak = sa.rawPeak;
-            totalLevSq += static_cast<double>(sa.rawRms) * static_cast<double>(sa.rawRms) * static_cast<double>(sa.n);
+            totalLevSq += sa.rawSq;
             currentGain = 1.0f;
             continue;
         }
@@ -494,9 +606,7 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
         const float invN = 1.0f / static_cast<float>(sa.n);
         for (size_t i = 0; i < sa.n; ++i) {
             const float g = startGain + (nextGain - startGain) * (static_cast<float>(i + 1) * invN);
-            float y = (static_cast<float>(sub[i]) / 32768.0f) * g;
-            if (y > 0.88f) y = 0.88f + 0.119f * std::tanh((y - 0.88f) / 0.119f);
-            else if (y < -0.88f) y = -0.88f - 0.119f * std::tanh((-y - 0.88f) / 0.119f);
+            const float y = softKneeLimitUnit((static_cast<float>(sub[i]) / 32768.0f) * g);
             const int16_t outS = clampToInt16(y);
             sub[i] = outS;
             const int32_t oa = (outS == -32768) ? 32767 : (outS < 0 ? -outS : outS);
@@ -509,7 +619,7 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
 
     st.rawRms = static_cast<float>(std::sqrt(totalRawSq / static_cast<double>(count)));
     st.leveledRms = static_cast<float>(std::sqrt(totalLevSq / static_cast<double>(count)));
-    st.voiceRatio = (subCount > 0) ? (static_cast<float>(voicedSubCount) / static_cast<float>(subCount)) : 0.0f;
+    st.voiceRatio = static_cast<float>(voicedWeightSamples) / static_cast<float>(count);
     st.localSnr = maxSnr;
     st.appliedGain = currentGain;
     return st;

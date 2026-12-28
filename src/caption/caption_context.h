@@ -69,7 +69,8 @@ bool parseCaptionContextReply(const std::string& rawReply, CaptionSessionContext
 CaptionSessionContext mergeCaptionContextTurn(const CaptionSessionContext& prevCtx,
                                               const CaptionSessionContext& incoming,
                                               bool hasScreenshot,
-                                              bool windowSwitched);
+                                              bool windowSwitched,
+                                              const std::string& recentDialogue = {});
 
 // Formats active app/window metadata (ignoring HoverDict itself, desktop shell, and OS utilities)
 // into a compact 1-line hint, and detects material app/video/tab title switches.

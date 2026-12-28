@@ -61,8 +61,8 @@ void setLayerBorder(CALayer* layer, CGFloat width, const ui::RgbaColor& c, float
 }
 
 uint64_t packLineStyleSignature(bool dark,
-                                bool transparentStyle,
-                                bool primary,
+                                uint64_t transMixBucket,
+                                uint64_t toneBucket,
                                 const ui::CaptionTransStyle& st,
                                 int scaleBucket) {
     const uint64_t r = static_cast<uint64_t>(std::lround(std::clamp(st.textColor.r, 0.0f, 1.0f) * 255.0f));
@@ -70,11 +70,11 @@ uint64_t packLineStyleSignature(bool dark,
     const uint64_t b = static_cast<uint64_t>(std::lround(std::clamp(st.textColor.b, 0.0f, 1.0f) * 255.0f));
     const uint64_t strip = static_cast<uint64_t>(std::lround(std::clamp(st.lineStripAlpha, 0.0f, 1.0f) * 100.0f));
     const uint64_t flags = (dark ? 1ULL : 0ULL) |
-                           (transparentStyle ? 2ULL : 0ULL) |
-                           (primary ? 4ULL : 0ULL) |
-                           (st.drawOutline ? 8ULL : 0ULL) |
-                           (st.drawShadow ? 16ULL : 0ULL);
-    return (static_cast<uint64_t>(scaleBucket & 0x3FF) << 40u) |
+                           ((toneBucket & 0x7ULL) << 1u) |
+                           (st.drawOutline ? 16ULL : 0ULL) |
+                           (st.drawShadow ? 32ULL : 0ULL);
+    return ((transMixBucket & 0x3FULL) << 50u) |
+           (static_cast<uint64_t>(scaleBucket & 0x3FF) << 40u) |
            (strip << 32u) | (r << 24u) | (g << 16u) | (b << 8u) | flags;
 }
 
@@ -413,7 +413,8 @@ using MacDragKind = ui::CaptionDragKind;
     uint64_t _styleSig;
     uint64_t _usedGen;
     hoverdict::ui::RgbaColor _fillCol;
-    bool _transparentStyle;
+    float _transMix;
+    float _cardShadowAlpha;
     bool _drawOutline;
     bool _drawShadow;
     float _padX;
@@ -479,6 +480,8 @@ struct MacCaptionPanel::Impl {
 
     bool visible = false;
     bool minimized = false;
+    bool pausedByMinimize = false;
+    uint32_t quietMeterTicks = 0;
     bool dark = true;
     std::string theme = "dark";
     UiLang uiLang = UiLang::En;
@@ -911,11 +914,12 @@ struct MacCaptionPanel::Impl {
     }
 
     void syncPanelBackdropProperties() {
-        // Activate behind-window blur ONLY during brief transparent-mode hover; Card mode renders a crisp
-        // near-opaque CoreAnimation card with zero behind-window live video blur overhead in WindowServer.
-        const float glassHover = (state.locked || !state.transparentMode)
-            ? 0.0f
-            : std::clamp(state.glassMix, 0.0f, 1.0f);
+        // Activate behind-window blur only during transparent-mode hover (and cross-fade cleanly by transMix
+        // when transitioning Transparent -> Card so keepGlassUnderCard never snaps off on frame 0).
+        const float bm = std::clamp(state.backdropMix, 0.0f, 1.0f);
+        const float transMix = std::clamp(1.0f - bm, 0.0f, 1.0f);
+        const float paneGlass = state.locked ? 0.0f : std::clamp(state.glassMix, 0.0f, 1.0f);
+        const float glassHover = paneGlass * transMix;
         const float glassAlpha = 0.72f * glassHover;
         const int glassHidden = (glassAlpha <= 0.005f) ? 1 : 0;
         if (glassView) {
@@ -945,7 +949,11 @@ struct MacCaptionPanel::Impl {
         const int scaleBucket = static_cast<int>(std::lround(scale * 100.0));
 
         const float bm = std::clamp(state.backdropMix, 0.0f, 1.0f);
+        const float transMix = std::clamp(1.0f - bm, 0.0f, 1.0f);
         const float paneGlass = state.locked ? 0.0f : std::clamp(state.glassMix, 0.0f, 1.0f);
+        const float glassHover = paneGlass * transMix;
+        const uint64_t mixBucket = static_cast<uint64_t>(std::lround(transMix * 24.0f));
+        const uint64_t glassBucket = static_cast<uint64_t>(std::lround(glassHover * 24.0f));
         const bool paused = state.displayedSnapshot.paused;
         const float ta = state.locked ? 0.0f : std::clamp(state.toolbarReveal, 0.0f, 1.0f);
         const float unhoveredBase = state.locked
@@ -985,17 +993,17 @@ struct MacCaptionPanel::Impl {
 
         // 2) Hover Frosted-Glass chrome
         setFrameIfChanged(glassChromeLayer, bounds);
-        const BOOL glassHidden = (paneGlass <= 0.01f) ? YES : NO;
+        const BOOL glassHidden = (glassHover <= 0.01f) ? YES : NO;
         setHiddenIfChanged(glassChromeLayer, glassHidden);
         if (!glassHidden) {
-            setOpacityIfChanged(glassChromeLayer, paneGlass);
+            setOpacityIfChanged(glassChromeLayer, glassHover);
             setFrameIfChanged(glassTintLayer, bounds);
             setFrameIfChanged(glassTopCrownLayer, CGRectMake(1.0, 1.0, std::max<CGFloat>(0.0, w - 2.0),
                                                              std::max<CGFloat>(0.0, std::min<CGFloat>(h - 2.0, 34.0))));
             setFrameIfChanged(glassOuterRingLayer, CGRectInset(bounds, 0.5, 0.5));
             setFrameIfChanged(glassInnerRingLayer, CGRectInset(bounds, 1.2, 1.2));
 
-            const bool showCaps = (!state.locked && state.transparentMode && ta > 0.02f);
+            const bool showCaps = (!state.locked && glassHover > 0.02f && ta > 0.02f);
             setHiddenIfChanged(glassLeftCapLayer, !showCaps);
             setHiddenIfChanged(glassRightCapLayer, !showCaps);
             if (showCaps) {
@@ -1017,11 +1025,11 @@ struct MacCaptionPanel::Impl {
         setHiddenIfChanged(unhoveredLayer, (unhoveredAlpha <= 0.02f) ? YES : NO);
         if (unhoveredAlpha > 0.02f) {
             setOpacityIfChanged(unhoveredLayer, unhoveredAlpha);
-            const uint64_t sig = (static_cast<uint64_t>(scaleBucket) << 16u) |
+            const uint64_t sig = (mixBucket << 28u) |
+                                 (static_cast<uint64_t>(scaleBucket) << 16u) |
                                  (static_cast<uint64_t>(uiLang) << 8u) |
                                  (paused ? 1ULL : 0ULL) |
-                                 (dark ? 2ULL : 0ULL) |
-                                 (state.transparentMode ? 4ULL : 0ULL);
+                                 (dark ? 2ULL : 0ULL);
             if (sig != lastUnhoveredSig) {
                 lastUnhoveredSig = sig;
                 unhoveredLayer.contentsScale = scale;
@@ -1035,11 +1043,11 @@ struct MacCaptionPanel::Impl {
         setHiddenIfChanged(unlockPillLayer, (!state.locked || ua <= 0.01f) ? YES : NO);
         if (state.locked && ua > 0.01f) {
             setOpacityIfChanged(unlockPillLayer, ua);
-            const uint64_t sig = (static_cast<uint64_t>(scaleBucket) << 16u) |
+            const uint64_t sig = (mixBucket << 28u) |
+                                 (static_cast<uint64_t>(scaleBucket) << 16u) |
                                  (static_cast<uint64_t>(uiLang) << 8u) |
                                  (state.unlockPillHovered ? 1ULL : 0ULL) |
-                                 (dark ? 2ULL : 0ULL) |
-                                 (state.transparentMode ? 4ULL : 0ULL);
+                                 (dark ? 2ULL : 0ULL);
             if (sig != lastUnlockSig) {
                 lastUnlockSig = sig;
                 unlockPillLayer.contentsScale = scale;
@@ -1053,7 +1061,8 @@ struct MacCaptionPanel::Impl {
         setHiddenIfChanged(toolbarLayer, (state.locked || ta <= 0.02f) ? YES : NO);
         if (!state.locked && ta > 0.02f) {
             setOpacityIfChanged(toolbarLayer, ta);
-            const uint64_t sig = (static_cast<uint64_t>(state.alwaysOnTop ? 1ULL : 0ULL) << 49u) |
+            const uint64_t sig = ((glassBucket & 0x3FULL) << 51u) |
+                                 (static_cast<uint64_t>(state.alwaysOnTop ? 1ULL : 0ULL) << 49u) |
                                  (static_cast<uint64_t>(!state.displayedSnapshot.segments.empty() ? 1ULL : 0ULL) << 48u) |
                                  (static_cast<uint64_t>(winWPts & 0xFFFF) << 32u) |
                                  (static_cast<uint64_t>(scaleBucket & 0x3FF) << 22u) |
@@ -1082,10 +1091,10 @@ struct MacCaptionPanel::Impl {
             const uint64_t sig = (txtHash ^ (static_cast<uint64_t>(std::lround(er.width())) << 17u) ^
                                   (static_cast<uint64_t>(std::lround(er.height())) << 29u) ^
                                   (static_cast<uint64_t>(scaleBucket & 0x3FF) << 40u) ^
+                                  (mixBucket << 50u) ^
                                   (static_cast<uint64_t>(hoveredControl) << 5u) ^
                                   (state.locked ? 1ULL : 0ULL) ^
                                   (dark ? 2ULL : 0ULL) ^
-                                  (state.transparentMode ? 4ULL : 0ULL) ^
                                   (errorBannerContent.showRetry ? 8ULL : 0ULL) ^
                                   (errorBannerContent.showSwitchModel ? 16ULL : 0ULL)) | 1ULL;
             if (sig != lastErrorBannerSig) {
@@ -1101,9 +1110,10 @@ struct MacCaptionPanel::Impl {
         if (showJump) {
             const auto& jr = chrome.jumpLivePillDip;
             setFrameIfChanged(jumpLiveLayer, CGRectMake(jr.left, jr.top, jr.width(), jr.height()));
-            const uint64_t sig = (static_cast<uint64_t>(scaleBucket) << 16u) |
-                                 (static_cast<uint64_t>(uiLang) << 8u) |
-                                 (static_cast<uint64_t>(std::lround(jr.width())) << 1u) |
+            const uint64_t sig = (static_cast<uint64_t>(scaleBucket) << 18u) |
+                                 (static_cast<uint64_t>(uiLang) << 10u) |
+                                 (static_cast<uint64_t>(std::lround(jr.width())) << 2u) |
+                                 ((hoveredControl == ui::CaptionControlHit::JumpLivePill) ? 2ULL : 0ULL) |
                                  (dark ? 1ULL : 0ULL);
             if (sig != lastJumpSig) {
                 lastJumpSig = sig;
@@ -1118,9 +1128,9 @@ struct MacCaptionPanel::Impl {
         if (showGrip) {
             setFrameIfChanged(resizeGripLayer, CGRectMake(w - 14.0, h - 14.0, 14.0, 14.0));
             setOpacityIfChanged(resizeGripLayer, ta);
-            const uint64_t sig = (static_cast<uint64_t>(scaleBucket) << 8u) |
-                                 (dark ? 1ULL : 0ULL) |
-                                 (state.transparentMode ? 2ULL : 0ULL);
+            const uint64_t sig = (glassBucket << 18u) |
+                                 (static_cast<uint64_t>(scaleBucket) << 8u) |
+                                 (dark ? 1ULL : 0ULL);
             if (sig != lastGripSig) {
                 lastGripSig = sig;
                 resizeGripLayer.contentsScale = scale;
@@ -1133,8 +1143,12 @@ struct MacCaptionPanel::Impl {
 
     void syncMeterLayers() {
         if (!contentView || !contentView.layer) return;
-        const bool transStyleActive = state.transparentMode;
-        const auto pal = ui::getThemePalette(transStyleActive ? true : dark);
+        const float bm = std::clamp(state.backdropMix, 0.0f, 1.0f);
+        const float transMix = std::clamp(1.0f - bm, 0.0f, 1.0f);
+        const float paneGlass = state.locked ? 0.0f : std::clamp(state.glassMix, 0.0f, 1.0f);
+        const float gm = paneGlass * transMix;
+        const uint64_t gmBucket = static_cast<uint64_t>(std::lround(gm * 16.0f));
+        const auto pal = ui::getThemePalette(dark);
         const bool paused = state.displayedSnapshot.paused;
         const float clamped = paused ? 0.0f : std::clamp(state.liveMeterSmoothed, 0.0f, 1.0f);
         const bool lit = !paused && (clamped > 0.03f);
@@ -1148,7 +1162,7 @@ struct MacCaptionPanel::Impl {
 
         const bool showToolbar = visible && !minimized && !state.locked && (state.toolbarReveal > 0.02f);
         const bool showUnhovered = visible && !minimized && !paused &&
-                                   (state.backdropMix > 0.02f) && (state.toolbarReveal < 0.74f);
+                                   (bm > 0.02f) && (state.toolbarReveal < 0.74f);
         const float tbLeftX = chrome.meterSlotDip.left + 2.0f;
         const float tbMidY = (chrome.pauseBtnDip.top + chrome.pauseBtnDip.bottom) * 0.5f;
 
@@ -1158,7 +1172,7 @@ struct MacCaptionPanel::Impl {
             (paused ? 4ULL : 0ULL) |
             (lit ? 8ULL : 0ULL) |
             (dark ? 16ULL : 0ULL) |
-            (transStyleActive ? 32ULL : 0ULL) |
+            ((gmBucket & 0x1FULL) << 44u) |
             (static_cast<uint64_t>(static_cast<int>(qH[0]) & 0x1F) << 8u) |
             (static_cast<uint64_t>(static_cast<int>(qH[1]) & 0x1F) << 13u) |
             (static_cast<uint64_t>(static_cast<int>(qH[2]) & 0x1F) << 18u) |
@@ -1191,12 +1205,8 @@ struct MacCaptionPanel::Impl {
             if (cg) CGColorRelease(cg);
         };
 
-        const ui::RgbaColor cMeterAct = transStyleActive
-            ? ui::RgbaColor{ 0.49f, 0.84f, 1.0f, 1.0f }
-            : pal.accentText;
-        const ui::RgbaColor cMeterDim = transStyleActive
-            ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.36f }
-            : pal.textMuted.withAlpha(0.42f);
+        const ui::RgbaColor cMeterAct = lerpRgba(pal.accentText, { 0.49f, 0.84f, 1.0f, 1.0f }, gm);
+        const ui::RgbaColor cMeterDim = lerpRgba(pal.textMuted.withAlpha(0.42f), { 1.0f, 1.0f, 1.0f, 0.36f }, gm);
 
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -1214,9 +1224,10 @@ struct MacCaptionPanel::Impl {
         const float effScrollY = state.effectiveScrollY(static_cast<float>(currentBackingScale()));
         const CGFloat scale = currentBackingScale();
         const int scaleBucket = static_cast<int>(std::lround(scale * 100.0));
-        const bool transStyleActive = state.transparentMode;
+        const float bm = std::clamp(state.backdropMix, 0.0f, 1.0f);
+        const float transMix = std::clamp(1.0f - bm, 0.0f, 1.0f);
+        const uint64_t mixBucket = static_cast<uint64_t>(std::lround(transMix * 24.0f));
         const auto cardPal = ui::getThemePalette(dark);
-        const auto statusPal = ui::getThemePalette(transStyleActive ? true : dark);
 
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -1250,13 +1261,18 @@ struct MacCaptionPanel::Impl {
                     statusTextLayer.fontSize = 13.5;
                 }
                 const int statusStyleKey = (state.displayedSnapshot.isErrorStatus ? 1 : 0) |
-                                           (transStyleActive ? 2 : 0) |
-                                           (dark ? 4 : 0) |
-                                           (scaleBucket << 4);
+                                           (dark ? 2 : 0) |
+                                           (static_cast<int>(mixBucket) << 3) |
+                                           (scaleBucket << 10);
                 if (statusStyleKey != lastStatusStyleKey) {
                     lastStatusStyleKey = statusStyleKey;
-                    CGColorRef fg = createCgColor(
-                        state.displayedSnapshot.isErrorStatus ? statusPal.warning : statusPal.textSecondary, 0.82f);
+                    const ui::RgbaColor cardSt = state.displayedSnapshot.isErrorStatus
+                        ? cardPal.warning
+                        : cardPal.textSecondary.withAlpha(0.86f);
+                    const ui::RgbaColor transSt = state.displayedSnapshot.isErrorStatus
+                        ? ui::RgbaColor{ 1.0f, 0.86f, 0.38f, 1.0f }
+                        : ui::RgbaColor{ transStyle.textColor.r, transStyle.textColor.g, transStyle.textColor.b, 1.0f };
+                    CGColorRef fg = createCgColor(lerpRgba(cardSt, transSt, transMix), 1.0f);
                     statusTextLayer.foregroundColor = fg;
                     if (fg) CGColorRelease(fg);
                     statusTextLayer.contentsScale = scale;
@@ -1277,12 +1293,12 @@ struct MacCaptionPanel::Impl {
         if (!statusTextLayer.hidden) statusTextLayer.hidden = YES;
         const uint64_t syncGen = ++lineLayerSyncGen;
         const ui::RgbaColor amberPulseCol{ 0.99f, 0.75f, 0.22f, 1.0f };
-        const ui::RgbaColor srcBaseCol = (dark || transStyleActive)
-            ? ui::RgbaColor{ 0.22f, 0.74f, 0.97f, 1.0f }
-            : ui::RgbaColor{ 0.01f, 0.52f, 0.78f, 1.0f };
-        const ui::RgbaColor trBaseCol = (dark || transStyleActive)
-            ? ui::RgbaColor{ 0.20f, 0.83f, 0.60f, 1.0f }
-            : ui::RgbaColor{ 0.02f, 0.59f, 0.41f, 1.0f };
+        const ui::RgbaColor srcBaseCol = lerpRgba(
+            dark ? ui::RgbaColor{ 0.22f, 0.74f, 0.97f, 1.0f } : ui::RgbaColor{ 0.01f, 0.52f, 0.78f, 1.0f },
+            ui::RgbaColor{ 0.28f, 0.82f, 1.0f, 1.0f }, transMix);
+        const ui::RgbaColor trBaseCol = lerpRgba(
+            dark ? ui::RgbaColor{ 0.20f, 0.83f, 0.60f, 1.0f } : ui::RgbaColor{ 0.02f, 0.59f, 0.41f, 1.0f },
+            ui::RgbaColor{ 0.24f, 0.90f, 0.66f, 1.0f }, transMix);
 
         bool matchedOrigCaret = false;
         bool matchedTransCaret = false;
@@ -1307,13 +1323,14 @@ struct MacCaptionPanel::Impl {
                 static_cast<uint32_t>(std::lround(std::clamp(col.b, 0.0f, 1.0f) * 255.0f)) |
                 (1u << 24u);
 
-            if (transStyleActive) {
+            const float haloOp = ca * transMix;
+            if (haloOp > 0.02f) {
                 if (!CGRectEqualToRect(cache.haloFrame, nextHaloFrame)) {
                     halo.frame = nextHaloFrame;
                     cache.haloFrame = nextHaloFrame;
                 }
-                if (std::fabs(cache.opacity - ca) > 0.003f || !cache.haloVisible) {
-                    halo.opacity = ca;
+                if (std::fabs(halo.opacity - haloOp) > 0.003f || !cache.haloVisible) {
+                    halo.opacity = haloOp;
                 }
                 if (!cache.haloVisible) {
                     halo.hidden = NO;
@@ -1342,13 +1359,13 @@ struct MacCaptionPanel::Impl {
             return true;
         };
 
-        const float padX = (transStyleActive && transStyle.lineStripAlpha > 0.01f)
-            ? 7.0f
-            : (transStyleActive ? 2.5f : 1.0f);
-        const float padY = (transStyleActive && transStyle.lineStripAlpha > 0.01f)
-            ? 2.0f
-            : (transStyleActive ? 3.0f : 1.0f);
-        const bool useStrip = (transStyleActive && transStyle.lineStripAlpha > 0.01f);
+        const bool useStrip = (transMix > 0.02f && transStyle.lineStripAlpha > 0.01f);
+        const float padX = useStrip ? 7.0f : (transMix > 0.02f ? 2.5f : 1.5f);
+        const float padY = useStrip ? 2.0f : (transMix > 0.02f ? 3.0f : 1.5f);
+        const ui::RgbaColor cardPri = dark ? ui::RgbaColor{ 0.98f, 0.99f, 1.0f, 1.0f } : cardPal.textPrimary;
+        const ui::RgbaColor cardSec = dark ? ui::RgbaColor{ 0.84f, 0.88f, 0.94f, 0.92f }
+                                           : cardPal.textSecondary.withAlpha(cardPal.textSecondary.a * 0.92f);
+        const ui::RgbaColor transFg{ transStyle.textColor.r, transStyle.textColor.g, transStyle.textColor.b, 1.0f };
 
         for (const auto& blk : visualBlocks) {
             const auto& srcCurSnap = state.textAnim.sourceCursor();
@@ -1356,9 +1373,9 @@ struct MacCaptionPanel::Impl {
             const float focus = state.textAnim.segmentFocusFactor(
                 blk.segmentId, blk.isTail, chrome.tallFeedMode);
             const float cardSlotAlpha = 0.72f + 0.28f * focus;
-            const float lineAlpha = transStyleActive ? 1.0f : cardSlotAlpha;
+            const float lineAlpha = cardSlotAlpha + (1.0f - cardSlotAlpha) * transMix;
 
-            auto syncLineLayer = [&](int lineIdx, bool updateCursorSlot, bool isTransCursorSlot) {
+            auto syncLineLayer = [&](int lineIdx, float primaryToneMix, bool updateCursorSlot, bool isTransCursorSlot) {
                 if (lineIdx < 0) return;
                 const auto& rl = renderedLines[static_cast<size_t>(lineIdx)];
                 if (!rl.cached || rl.cached->lines.empty()) return;
@@ -1386,14 +1403,11 @@ struct MacCaptionPanel::Impl {
                 }
                 lyr->_usedGen = syncGen;
 
-                const bool primary = (rl.isTranslation || c.singlePrimary);
+                const uint64_t toneBucket = static_cast<uint64_t>(std::lround(std::clamp(primaryToneMix, 0.0f, 1.0f) * 6.0f));
                 const uint64_t styleSig = packLineStyleSignature(
-                    dark, transStyleActive, primary, transStyle, scaleBucket);
-                const ui::RgbaColor resolvedFill = transStyleActive
-                    ? ui::RgbaColor{ transStyle.textColor.r, transStyle.textColor.g, transStyle.textColor.b, 1.0f }
-                    : (primary ? (dark ? ui::RgbaColor{ 0.98f, 0.99f, 1.0f, 1.0f } : cardPal.textPrimary)
-                               : (dark ? ui::RgbaColor{ 0.84f, 0.88f, 0.94f, 0.90f }
-                                       : cardPal.textSecondary.withAlpha(cardPal.textSecondary.a * 0.90f)));
+                    dark, mixBucket, toneBucket, transStyle, scaleBucket);
+                const ui::RgbaColor cardCol = lerpRgba(cardSec, cardPri, primaryToneMix);
+                const ui::RgbaColor resolvedFill = lerpRgba(cardCol, transFg, transMix);
                 const float localX = winX - static_cast<float>(clipCg.origin.x);
                 const float feedY = (winY - vp.top) + effScrollY;
                 const float rightPad = useStrip ? 14.0f : padX;
@@ -1406,7 +1420,8 @@ struct MacCaptionPanel::Impl {
                 if (lyr->_layout.get() != rl.cached.get() || lyr->_styleSig != styleSig) {
                     lyr->_layout = rl.cached;
                     lyr->_styleSig = styleSig;
-                    lyr->_transparentStyle = transStyleActive;
+                    lyr->_transMix = transMix;
+                    lyr->_cardShadowAlpha = (dark && bm > 0.05f) ? bm : 0.0f;
                     lyr->_drawOutline = transStyle.drawOutline;
                     lyr->_drawShadow = transStyle.drawShadow;
                     lyr->_padX = padX;
@@ -1415,7 +1430,7 @@ struct MacCaptionPanel::Impl {
                     lyr.contentsScale = scale;
                     lyr.frame = targetFrame;
                     if (useStrip) {
-                        setLayerBg(lyr, { 0.02f, 0.03f, 0.05f, transStyle.lineStripAlpha });
+                        setLayerBg(lyr, { 0.02f, 0.03f, 0.05f, transStyle.lineStripAlpha * transMix });
                         lyr.cornerRadius = 5.0;
                     } else {
                         lyr.backgroundColor = nullptr;
@@ -1443,12 +1458,15 @@ struct MacCaptionPanel::Impl {
                 }
             };
 
+            const bool origIsPrimary = (blk.origLineIdx >= 0) &&
+                renderedLines[static_cast<size_t>(blk.origLineIdx)].cached &&
+                renderedLines[static_cast<size_t>(blk.origLineIdx)].cached->singlePrimary;
             const bool origMatchesSrc = (blk.origLineIdx >= 0 && blk.segmentId == srcCurSnap.segId);
             const bool transMatchesTr = (blk.transLineIdx >= 0 && blk.segmentId == trCurSnap.segId);
             const bool transFallbackSrc = (!transMatchesTr && blk.origLineIdx < 0 && blk.transLineIdx >= 0 &&
                                            blk.segmentId == srcCurSnap.segId && srcCurSnap.alpha > 0.02f);
-            syncLineLayer(blk.origLineIdx, origMatchesSrc, false);
-            syncLineLayer(blk.transLineIdx, transMatchesTr || transFallbackSrc, transMatchesTr);
+            syncLineLayer(blk.origLineIdx, origIsPrimary ? focus : 0.0f, origMatchesSrc, false);
+            syncLineLayer(blk.transLineIdx, focus, transMatchesTr || transFallbackSrc, transMatchesTr);
         }
 
         const auto& srcCurNow = state.textAnim.sourceCursor();
@@ -1567,7 +1585,7 @@ struct MacCaptionPanel::Impl {
         }
 
         const CaptionDisplayMode mode = state.displayedSnapshot.displayMode;
-        const float textMaxW = std::max(120.0f, chrome.feedViewportDip.width());
+        const float textMaxW = std::max(120.0f, chrome.feedViewportDip.width() - 4.0f);
         const float bodyH = std::max(32.0f, chrome.feedViewportDip.height());
         const int clampedFontPt = ui::clampCaptionFontSizePt(fontSizePt);
         const CGFloat transSz = static_cast<CGFloat>(clampedFontPt);
@@ -1728,11 +1746,15 @@ struct MacCaptionPanel::Impl {
         };
 
         float y = ui::kCaptionFeedTopPadDip;
+        size_t loBuilt = startIdx;
+        size_t hiBuilt = segs.size();
         if (viewportOnly && state.pinnedToLive && segs.size() > startIdx + 10) {
             std::vector<MacCaptionVisualBlock> revBlocks;
             float accumH = 0.0f;
             const float needH = bodyH + 72.0f;
+            loBuilt = segs.size();
             for (size_t i = segs.size(); i > startIdx; --i) {
+                loBuilt = i - 1;
                 MacCaptionVisualBlock blk;
                 if (!makeBlockForSeg(i - 1, blk)) continue;
                 accumH += blk.heightDip + ui::kCaptionSegmentBlockGapDip;
@@ -1759,6 +1781,8 @@ struct MacCaptionPanel::Impl {
                     }
                 }
             }
+            loBuilt = lo;
+            hiBuilt = hi;
             for (size_t i = lo; i < hi; ++i) {
                 MacCaptionVisualBlock blk;
                 if (!makeBlockForSeg(i, blk)) continue;
@@ -1769,7 +1793,25 @@ struct MacCaptionPanel::Impl {
             }
         }
 
-        const float totalFeedH = (y > ui::kCaptionFeedTopPadDip) ? (y - 3.0f) : 0.0f;
+        float totalFeedH = (y > ui::kCaptionFeedTopPadDip) ? (y - 3.0f) : 0.0f;
+        const size_t totalWindowSegs = segs.size() - startIdx;
+        const size_t coveredSegs = (hiBuilt > loBuilt) ? (hiBuilt - loBuilt) : 0;
+        if (viewportOnly && !visualBlocks.empty() && coveredSegs > 0 && coveredSegs < totalWindowSegs) {
+            const float slicePitch = (y - ui::kCaptionFeedTopPadDip) / static_cast<float>(coveredSegs);
+            const float prevAvgPitch = (state.totalFeedHeightDip > bodyH)
+                ? (state.totalFeedHeightDip / static_cast<float>(totalWindowSegs))
+                : slicePitch;
+            const float estPitch = std::max(slicePitch, prevAvgPitch);
+            const float leadOffset = static_cast<float>(loBuilt - startIdx) * estPitch;
+            const float tailExtra = static_cast<float>(segs.size() - hiBuilt) * estPitch;
+            if (leadOffset > 0.0f) {
+                for (auto& blk : visualBlocks) {
+                    blk.feedTopDip += leadOffset;
+                    blk.topDip += leadOffset;
+                }
+            }
+            totalFeedH = std::max(totalFeedH + leadOffset + tailExtra, state.totalFeedHeightDip);
+        }
         if (!viewportOnly && lineLayoutCache.size() > renderedLines.size() + 32) {
             for (auto it = lineLayoutCache.begin(); it != lineLayoutCache.end(); ) {
                 if (!it->second || it->second->usedGen != curGen) it = lineLayoutCache.erase(it);
@@ -1861,10 +1903,12 @@ struct MacCaptionPanel::Impl {
                 setLocked(!state.locked);
                 break;
             case ui::CaptionControlHit::LivePauseToggle: {
+                pausedByMinimize = false;
                 const bool nextP = !state.displayedSnapshot.paused;
                 state.displayedSnapshot.paused = nextP;
                 state.liveSnapshot.paused = nextP;
                 if (nextP) state.liveMeterSmoothed = 0.0f;
+                else quietMeterTicks = 0;
                 cancelCaretFadeTimer();
                 syncMeterTimer();
                 syncImmediate();
@@ -2029,9 +2073,12 @@ struct MacCaptionPanel::Impl {
     }
 
     bool needsIdleMeterTimer() const {
-        if (!visible || minimized) return false;
+        if (!visible || minimized || animPacer.isRunning()) return false;
         if (state.toolbarHoldUntilMs != 0) return true;
-        if (state.displayedSnapshot.active && state.isMeterVisible()) return true;
+        if (state.displayedSnapshot.active && state.isMeterVisible() &&
+            state.isSessionLiveUnpaused() && quietMeterTicks < 8u) {
+            return true;
+        }
         return false;
     }
 
@@ -2046,7 +2093,7 @@ struct MacCaptionPanel::Impl {
         if (meterTimer) return;
         Impl* raw = this;
         meterTimer = [NSTimer timerWithTimeInterval:0.16 repeats:YES block:^(NSTimer*) {
-            if (!raw->visible) {
+            if (!raw->visible || raw->minimized) {
                 [raw->meterTimer invalidate];
                 raw->meterTimer = nil;
                 return;
@@ -2058,16 +2105,31 @@ struct MacCaptionPanel::Impl {
                 raw->syncMeterTimer();
                 return;
             }
-            if (raw->animPacer.isRunning()) return;
-            if (!raw->state.displayedSnapshot.active || !raw->state.isMeterVisible()) {
+            if (raw->animPacer.isRunning() || !raw->state.displayedSnapshot.active ||
+                !raw->state.isMeterVisible() || !raw->state.isSessionLiveUnpaused()) {
                 raw->syncMeterTimer();
                 return;
             }
-            const float rawMeter = raw->cbs.queryLiveMeter
-                ? raw->cbs.queryLiveMeter()
-                : 0.0f;
+            const float rawMeter = raw->cbs.queryLiveMeter ? raw->cbs.queryLiveMeter() : 0.0f;
+            const float prevRendered = raw->state.lastRenderedMeter;
+            const bool wasLit = (prevRendered > 0.03f);
             if (raw->state.stepIdleMeter(0.16f, rawMeter)) {
-                raw->syncMeterLayers();
+                const float cur = raw->state.liveMeterSmoothed;
+                const bool settledZero = (prevRendered > 0.006f && cur <= 0.006f);
+                if (prevRendered < 0.0f || wasLit != (cur > 0.03f) || settledZero ||
+                    std::fabs(cur - prevRendered) >= 0.08f) {
+                    raw->syncMeterLayers();
+                } else {
+                    raw->state.lastRenderedMeter = prevRendered;
+                }
+            }
+            if (rawMeter <= 0.012f && raw->state.liveMeterSmoothed <= 0.008f) {
+                ++raw->quietMeterTicks;
+                if (raw->quietMeterTicks >= 8u && raw->state.toolbarHoldUntilMs == 0) {
+                    raw->syncMeterTimer();
+                }
+            } else {
+                raw->quietMeterTicks = 0;
             }
         }];
         meterTimer.tolerance = 0.04;
@@ -2085,6 +2147,7 @@ struct MacCaptionPanel::Impl {
         lastAnimTick = std::chrono::steady_clock::now();
         Impl* raw = this;
         animPacer.start(panel, [raw]() { raw->tickAnimation(); });
+        syncMeterTimer();
     }
 
     void tickAnimation() {
@@ -2204,15 +2267,24 @@ struct MacCaptionPanel::Impl {
             [lockHoverTimer invalidate];
             lockHoverTimer = nil;
 
-            state.displayedSnapshot.paused = state.liveSnapshot.paused = true;
-            state.liveMeterSmoothed = 0.0f;
-            if (cbs.onTogglePause) cbs.onTogglePause(true);
+            if (!state.displayedSnapshot.paused) {
+                pausedByMinimize = true;
+                state.displayedSnapshot.paused = state.liveSnapshot.paused = true;
+                state.liveMeterSmoothed = 0.0f;
+                if (cbs.onTogglePause) cbs.onTogglePause(true);
+            } else {
+                pausedByMinimize = false;
+            }
             if (cbs.onVisibilityChanged) cbs.onVisibilityChanged();
             return;
         }
 
-        state.displayedSnapshot.paused = state.liveSnapshot.paused = false;
-        if (cbs.onTogglePause) cbs.onTogglePause(false);
+        quietMeterTicks = 0;
+        if (pausedByMinimize) {
+            pausedByMinimize = false;
+            state.displayedSnapshot.paused = state.liveSnapshot.paused = false;
+            if (cbs.onTogglePause) cbs.onTogglePause(false);
+        }
 
         syncTopmostPolicy();
         applyPanelQuartzRect(true);
@@ -2230,8 +2302,12 @@ struct MacCaptionPanel::Impl {
 
     void drawChromeLayer(HoverDictCaptionChromeLayer* layer, CGContextRef ctx) {
         const auto toCg = [](const RectF& r) { return CGRectMake(r.left, r.top, r.width(), r.height()); };
-        const bool transStyleActive = state.transparentMode;
-        const auto pal = ui::getThemePalette(transStyleActive ? true : dark);
+        const float bm = std::clamp(state.backdropMix, 0.0f, 1.0f);
+        const float transMix = std::clamp(1.0f - bm, 0.0f, 1.0f);
+        const float paneGlass = state.locked ? 0.0f : std::clamp(state.glassMix, 0.0f, 1.0f);
+        const float gm = paneGlass * transMix;
+        const auto pal = ui::getThemePalette(dark);
+        const auto darkPal = ui::getThemePalette(true);
         const bool paused = state.displayedSnapshot.paused;
         NSFont* tbFont = macui::uiFont(11.5, NSFontWeightMedium);
 
@@ -2252,14 +2328,12 @@ struct MacCaptionPanel::Impl {
                 if (paused) {
                     const float pw = 18.0f + measure.pausedTextW + 8.0f;
                     const RectF pr{ 12.0f, 7.0f, 12.0f + pw, 25.0f };
-                    const ui::RgbaColor pBg = transStyleActive
-                        ? ui::RgbaColor{ 0.07f, 0.09f, 0.13f, 0.88f }
-                        : pal.warning.withAlpha(0.16f);
+                    const ui::RgbaColor pBg = lerpRgba(
+                        pal.warning.withAlpha(0.16f), { 0.07f, 0.09f, 0.13f, 0.88f }, transMix);
                     macui::fillRoundedRect(ctx, toCg(pr), 5.0, pBg, 1.0f);
-                    macui::strokeRoundedRect(ctx, toCg(pr), 5.0, 0.95, pal.warning, transStyleActive ? 0.82f : 0.56f);
-                    const ui::RgbaColor pFg = transStyleActive
-                        ? ui::RgbaColor{ 1.0f, 0.82f, 0.32f, 1.0f }
-                        : pal.warning;
+                    macui::strokeRoundedRect(ctx, toCg(pr), 5.0, 0.95, pal.warning, 0.56f + 0.26f * transMix);
+                    const ui::RgbaColor pFg = lerpRgba(
+                        pal.warning, { 1.0f, 0.82f, 0.32f, 1.0f }, transMix);
                     macui::fillRoundedRect(ctx, CGRectMake(pr.left + 5.7, (pr.top + pr.bottom) * 0.5 - 2.8, 5.6, 5.6),
                                            2.8, pFg, 0.96f);
                     drawMacPillText(ctx, pr, labels.pausedBadge, tbFont, macui::toNsColor(pFg, 0.96f), 16.0);
@@ -2270,17 +2344,15 @@ struct MacCaptionPanel::Impl {
                 break;
             }
             case MacChromeLayerKind::UnlockPill: {
-                const bool darkPill = transStyleActive || dark;
-                const ui::RgbaColor bgCol = darkPill
-                    ? ui::RgbaColor{ 0.07f, 0.09f, 0.13f, state.unlockPillHovered ? 0.96f : 0.90f }
-                    : (state.unlockPillHovered ? pal.controlHover : pal.controlBg);
-                const ui::RgbaColor bdCol = darkPill
-                    ? (state.unlockPillHovered ? ui::RgbaColor{ 0.38f, 0.68f, 1.0f, 0.96f }
-                                               : ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.32f })
-                    : (state.unlockPillHovered ? pal.accentBorder : pal.surfaceBorder);
-                const ui::RgbaColor fgCol = darkPill
-                    ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 1.0f }
-                    : pal.textPrimary;
+                const float darkMix = dark ? 1.0f : transMix;
+                const ui::RgbaColor bgCol = lerpRgba(
+                    (state.unlockPillHovered ? pal.controlHover : pal.controlBg).withAlpha(0.96f),
+                    { 0.07f, 0.09f, 0.13f, state.unlockPillHovered ? 0.96f : 0.90f }, darkMix);
+                const ui::RgbaColor bdCol = lerpRgba(
+                    (state.unlockPillHovered ? pal.accentBorder : pal.surfaceBorder).withAlpha(0.96f),
+                    state.unlockPillHovered ? ui::RgbaColor{ 0.38f, 0.68f, 1.0f, 0.96f }
+                                            : ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.32f }, darkMix);
+                const ui::RgbaColor fgCol = lerpRgba(pal.textPrimary, { 1.0f, 1.0f, 1.0f, 1.0f }, darkMix);
                 const CGRect b = layer.bounds;
                 const RectF localUr{ 0.0f, 0.0f, static_cast<float>(b.size.width), static_cast<float>(b.size.height) };
                 macui::fillRoundedRect(ctx, b, 6.0, bgCol, 1.0f);
@@ -2291,8 +2363,6 @@ struct MacCaptionPanel::Impl {
                 break;
             }
             case MacChromeLayerKind::Toolbar: {
-                const auto darkPal = ui::getThemePalette(true);
-                const float gm = transStyleActive ? 1.0f : 0.0f;
                 auto mixUi = [&](const ui::RgbaColor& cardC, float cardA, const ui::RgbaColor& glassC) {
                     return lerpRgba(cardC.withAlpha(cardA), glassC, gm);
                 };
@@ -2417,19 +2487,17 @@ struct MacCaptionPanel::Impl {
                 break;
             }
             case MacChromeLayerKind::ErrorBanner: {
-                const auto cardPal = ui::getThemePalette(dark);
-                const auto darkPal = ui::getThemePalette(true);
-                const float tm = transStyleActive ? 1.0f : 0.0f;
-                const auto eBg = lerpRgba(cardPal.warningSoft, { 0.07f, 0.09f, 0.13f, 0.90f }, tm);
-                const auto eBd = lerpRgba(cardPal.warningBorder, darkPal.warning.withAlpha(0.72f), tm);
-                const auto eDot = lerpRgba(cardPal.warning, { 1.0f, 0.84f, 0.34f, 1.0f }, tm);
-                const auto eFg = lerpRgba(cardPal.textPrimary, { 0.99f, 0.96f, 0.90f, 0.98f }, tm);
-                const auto eSec = lerpRgba(cardPal.textSecondary, { 0.88f, 0.92f, 0.98f, 0.86f }, tm);
-                const auto eBtnBg = lerpRgba(cardPal.controlBg.withAlpha(0.92f), { 1.0f, 1.0f, 1.0f, 0.11f }, tm);
-                const auto eBtnHov = lerpRgba(cardPal.controlHover, { 1.0f, 1.0f, 1.0f, 0.22f }, tm);
-                const auto eBtnBd = lerpRgba(cardPal.surfaceBorder, { 1.0f, 1.0f, 1.0f, 0.24f }, tm);
-                const auto eRetryHovBd = lerpRgba(cardPal.warningBorder, darkPal.warning.withAlpha(0.85f), tm);
-                const auto eSwitchHovBd = lerpRgba(cardPal.accentBorder, { 0.49f, 0.84f, 1.0f, 0.78f }, tm);
+                const float tm = transMix;
+                const auto eBg = lerpRgba(pal.warningSoft, { 0.07f, 0.09f, 0.13f, 0.90f }, tm);
+                const auto eBd = lerpRgba(pal.warningBorder, darkPal.warning.withAlpha(0.72f), tm);
+                const auto eDot = lerpRgba(pal.warning, { 1.0f, 0.84f, 0.34f, 1.0f }, tm);
+                const auto eFg = lerpRgba(pal.textPrimary, { 0.99f, 0.96f, 0.90f, 0.98f }, tm);
+                const auto eSec = lerpRgba(pal.textSecondary, { 0.88f, 0.92f, 0.98f, 0.86f }, tm);
+                const auto eBtnBg = lerpRgba(pal.controlBg.withAlpha(0.92f), { 1.0f, 1.0f, 1.0f, 0.11f }, tm);
+                const auto eBtnHov = lerpRgba(pal.controlHover, { 1.0f, 1.0f, 1.0f, 0.22f }, tm);
+                const auto eBtnBd = lerpRgba(pal.surfaceBorder, { 1.0f, 1.0f, 1.0f, 0.24f }, tm);
+                const auto eRetryHovBd = lerpRgba(pal.warningBorder, darkPal.warning.withAlpha(0.85f), tm);
+                const auto eSwitchHovBd = lerpRgba(pal.accentBorder, { 0.49f, 0.84f, 1.0f, 0.78f }, tm);
 
                 const auto& er = chrome.errorBannerDip;
                 auto toLocal = [&](const RectF& r) -> RectF {
@@ -2491,8 +2559,10 @@ struct MacCaptionPanel::Impl {
             case MacChromeLayerKind::JumpLive: {
                 const CGRect b = layer.bounds;
                 const RectF localJr{ 0.0f, 0.0f, static_cast<float>(b.size.width), static_cast<float>(b.size.height) };
-                macui::fillRoundedRect(ctx, b, 11.0, pal.accent, 0.96f);
-                drawMacPillText(ctx, localJr, labels.jumpLive, tbFont, [NSColor whiteColor]);
+                const bool hov = (hoveredControl == ui::CaptionControlHit::JumpLivePill);
+                macui::fillRoundedRect(ctx, b, 11.0, hov ? pal.accentHover : pal.accent, 0.96f);
+                macui::strokeRoundedRect(ctx, b, 11.0, 0.9, pal.accentBorder, 1.0f);
+                drawMacPillText(ctx, localJr, labels.jumpLive, tbFont, macui::toNsColor(pal.onAccent, 1.0f));
                 break;
             }
             case MacChromeLayerKind::ResizeGrip: {
@@ -2500,17 +2570,15 @@ struct MacCaptionPanel::Impl {
                 const CGFloat hDip = layer.bounds.size.height;
                 CGContextSaveGState(ctx);
                 CGContextSetLineCap(ctx, kCGLineCapRound);
-                if (transStyleActive) {
-                    CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.34);
+                if (gm > 0.02f) {
+                    CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.34 * gm);
                     CGContextSetLineWidth(ctx, 1.8);
                     CGContextBeginPath(ctx);
                     CGContextMoveToPoint(ctx, wDip - 11.0, hDip - 3.5); CGContextAddLineToPoint(ctx, wDip - 3.5, hDip - 11.0);
                     CGContextMoveToPoint(ctx, wDip - 7.5, hDip - 3.5);  CGContextAddLineToPoint(ctx, wDip - 3.5, hDip - 7.5);
                     CGContextStrokePath(ctx);
                 }
-                const auto gripCol = transStyleActive
-                    ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.65f }
-                    : pal.textMuted.withAlpha(0.38f);
+                const auto gripCol = lerpRgba(pal.textMuted.withAlpha(0.38f), { 1.0f, 1.0f, 1.0f, 0.65f }, gm);
                 CGContextSetRGBStrokeColor(ctx, gripCol.r, gripCol.g, gripCol.b, gripCol.a);
                 CGContextSetLineWidth(ctx, 1.0);
                 CGContextBeginPath(ctx);
@@ -2552,23 +2620,26 @@ struct MacCaptionPanel::Impl {
         }
     };
 
-    if (_transparentStyle) {
+    if (_transMix > 0.02f) {
         if (_drawShadow) {
-            CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, _drawOutline ? 0.56 : 0.80);
+            CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, (_drawOutline ? 0.56 : 0.80) * _transMix);
             drawLinesAt(0.0, -1.65);
             if (!_drawOutline) {
-                CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 0.36);
+                CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 0.36 * _transMix);
                 drawLinesAt(0.0, -2.55);
             }
         }
         if (_drawOutline) {
-            CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 0.90);
+            CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 0.90 * _transMix);
             constexpr CGFloat r = 0.92;
             drawLinesAt(-r, -r);
             drawLinesAt( r, -r);
             drawLinesAt(-r,  r);
             drawLinesAt( r,  r);
         }
+    } else if (_cardShadowAlpha > 0.05f) {
+        CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 0.52 * _cardShadowAlpha);
+        drawLinesAt(0.8, -1.0);
     }
     CGContextSetRGBFillColor(ctx, _fillCol.r, _fillCol.g, _fillCol.b, std::clamp<CGFloat>(_fillCol.a, 0.0, 1.0));
     drawLinesAt(0.0, 0.0);
@@ -2647,6 +2718,7 @@ struct MacCaptionPanel::Impl {
     (void)event;
     if (!_owner) return;
     _owner->state.mouseInside = true;
+    _owner->quietMeterTicks = 0;
     _owner->ensureAnimTimer(/*fullRate=*/true);
     _owner->syncMeterTimer();
 }
@@ -2728,7 +2800,7 @@ struct MacCaptionPanel::Impl {
     if (!_owner) return;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     bool tbVis = _owner->state.locked || !_owner->state.transparentMode ||
-                 _owner->state.mouseInside || _owner->state.toolbarReveal > 0.25f;
+                 _owner->state.mouseInside || _owner->state.toolbarReveal > 0.12f;
     auto ctrl = hoverdict::ui::hitTestCaptionControls(
         _owner->chrome, static_cast<float>(pt.x), static_cast<float>(pt.y), _owner->state.locked, tbVis);
     auto rsz = (ctrl == hoverdict::ui::CaptionControlHit::None)
@@ -2746,7 +2818,7 @@ struct MacCaptionPanel::Impl {
     if (!_owner) return;
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     bool tbVis = _owner->state.locked || !_owner->state.transparentMode ||
-                 _owner->state.mouseInside || _owner->state.toolbarReveal > 0.25f;
+                 _owner->state.mouseInside || _owner->state.toolbarReveal > 0.12f;
     auto ctrl = hoverdict::ui::hitTestCaptionControls(
         _owner->chrome, static_cast<float>(pt.x), static_cast<float>(pt.y), _owner->state.locked, tbVis);
     if (ctrl != hoverdict::ui::CaptionControlHit::None) {
@@ -2793,7 +2865,7 @@ struct MacCaptionPanel::Impl {
         _owner->pressedControl = hoverdict::ui::CaptionControlHit::None;
         NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
         bool tbVis = _owner->state.locked || !_owner->state.transparentMode ||
-                     _owner->state.mouseInside || _owner->state.toolbarReveal > 0.25f;
+                     _owner->state.mouseInside || _owner->state.toolbarReveal > 0.12f;
         auto cur = hoverdict::ui::hitTestCaptionControls(
             _owner->chrome, static_cast<float>(pt.x), static_cast<float>(pt.y), _owner->state.locked, tbVis);
         if (cur == fire) _owner->handleControlClick(fire);
@@ -2900,6 +2972,8 @@ void MacCaptionPanel::show(const AppConfig& cfg, const CaptionViewSnapshot& init
         impl_->state.resetForShow(initialSnap, cfg.captionTransparent, platform::monotonicMs(), 2200ULL, cfg.captionAlwaysOnTop);
         impl_->state.fadeAlpha = 1.0f;
         impl_->minimized = false;
+        impl_->pausedByMinimize = false;
+        impl_->quietMeterTicks = 0;
         impl_->hoveredControl = impl_->pressedControl = ui::CaptionControlHit::None;
         impl_->hoverResize = impl_->activeDrag = MacDragKind::None;
         impl_->lastBackdropStyleKey = -1;
@@ -2937,6 +3011,8 @@ void MacCaptionPanel::hide() {
     @autoreleasepool {
         impl_->visible = false;
         impl_->minimized = false;
+        impl_->pausedByMinimize = false;
+        impl_->quietMeterTicks = 0;
         impl_->state.resetForHide();
         impl_->layoutDirty = false;
         impl_->stopAnimTimer();
@@ -3056,6 +3132,12 @@ void MacCaptionPanel::applyConfig(const AppConfig& cfg) {
 
 void MacCaptionPanel::applySnapshot(const CaptionViewSnapshot& snap) {
     @autoreleasepool {
+        if (!impl_->minimized || !snap.paused) impl_->pausedByMinimize = false;
+        if (snap.active && !snap.paused && (snap.hearingSpeech || snap.meterLevel > 0.015f)) {
+            const bool wasQuiet = (impl_->quietMeterTicks >= 8u);
+            impl_->quietMeterTicks = 0;
+            if (wasQuiet && impl_->visible && !impl_->minimized) impl_->syncMeterTimer();
+        }
         bool immediateVisual = false;
         if (!impl_->state.receiveSnapshot(snap, &immediateVisual)) {
             return;

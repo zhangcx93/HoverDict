@@ -13,6 +13,22 @@ namespace hoverdict {
 
 namespace {
 
+thread_local const CaptionFallbackPipeline* g_activeFbPipe = nullptr;
+thread_local const std::atomic<bool>* g_activeFbCancel = nullptr;
+thread_local uint64_t g_activeFbClearEpoch = 0;
+
+struct ScopedFallbackCbEmit {
+    const CaptionFallbackPipeline* prevPipe = g_activeFbPipe;
+    const std::atomic<bool>* prevCancel = g_activeFbCancel;
+    uint64_t prevEpoch = g_activeFbClearEpoch;
+    ScopedFallbackCbEmit(const CaptionFallbackPipeline* p, const std::atomic<bool>* c, uint64_t ep) {
+        g_activeFbPipe = p; g_activeFbCancel = c; g_activeFbClearEpoch = ep;
+    }
+    ~ScopedFallbackCbEmit() {
+        g_activeFbPipe = prevPipe; g_activeFbCancel = prevCancel; g_activeFbClearEpoch = prevEpoch;
+    }
+};
+
 std::string makeCaptionErrorKey(bool isTranslation, CaptionErrorKind kind) {
     return std::string(isTranslation ? "T:" : "A:") + std::to_string(static_cast<int>(kind));
 }
@@ -362,6 +378,32 @@ void processCommittedSplitCallback(uint64_t sessGen,
     }
 }
 
+uint64_t CaptionSpeculativeGate::computeSegDueMs(const SegState& st) {
+    if (st.firstSeenMs == 0 || st.pendingText.empty() || st.pendingText == st.lastText) return 0;
+    const uint64_t firstDelayMs = st.isLocal ? 450ULL : 200ULL;
+    const uint64_t cadenceMs = st.isLocal ? 1600ULL : 900ULL;
+    return (st.lastSubmitMs == 0) ? (st.firstSeenMs + firstDelayMs) : (st.lastSubmitMs + cadenceMs);
+}
+
+uint64_t CaptionSpeculativeGate::nextPendingDueMs() const {
+    uint64_t best = 0;
+    for (const auto& kv : stateBySeg_) {
+        const uint64_t due = computeSegDueMs(kv.second);
+        if (due > 0 && (best == 0 || due < best)) best = due;
+    }
+    return best;
+}
+
+std::vector<uint64_t> CaptionSpeculativeGate::collectDueSegments(uint64_t nowMs) const {
+    std::vector<uint64_t> out;
+    for (const auto& kv : stateBySeg_) {
+        const uint64_t due = computeSegDueMs(kv.second);
+        if (due > 0 && nowMs >= due) out.push_back(kv.first);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 bool CaptionSpeculativeGate::shouldSubmit(uint64_t segId,
                                           const std::string& text,
                                           CaptionDisplayMode /*mode*/,
@@ -370,29 +412,26 @@ bool CaptionSpeculativeGate::shouldSubmit(uint64_t segId,
                                           bool forceImmediate) {
     if (text.empty()) return false;
     auto& st = stateBySeg_[segId];
-    if (st.lastText == text) return false;
+    if (st.lastText == text) {
+        st.pendingText.clear();
+        return false;
+    }
+    st.pendingText = text;
+    st.isLocal = isLocalEndpoint;
 
     if (!forceImmediate) {
-        // Low-latency pure wall-clock pacing (zero content heuristics):
-        // - Cloud: 200ms first live translation, 1050ms steady cadence.
-        // - Local: 450ms first live translation (aligns cleanly with 560ms Qwen3-ASR step 2 instead of double-gating to step 3!).
-        const uint64_t firstDelayMs = isLocalEndpoint ? 450ULL : 200ULL;
-        const uint64_t cadenceMs = isLocalEndpoint ? 1600ULL : 1050ULL;
         if (st.firstSeenMs == 0) {
             st.firstSeenMs = nowMs;
             return false;
         }
-        if (st.lastSubmitMs == 0) {
-            if (nowMs < st.firstSeenMs + firstDelayMs) return false;
-        } else if (nowMs < st.lastSubmitMs + cadenceMs) {
-            return false;
-        }
+        if (nowMs < computeSegDueMs(st)) return false;
     } else if (st.firstSeenMs == 0) {
         st.firstSeenMs = nowMs;
     }
 
     st.lastSubmitMs = nowMs;
     st.lastText = text;
+    st.pendingText.clear();
     if (stateBySeg_.size() > 64) {
         const uint64_t keepFrom = (segId > 32) ? (segId - 32) : 0;
         for (auto it = stateBySeg_.begin(); it != stateBySeg_.end(); ) {
@@ -467,9 +506,9 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
             continue;
         }
 
-        const size_t ctxMaxTurns = isLocalTransEndpoint ? 5u : 3u;
-        const size_t ctxMaxBytes = isLocalTransEndpoint ? 580u : 320u;
-        const uint64_t ctxMaxAgeMs = isLocalTransEndpoint ? 45000ULL : 30000ULL;
+        const size_t ctxMaxTurns = isLocalTransEndpoint ? 5u : 6u;
+        const size_t ctxMaxBytes = isLocalTransEndpoint ? 580u : 760u;
+        const uint64_t ctxMaxAgeMs = 45000ULL;
         const bool ctxIncludeTrans = true;
 
         std::string liveOrigText = act.original;
@@ -503,9 +542,7 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
                 specGate.erase(act.segId);
             }
             if (!reconciler.segments().empty()) {
-                // Tight 6.0s inter-turn window prevents false merges across genuine long silences while
-                // still auto-correcting real mid-sentence pauses (even while `prev`'s translation is in flight!).
-                if (!act.suppressMergePrev && (isGeminiLiveDelta || (target.useLocalLinesSchema && act.isFinal))) {
+                if (!act.suppressMergePrev && (isGeminiLiveDelta || target.useLocalLinesSchema)) {
                     reconciler.queryMergePrevCandidate(act.segId, nowMs, 6000ULL, prevMergeSegId, prevMergeOriginal);
                 }
                 if (useNativeHistoryTurns) {
@@ -555,7 +592,20 @@ bool CaptionFallbackPipeline::coalesceQueuedAudioChunk(SpeechAudioChunk& tail,
     return true;
 }
 
-CaptionFallbackPipeline::CaptionFallbackPipeline() = default;
+CaptionFallbackPipeline::CaptionFallbackPipeline() {
+    decodeCancel_ = std::make_shared<std::atomic<bool>>(false);
+}
+
+void CaptionFallbackPipeline::rotateQueueEpochLocked() {
+    ++queueEpoch_;
+    if (decodeCancel_) decodeCancel_->store(true, std::memory_order_release);
+    decodeCancel_ = std::make_shared<std::atomic<bool>>(false);
+}
+
+bool CaptionFallbackPipeline::isChunkEpochCurrent(uint64_t gen, uint64_t epoch) const {
+    std::lock_guard<std::mutex> lk(queueMu_);
+    return !workerExit_ && gen == activeQueueGen_ && epoch == queueEpoch_;
+}
 
 void CaptionFallbackPipeline::ensureWorkersStartedLocked() {
     if (workerExit_ || workers_[0].joinable()) return;
@@ -612,14 +662,26 @@ void CaptionFallbackPipeline::enqueueChunk(SpeechAudioChunk&& chunk) {
         std::lock_guard<std::mutex> lk(queueMu_);
         if (workerExit_) return;
         ensureWorkersStartedLocked();
-        if (!chunkQueue_.empty() && chunkQueue_.back().gen == activeQueueGen_) {
+        if (!chunkQueue_.empty() && chunkQueue_.back().gen == activeQueueGen_ &&
+            chunkQueue_.back().epoch == queueEpoch_) {
             if (coalesceQueuedAudioChunk(chunkQueue_.back().chunk, std::move(chunk), kMaxCoalescedSamples)) {
-                queueCv_.notify_all(); // notify_all prevents localOnly_ Worker 1 from stealing Worker 0's wakeup!
+                queueCv_.notify_all();
                 return;
             }
         }
-        while (chunkQueue_.size() >= kMaxQueuedChunks) chunkQueue_.pop_front();
-        chunkQueue_.push_back(QueuedAudioChunk{ std::move(chunk), activeQueueGen_ });
+        bool droppedFront = false;
+        while (chunkQueue_.size() >= kMaxQueuedChunks) {
+            chunkQueue_.pop_front();
+            droppedFront = true;
+        }
+        chunkQueue_.push_back(QueuedAudioChunk{ std::move(chunk), activeQueueGen_, queueEpoch_ });
+        if (droppedFront) {
+            auto& front = chunkQueue_.front().chunk;
+            front.isContinuation = false;
+            front.leadingOverlapSamples = 0;
+            omniAccumSegId_ = 0;
+            omniAccumPcm_.clear();
+        }
     }
     queueCv_.notify_all();
 }
@@ -645,6 +707,7 @@ void CaptionFallbackPipeline::resetSession(uint64_t newGen) {
     {
         std::lock_guard<std::mutex> lk(queueMu_);
         activeQueueGen_ = newGen;
+        rotateQueueEpochLocked();
         chunkQueue_.clear();
         latestAllocatedSegId_ = 0;
         omniAccumSegId_ = 0;
@@ -657,6 +720,7 @@ void CaptionFallbackPipeline::shutdownBlocking() {
     resetVad();
     {
         std::unique_lock<std::mutex> lk(queueMu_);
+        rotateQueueEpochLocked();
         chunkQueue_.clear();
         latestAllocatedSegId_ = 0;
         omniAccumSegId_ = 0;
@@ -670,6 +734,7 @@ void CaptionFallbackPipeline::shutdownWorkers() {
     {
         std::lock_guard<std::mutex> lk(queueMu_);
         workerExit_ = true;
+        rotateQueueEpochLocked();
         chunkQueue_.clear();
         omniAccumSegId_ = 0;
         omniAccumPcm_.clear();
@@ -685,10 +750,18 @@ bool CaptionFallbackPipeline::hasActiveWork() const {
     return !chunkQueue_.empty();
 }
 
+bool CaptionFallbackPipeline::isCurrentCallbackCancelled(uint64_t expectedClearEpoch) const {
+    if (g_activeFbPipe != this) return false;
+    if (g_activeFbCancel && g_activeFbCancel->load(std::memory_order_acquire)) return true;
+    return expectedClearEpoch != 0 && g_activeFbClearEpoch != 0 && g_activeFbClearEpoch != expectedClearEpoch;
+}
+
 void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
     while (true) {
         SpeechAudioChunk chunk;
         uint64_t chunkGen = 0;
+        uint64_t chunkEpoch = 0;
+        std::shared_ptr<std::atomic<bool>> chunkDecodeCancel;
         bool hadPeerOwningLatest = false;
 
         {
@@ -705,9 +778,11 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
 
             QueuedAudioChunk q = std::move(chunkQueue_.front());
             chunkQueue_.pop_front();
-            if (q.gen != activeQueueGen_) continue;
+            if (q.gen != activeQueueGen_ || q.epoch != queueEpoch_) continue;
             chunk = std::move(q.chunk);
             chunkGen = q.gen;
+            chunkEpoch = q.epoch;
+            chunkDecodeCancel = decodeCancel_;
             hadPeerOwningLatest = peerOwnsLatestTurnLocked(workerIdx);
             workerPreparingTurn_[workerIdx] = true;
             ++busyWorkers_;
@@ -736,7 +811,9 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
 
         SessionContextSnapshot sess;
         if (!cbs.querySession(sess) || !sess.active || sess.gen != chunkGen || !sess.modelMgr ||
-            !sess.cancelFlag || sess.cancelFlag->load(std::memory_order_acquire)) {
+            !isChunkEpochCurrent(chunkGen, chunkEpoch) ||
+            (sess.cancelFlag && sess.cancelFlag->load(std::memory_order_acquire)) ||
+            (chunkDecodeCancel && chunkDecodeCancel->load(std::memory_order_acquire))) {
             continue;
         }
 
@@ -752,14 +829,18 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
             continue;
         }
 
+        const std::atomic<bool>* cbCancel = sess.cancelFlag ? sess.cancelFlag.get() : chunkDecodeCancel.get();
         PreparedCaptionTurn prep;
-        if (!cbs.withReconciler ||
-            !cbs.withReconciler(sess.gen, false, [&](CaptionReconciler& rec) {
-                prep = rec.prepareTurnContext(chunk.isContinuation, platform::monotonicMs(),
-                                              /*allowExtendTail=*/!hadPeerOwningLatest,
-                                              /*allowExtendStreamingTail=*/!hadPeerOwningLatest);
-            })) {
-            continue;
+        {
+            ScopedFallbackCbEmit cbScope(this, cbCancel, sess.clearEpoch);
+            if (!cbs.withReconciler ||
+                !cbs.withReconciler(sess.gen, false, [&](CaptionReconciler& rec) {
+                    prep = rec.prepareTurnContext(chunk.isContinuation, platform::monotonicMs(),
+                                                  /*allowExtendTail=*/!hadPeerOwningLatest,
+                                                  /*allowExtendStreamingTail=*/!hadPeerOwningLatest);
+                })) {
+                continue;
+            }
         }
         const uint64_t segId = prep.targetSegmentId;
         const bool extendingExisting = prep.extendingExistingSegment;
@@ -785,7 +866,6 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
                                              effectiveChunk.pcm16Mono.begin() + static_cast<std::ptrdiff_t>(strip),
                                              effectiveChunk.pcm16Mono.end());
                         effectiveChunk.pcm16Mono = omniAccumPcm_;
-                        normalizeSpeechPcm16Chunk(effectiveChunk.pcm16Mono);
                         effectiveChunk.leadingOverlapSamples = 0;
                         effectiveChunk.isFullUtteranceWindow = true;
                     } else {
@@ -813,13 +893,21 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
         const bool isCont = effectiveChunk.isContinuation;
         const bool endedFullPause = effectiveChunk.endedWithFullPause;
 
+        auto isCancelledOrStale = [&]() {
+            return (sess.cancelFlag && sess.cancelFlag->load(std::memory_order_acquire)) ||
+                   (chunkDecodeCancel && chunkDecodeCancel->load(std::memory_order_acquire)) ||
+                   !isChunkEpochCurrent(chunkGen, chunkEpoch);
+        };
+
         CaptionTurnCallbacks turnCbs;
         turnCbs.onStatus = [&](const std::string& st) {
-            if (cbs.onStatus) cbs.onStatus(sess.gen, true, false, st, false);
+            if (!isCancelledOrStale() && cbs.onStatus) cbs.onStatus(sess.gen, true, false, st, false);
         };
         turnCbs.onOriginalDraft = [&](const std::string& draft) {
+            if (isCancelledOrStale()) return;
             bool changed = false;
             if (cbs.withReconciler) {
+                ScopedFallbackCbEmit cbScope(this, cbCancel, sess.clearEpoch);
                 cbs.withReconciler(sess.gen, true, [&](CaptionReconciler& rec) {
                     changed = rec.upsertSegmentOriginalDraft(
                         segId, isCont, draft, dispMode != CaptionDisplayMode::OriginalOnly, platform::monotonicMs());
@@ -828,9 +916,11 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
             if (changed) { emittedFirstVisible = true; if (cbs.notifyUi) cbs.notifyUi(); }
         };
         turnCbs.onStreamingUpdate = [&](const ParsedCaptionTurn& partial) {
+            if (isCancelledOrStale()) return;
             const uint64_t now = platform::monotonicMs();
             bool changed = false;
             if (cbs.withReconciler) {
+                ScopedFallbackCbEmit cbScope(this, cbCancel, sess.clearEpoch);
                 cbs.withReconciler(sess.gen, true, [&](CaptionReconciler& rec) {
                     changed = rec.upsertStreamingSegment(segId, isCont, partial, now);
                 });
@@ -845,9 +935,10 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
 
         const CaptionSessionContext ctxSnap = cbs.querySceneContext ? cbs.querySceneContext() : CaptionSessionContext{};
         const uint64_t tExec0 = platform::monotonicMs();
+        const std::atomic<bool>* execCancel = sess.cancelFlag ? sess.cancelFlag.get() : chunkDecodeCancel.get();
         CaptionTurnOutcome res = executeCaptionChunk(
             sess.cfg, sess.route, effectiveChunk, dispMode, prep.rollingContextBlock, prep.asrContinuationPrompt,
-            sess.prepareLocalLlm, turnCbs, sess.cancelFlag.get(),
+            sess.prepareLocalLlm, turnCbs, execCancel,
             prep.activeOriginalPrefix, prep.activeTranslationPrefix,
             ctxSnap.formatForTranslationSystemPrompt(), ctxSnap.formatForAsrPrompt());
 
@@ -861,13 +952,14 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
             }
         }
 
-        if (sess.cancelFlag->load(std::memory_order_acquire)) {
-            if (!extendingExisting && cbs.withReconciler) {
+        if (isCancelledOrStale()) {
+            if (!extendingExisting && isChunkEpochCurrent(chunkGen, chunkEpoch) && cbs.withReconciler) {
                 cbs.withReconciler(sess.gen, false, [&](CaptionReconciler& rec) { rec.discardSegment(segId); });
             }
             continue;
         }
         if (cbs.onChunkFinished) {
+            ScopedFallbackCbEmit cbScope(this, cbCancel, sess.clearEpoch);
             cbs.onChunkFinished(sess.gen, segId, isCont, extendingExisting, dispMode, sess.cfg, sess.route, res);
         }
     }

@@ -79,13 +79,9 @@ void CaptionWindow::destroy() {
     vsyncReady_ = false;
     resetTextAndRenderCaches();
     surf_.releaseTargetOnly();
-    if (hwnd_) {
-        DestroyWindow(hwnd_);
-        hwnd_ = nullptr;
-    }
+    if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
     appIcons_.reset();
-    visible_ = false;
-    minimized_ = false;
+    visible_ = minimized_ = pausedByMinimize_ = false;
 }
 
 void CaptionWindow::updateWindowTitle() {
@@ -105,25 +101,17 @@ void CaptionWindow::syncTopmostPolicy(bool raiseNormalToTop) {
         KillTimer(hwnd_, kTopmostGuardTimer);
         return;
     }
+    constexpr UINT kSwpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
     if (shouldKeepTopmost()) {
-        if (!isTopmostApplied()) {
-            SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-        }
+        if (!isTopmostApplied()) SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, kSwpFlags);
         installForegroundTopmostHook();
         SetTimer(hwnd_, kTopmostGuardTimer, 1200, nullptr);
         reassertTopmostInternal(/*forceOverlaySync=*/true);
     } else {
         uninstallForegroundTopmostHook();
         KillTimer(hwnd_, kTopmostGuardTimer);
-        if (isTopmostApplied()) {
-            SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-        }
-        if (raiseNormalToTop) {
-            SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
-        }
+        if (isTopmostApplied()) SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, kSwpFlags);
+        if (raiseNormalToTop) SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, kSwpFlags);
     }
 }
 
@@ -145,7 +133,7 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
     uiLang_ = resolveUiLanguage(cfg.uiLanguage);
     fontSizePt_ = ui::clampCaptionFontSizePt(cfg.captionFontSize);
     transStyle_ = ui::resolveCaptionTransStyle(cfg.captionTransFontColor, cfg.captionTransBgStyle);
-    minimized_ = false;
+    minimized_ = pausedByMinimize_ = false;
     layoutDirty_ = pendingResizeLayout_ = singleFramePending_ = false;
     cancelCaretFadeTimer();
     updateWindowTitle();
@@ -158,12 +146,8 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
     queryMonitorBounds(hMon, workR, monR, dpiScale_);
 
     const RectI placed = ui::computeCaptionWindowPlacement(
-        cfg.captionPosX, cfg.captionPosY, cfg.captionWidth, cfg.captionHeight,
-        dpiScale_, workR, monR);
-    winLeftPx_ = placed.left;
-    winTopPx_  = placed.top;
-    winWPx_    = placed.width();
-    winHPx_    = placed.height();
+        cfg.captionPosX, cfg.captionPosY, cfg.captionWidth, cfg.captionHeight, dpiScale_, workR, monR);
+    winLeftPx_ = placed.left; winTopPx_ = placed.top; winWPx_ = placed.width(); winHPx_ = placed.height();
 
     state_.resetForShow(initialSnap, cfg.captionTransparent, platform::monotonicMs(), 2400ULL, cfg.captionAlwaysOnTop);
     lastResizeRenderCostMs_ = 0.0f;
@@ -175,8 +159,7 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
     if (IsIconic(hwnd_)) {
         WINDOWPLACEMENT wp{ sizeof(wp) };
         if (GetWindowPlacement(hwnd_, &wp)) {
-            wp.flags = 0;
-            wp.showCmd = SW_SHOWNOACTIVATE;
+            wp.flags = 0; wp.showCmd = SW_SHOWNOACTIVATE;
             wp.rcNormalPosition = { winLeftPx_, winTopPx_, winLeftPx_ + winWPx_, winTopPx_ + winHPx_ };
             SetWindowPlacement(hwnd_, &wp);
         } else {
@@ -185,11 +168,9 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
     }
     const bool wantTopmost = shouldKeepTopmost();
     if (!wantTopmost && isTopmostApplied()) {
-        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     }
-    SetWindowPos(hwnd_, wantTopmost ? HWND_TOPMOST : HWND_TOP,
-                 winLeftPx_, winTopPx_, winWPx_, winHPx_,
+    SetWindowPos(hwnd_, wantTopmost ? HWND_TOPMOST : HWND_TOP, winLeftPx_, winTopPx_, winWPx_, winHPx_,
                  (wantTopmost ? SWP_NOACTIVATE : 0u) | SWP_SHOWWINDOW);
     visible_ = true;
     syncLayeredClickThroughStyle(state_.locked && !state_.unlockPillHovered);
@@ -206,8 +187,7 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
 
 void CaptionWindow::hide() {
     if (!hwnd_) return;
-    visible_ = false;
-    minimized_ = false;
+    visible_ = minimized_ = pausedByMinimize_ = false;
     state_.resetForHide();
     activeDrag_ = hoverResizeKind_ = DragKind::None;
     dragPosDirty_ = pendingResizeLayout_ = singleFramePending_ = trackingMouseLeave_ = false;
@@ -242,9 +222,7 @@ void CaptionWindow::minimize() {
 
 void CaptionWindow::restore() {
     if (!visible_ || !hwnd_) return;
-    if (IsIconic(hwnd_)) {
-        ShowWindow(hwnd_, SW_RESTORE);
-    }
+    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
     syncMinimizedFromOsState();
     syncTopmostPolicy(/*raiseNormalToTop=*/!shouldKeepTopmost());
     SetForegroundWindow(hwnd_);
@@ -253,9 +231,7 @@ void CaptionWindow::restore() {
 void CaptionWindow::syncMinimizedFromOsState() {
     if (!visible_ || !hwnd_) return;
     const bool nowIconic = (IsIconic(hwnd_) != FALSE);
-    if (nowIconic != minimized_) {
-        handleMinimizedStateChanged(nowIconic);
-    }
+    if (nowIconic != minimized_) handleMinimizedStateChanged(nowIconic);
 }
 
 void CaptionWindow::handleMinimizedStateChanged(bool nowMinimized) {
@@ -284,28 +260,32 @@ void CaptionWindow::handleMinimizedStateChanged(bool nowMinimized) {
             meterWakeTimerRunning_ = false;
         }
 
-        state_.displayedSnapshot.paused = state_.liveSnapshot.paused = true;
-        state_.liveMeterSmoothed = 0.0f;
-        if (cbs_.onTogglePause) cbs_.onTogglePause(true);
+        if (!state_.displayedSnapshot.paused) {
+            pausedByMinimize_ = true;
+            state_.displayedSnapshot.paused = state_.liveSnapshot.paused = true;
+            state_.liveMeterSmoothed = 0.0f;
+            if (cbs_.onTogglePause) cbs_.onTogglePause(true);
+        } else {
+            pausedByMinimize_ = false;
+        }
         return;
     }
 
-    state_.displayedSnapshot.paused = state_.liveSnapshot.paused = false;
-    if (cbs_.onTogglePause) cbs_.onTogglePause(false);
+    if (pausedByMinimize_) {
+        pausedByMinimize_ = false;
+        state_.displayedSnapshot.paused = state_.liveSnapshot.paused = false;
+        if (cbs_.onTogglePause) cbs_.onTogglePause(false);
+    }
 
     if (!visible_ || !hwnd_) return;
     const bool wantTopmost = shouldKeepTopmost();
     if (!wantTopmost && isTopmostApplied()) {
-        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     }
-    SetWindowPos(hwnd_, wantTopmost ? HWND_TOPMOST : HWND_TOP,
-                 winLeftPx_, winTopPx_, winWPx_, winHPx_,
+    SetWindowPos(hwnd_, wantTopmost ? HWND_TOPMOST : HWND_TOP, winLeftPx_, winTopPx_, winWPx_, winHPx_,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     syncLayeredClickThroughStyle(state_.locked && !state_.unlockPillHovered);
-    if (vsyncReady_) {
-        vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
-    }
+    if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
 
     syncTopmostPolicy(/*raiseNormalToTop=*/!wantTopmost);
     if (state_.locked) SetTimer(hwnd_, kLockHoverTimerId, 55, nullptr);
@@ -322,6 +302,7 @@ void CaptionWindow::handleMinimizedStateChanged(bool nowMinimized) {
 }
 
 void CaptionWindow::applySnapshot(const CaptionViewSnapshot& snap) {
+    if (!minimized_ || !snap.paused) pausedByMinimize_ = false;
     bool immediateVisual = false;
     if (!state_.receiveSnapshot(snap, &immediateVisual)) return;
     capturePendingTransferOrigins();
@@ -376,9 +357,7 @@ void CaptionWindow::setTransparentMode(bool transparent) {
         rebuildChromeAndTextLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/state_.pinnedToLive);
         startAnimTimer();
         requestVsyncRepaint();
-    } else if (visible_) {
-        layoutDirty_ = true;
-    }
+    } else if (visible_) layoutDirty_ = true;
 }
 
 void CaptionWindow::setClickThroughLocked(bool locked) {
@@ -404,9 +383,7 @@ void CaptionWindow::setClickThroughLocked(bool locked) {
         rebuildChromeAndTextLayouts();
         startAnimTimer();
         requestVsyncRepaint();
-    } else if (visible_) {
-        layoutDirty_ = true;
-    }
+    } else if (visible_) layoutDirty_ = true;
 }
 
 void CaptionWindow::syncLayeredClickThroughStyle(bool passThrough) {
@@ -423,8 +400,7 @@ void CaptionWindow::tickLockUnlockHover() {
     POINT pt{};
     if (!GetCursorPos(&pt)) return;
     const float sc = std::max(1.0f, dpiScale_);
-    const float xDip = static_cast<float>(pt.x - winLeftPx_) / sc;
-    const float yDip = static_cast<float>(pt.y - winTopPx_) / sc;
+    const float xDip = static_cast<float>(pt.x - winLeftPx_) / sc, yDip = static_cast<float>(pt.y - winTopPx_) / sc;
     const bool overZone = chrome_.unlockRevealZoneDip.contains(xDip, yDip);
     const bool overPill = chrome_.unlockPillDip.contains(xDip, yDip);
     bool changed = false;
@@ -434,14 +410,8 @@ void CaptionWindow::tickLockUnlockHover() {
         hoveredControl_ = overPill ? ui::CaptionControlHit::LockToggle : ui::CaptionControlHit::None;
         changed = true;
     }
-    if (overZone != state_.unlockZoneHovered) {
-        state_.unlockZoneHovered = overZone;
-        changed = true;
-    }
-    if (changed) {
-        startAnimTimer();
-        requestVsyncRepaint();
-    }
+    if (overZone != state_.unlockZoneHovered) { state_.unlockZoneHovered = overZone; changed = true; }
+    if (changed) { startAnimTimer(); requestVsyncRepaint(); }
 }
 
 void CALLBACK CaptionWindow::winEventHookProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
@@ -456,12 +426,10 @@ void CaptionWindow::installForegroundTopmostHook() {
     gActiveTopmostCaptionWnd = this;
     const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     if (!fgEventHook_) {
-        fgEventHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-                                       nullptr, &CaptionWindow::winEventHookProc, 0, 0, flags);
+        fgEventHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &CaptionWindow::winEventHookProc, 0, 0, flags);
     }
     if (!moveSizeEventHook_) {
-        moveSizeEventHook_ = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND,
-                                             nullptr, &CaptionWindow::winEventHookProc, 0, 0, flags);
+        moveSizeEventHook_ = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, &CaptionWindow::winEventHookProc, 0, 0, flags);
     }
 }
 
@@ -475,19 +443,15 @@ void CaptionWindow::reassertTopmostInternal(bool forceOverlaySync) {
     if (!visible_ || minimized_ || !shouldKeepTopmost() || !hwnd_ || activeDrag_ != DragKind::None) return;
     if (!forceOverlaySync && !hasExternalTopmostWindowAbove(hwnd_)) return;
     if (platform::win32::isSystemScreenshotForeground()) return;
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     if (cbs_.onEnsureOverlaysAbove) cbs_.onEnsureOverlaysAbove(hwnd_);
 }
 
-void CaptionWindow::reassertTopmostZOrder() {
-    reassertTopmostInternal(/*forceOverlaySync=*/false);
-}
+void CaptionWindow::reassertTopmostZOrder() { reassertTopmostInternal(/*forceOverlaySync=*/false); }
 
 CaptionWindow::DragKind CaptionWindow::hitTestResizeGripDip(float xDip, float yDip) const {
     const float sc = std::max(1.0f, dpiScale_);
-    return ui::hitTestCaptionResizeGripDip(
-        xDip, yDip, static_cast<float>(winWPx_) / sc, static_cast<float>(winHPx_) / sc, state_.locked);
+    return ui::hitTestCaptionResizeGripDip(xDip, yDip, static_cast<float>(winWPx_) / sc, static_cast<float>(winHPx_) / sc, state_.locked);
 }
 
 LPCWSTR CaptionWindow::cursorForDragKind(DragKind kind) const {
@@ -528,9 +492,7 @@ void CaptionWindow::handleControlClick(ui::CaptionControlHit ctrl) {
     };
 
     switch (ctrl) {
-        case ui::CaptionControlHit::MinimizeButton:
-            minimize();
-            break;
+        case ui::CaptionControlHit::MinimizeButton: minimize(); break;
         case ui::CaptionControlHit::CloseButton:
             if (cbs_.onCloseRequested) cbs_.onCloseRequested();
             else hide();
@@ -554,6 +516,7 @@ void CaptionWindow::handleControlClick(ui::CaptionControlHit ctrl) {
             setClickThroughLocked(!state_.locked);
             break;
         case ui::CaptionControlHit::LivePauseToggle: {
+            pausedByMinimize_ = false;
             const bool nextPaused = !state_.displayedSnapshot.paused;
             state_.displayedSnapshot.paused = state_.liveSnapshot.paused = nextPaused;
             if (nextPaused) state_.liveMeterSmoothed = 0.0f;
@@ -656,8 +619,7 @@ void CaptionWindow::stopAnimTimer() {
 void CaptionWindow::syncMeterWakeTimer() {
     if (!hwnd_) return;
     const bool need = visible_ && !minimized_ && !animTimerRunning_ &&
-                      (state_.toolbarHoldUntilMs != 0 ||
-                       (state_.displayedSnapshot.active && state_.isMeterVisible()));
+                      (state_.toolbarHoldUntilMs != 0 || (state_.displayedSnapshot.active && state_.isMeterVisible()));
     if (need == meterWakeTimerRunning_) return;
     meterWakeTimerRunning_ = need;
     if (need) SetTimer(hwnd_, kMeterWakeTimerId, 70, nullptr);
@@ -698,16 +660,23 @@ void CaptionWindow::tickMeterWakeCheck() {
         return;
     }
     const float rawMeter = (state_.displayedSnapshot.active && cbs_.queryLiveMeter) ? cbs_.queryLiveMeter() : 0.0f;
+    const float prevRendered = state_.lastRenderedMeter;
+    const bool wasLit = (prevRendered > 0.03f);
     if (state_.stepIdleMeter(0.07f, rawMeter)) {
-        requestVsyncRepaint();
+        const float cur = state_.liveMeterSmoothed;
+        const bool settledZero = (prevRendered > 0.006f && cur <= 0.006f);
+        if (prevRendered < 0.0f || wasLit != (cur > 0.03f) || settledZero || std::fabs(cur - prevRendered) >= 0.08f) {
+            requestVsyncRepaint();
+        } else {
+            state_.lastRenderedMeter = prevRendered;
+        }
     }
 }
 
 bool CaptionWindow::computeActiveDragRect(POINT ptScreen, RectI& outRect) const {
     if (activeDrag_ == DragKind::None) return false;
     outRect = ui::computeCaptionDraggedRect(
-        activeDrag_, dragStartWinRect_,
-        ptScreen.x - dragStartScreenPt_.x, ptScreen.y - dragStartScreenPt_.y, dpiScale_);
+        activeDrag_, dragStartWinRect_, ptScreen.x - dragStartScreenPt_.x, ptScreen.y - dragStartScreenPt_.y, dpiScale_);
     return true;
 }
 
@@ -719,18 +688,13 @@ bool CaptionWindow::applyActiveDragAtCursor(bool& outSizeChanged, bool& outPosCh
         if (!GetCursorPos(&ptScreen)) return false;
         dragLastScreenPt_ = ptScreen;
     }
-    if (std::abs(ptScreen.x - dragStartScreenPt_.x) >= 2 || std::abs(ptScreen.y - dragStartScreenPt_.y) >= 2) {
-        dragMoved_ = true;
-    }
+    if (std::abs(ptScreen.x - dragStartScreenPt_.x) >= 2 || std::abs(ptScreen.y - dragStartScreenPt_.y) >= 2) dragMoved_ = true;
     RectI r{};
     if (!computeActiveDragRect(ptScreen, r)) return false;
     outSizeChanged = (r.width() != winWPx_ || r.height() != winHPx_);
     outPosChanged  = (r.left != winLeftPx_ || r.top != winTopPx_);
     if (!outSizeChanged && !outPosChanged) return false;
-    winLeftPx_ = r.left;
-    winTopPx_  = r.top;
-    winWPx_    = r.width();
-    winHPx_    = r.height();
+    winLeftPx_ = r.left; winTopPx_ = r.top; winWPx_ = r.width(); winHPx_ = r.height();
     return true;
 }
 
@@ -817,14 +781,10 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSEACTIVATE: return state_.locked ? MA_NOACTIVATE : MA_ACTIVATE;
         case WM_NCHITTEST:     return HTCLIENT;
 
-        case WM_CLOSE:
-            if (cbs_.onCloseRequested) cbs_.onCloseRequested();
-            else hide();
-            return 0;
-
-        case WM_SIZE:
-            syncMinimizedFromOsState();
-            break;
+        case WM_CLOSE: if (cbs_.onCloseRequested) cbs_.onCloseRequested(); else hide(); return 0;
+        case WM_SIZE:  syncMinimizedFromOsState(); break;
+        case WM_DPICHANGED: applyDisplayOrDpiChange(HIWORD(wParam), reinterpret_cast<const RECT*>(lParam)); return 0;
+        case WM_DISPLAYCHANGE: applyDisplayOrDpiChange(0, nullptr); break;
 
         case WM_WINDOWPOSCHANGED: {
             const LRESULT res = DefWindowProcW(hwnd_, msg, wParam, lParam);
@@ -863,16 +823,8 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
-        case WM_DPICHANGED:
-            applyDisplayOrDpiChange(HIWORD(wParam), reinterpret_cast<const RECT*>(lParam));
-            return 0;
-
-        case WM_DISPLAYCHANGE:
-            applyDisplayOrDpiChange(0, nullptr);
-            break;
-
         case WM_PRINT:
-        case WM_PRINTCLIENT: {
+        case WM_PRINTCLIENT:
             if (HDC targetDc = reinterpret_cast<HDC>(wParam)) {
                 if (!surf_.backBuffer().valid()) {
                     rebuildChromeAndTextLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/true);
@@ -885,7 +837,6 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             break;
-        }
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
@@ -926,13 +877,29 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSELEAVE:
-            trackingMouseLeave_ = false;
-            state_.mouseInside = false;
+            trackingMouseLeave_ = state_.mouseInside = false;
             state_.toolbarHoldUntilMs = 0;
             pressedControl_ = hoveredControl_ = ui::CaptionControlHit::None;
             hoverResizeKind_ = DragKind::None;
             startAnimTimer();
             requestVsyncRepaint();
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (isActivelyResizing()) {
+                activeDrag_ = DragKind::None;
+                pendingResizeLayout_ = false;
+                lastResizeRenderCostMs_ = 0.0f;
+                rebuildChromeAndTextLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/true);
+                renderFrame();
+            } else {
+                activeDrag_ = DragKind::None;
+            }
+            dragMoved_ = dragPosDirty_ = false;
+            return 0;
+
+        case WM_MOUSEWHEEL:
+            handleWheel(GET_WHEEL_DELTA_WPARAM(wParam), (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0);
             return 0;
 
         case WM_LBUTTONDOWN: {
@@ -1019,23 +986,6 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             requestVsyncRepaint();
             return 0;
         }
-
-        case WM_CAPTURECHANGED:
-            if (isActivelyResizing()) {
-                activeDrag_ = DragKind::None;
-                pendingResizeLayout_ = false;
-                lastResizeRenderCostMs_ = 0.0f;
-                rebuildChromeAndTextLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/true);
-                renderFrame();
-            } else {
-                activeDrag_ = DragKind::None;
-            }
-            dragMoved_ = dragPosDirty_ = false;
-            return 0;
-
-        case WM_MOUSEWHEEL:
-            handleWheel(GET_WHEEL_DELTA_WPARAM(wParam), (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0);
-            return 0;
 
         default: break;
     }

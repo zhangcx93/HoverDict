@@ -144,13 +144,12 @@ JsonValue buildStructuredSchema(AiJsonSchemaKind kind, bool geminiDialect) {
             f["enum"] = std::move(en);
         } else if (spec->fields[i].type == SchemaFieldType::CaptionLinesArray ||
                    spec->fields[i].type == SchemaFieldType::CaptionLocalLinesArray) {
-            const bool requireNonEmpty =
+            const bool requireNonEmptyOrig =
                 (spec->fields[i].type == SchemaFieldType::CaptionLocalLinesArray) && !geminiDialect;
             JsonValue itemProps = JsonValue::object();
             JsonValue oProp = JsonValue::object(); oProp["type"] = kStr;
-            if (requireNonEmpty) oProp["minLength"] = 1;
+            if (requireNonEmptyOrig) oProp["minLength"] = 1;
             JsonValue tProp = JsonValue::object(); tProp["type"] = kStr;
-            if (requireNonEmpty) tProp["minLength"] = 1;
             itemProps["o"] = std::move(oProp);
             itemProps["t"] = std::move(tProp);
             JsonValue itemReq = JsonValue::array();
@@ -248,7 +247,21 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
     JsonValue userContent = JsonValue::object();
     userContent["role"] = "user";
     userContent["parts"] = std::move(userParts);
-    JsonValue contents = JsonValue::array(); contents.push_back(std::move(userContent));
+    JsonValue contents = JsonValue::array();
+    for (const auto& turn : req.historyTurns) {
+        if (!turn.first.empty() && !turn.second.empty()) {
+            JsonValue uPart = JsonValue::object(); uPart["text"] = turn.first;
+            JsonValue uParts = JsonValue::array(); uParts.push_back(std::move(uPart));
+            JsonValue uMsg = JsonValue::object(); uMsg["role"] = "user"; uMsg["parts"] = std::move(uParts);
+            contents.push_back(std::move(uMsg));
+
+            JsonValue mPart = JsonValue::object(); mPart["text"] = turn.second;
+            JsonValue mParts = JsonValue::array(); mParts.push_back(std::move(mPart));
+            JsonValue mMsg = JsonValue::object(); mMsg["role"] = "model"; mMsg["parts"] = std::move(mParts);
+            contents.push_back(std::move(mMsg));
+        }
+    }
+    contents.push_back(std::move(userContent));
     payload["contents"] = std::move(contents);
 
     std::string lowMd = toLowerAscii(trimAscii(req.model));
@@ -285,6 +298,7 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
     }
 
     bool thinkingActive = false;
+    bool minimalThinking = false;
     if (!omitThinking) {
         if (lowMd.find("gemini-2.5-pro") != std::string::npos) {
             JsonValue tc = JsonValue::object(); tc["thinkingBudget"] = 128;
@@ -309,16 +323,20 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
                 tc["thinkingBudget"] = 0;
             } else {
                 tc["thinkingLevel"] = needsLow ? "LOW" : "MINIMAL";
-                thinkingActive = needsLow;
+                if (needsLow) thinkingActive = true;
+                else minimalThinking = true;
             }
             genCfg["thinkingConfig"] = std::move(tc);
         }
     }
 
     int effMaxTok = std::max(req.maxTokens, minMaxTokens);
-    // Gemini's maxOutputTokens counts thoughtsTokenCount + candidatesTokenCount; never starve thinking models.
+    // Gemini's maxOutputTokens counts thoughtsTokenCount + candidatesTokenCount; never starve LOW/Pro thinking,
+    // while capping MINIMAL thinking headroom to <= 1024 instead of inflating 512-token Stage-2 calls to 2048.
     if (thinkingActive) {
         effMaxTok = std::max(effMaxTok, (req.schema == AiJsonSchemaKind::Ping) ? 512 : 2048);
+    } else if (minimalThinking) {
+        effMaxTok = std::max(effMaxTok, std::min(1024, std::max(req.maxTokens, req.maxTokens + 256)));
     }
     genCfg["maxOutputTokens"] = effMaxTok;
 

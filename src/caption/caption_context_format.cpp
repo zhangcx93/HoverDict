@@ -285,25 +285,14 @@ std::string packAsrHintItems(const std::vector<std::string>& items, size_t maxIt
                               [](const std::string& s) -> const std::string& { return s; });
 }
 
-bool isGenericTopicStopword(const std::string& tok) {
-    static const std::unordered_set<std::string> kStop = {
-        "stream", "live", "livestream", "video", "watch", "watching", "episode", "show",
-        "game", "gaming", "gameplay", "match", "pro", "player", "speaker", "host", "chat",
-        "lecture", "tutorial", "course", "talk", "podcast", "meeting", "discussion", "clip",
-        "korean", "english", "japanese", "chinese", "mandarin", "spanish", "french", "german",
-        "russian", "arabic", "turkish", "with", "about", "from", "using", "into", "the", "and"
-    };
-    return kStop.find(tok) != kStop.end();
-}
-
-// Extracts Latin/non-CJK words AND 2-char CJK/Kana/Hangul bigrams so common single CJK particles
-// (的, 一, の, は, 이) never falsely suppress domain switches between unrelated CJK videos!
+// Extracts Latin/non-CJK words AND 2-char CJK/Kana/Hangul bigrams so single CJK particles
+// never falsely suppress domain switches between unrelated CJK videos.
 std::unordered_set<std::string> extractTopicDomainTokens(const std::string& topic) {
     std::unordered_set<std::string> toks;
     std::string curWord;
     std::vector<uint32_t> cjkRun;
     auto flushWord = [&]() {
-        if (curWord.size() >= 3 && !isGenericTopicStopword(curWord)) toks.insert(curWord);
+        if (curWord.size() >= 3) toks.insert(curWord);
         curWord.clear();
     };
     auto flushCjk = [&]() {
@@ -360,6 +349,67 @@ bool didTopicSwitchDomain(const std::string& prevTopic, const std::string& nextT
         }
     }
     return true;
+}
+
+bool isTermReferencedInText(const std::string& canonicalTerm, const std::string& text) {
+    if (canonicalTerm.empty() || text.empty()) return false;
+    const ScriptCounts tSc = countScriptsUtf8(canonicalTerm);
+    if (tSc.cjk > 0 || tSc.kana > 0) {
+        const std::string nTerm = normalizeCaptionCompareKey(canonicalTerm);
+        return !nTerm.empty() && normalizeCaptionCompareKey(text).find(nTerm) != std::string::npos;
+    }
+    auto tokenizeWords = [](const std::string& s) {
+        std::vector<std::string> out;
+        std::string cur;
+        for (size_t i = 0; i < s.size(); ) {
+            const uint32_t cp = decodeUtf8Codepoint(s, i);
+            if (isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9')) {
+                encodeUtf8Codepoint(toLowerCodepoint(cp), cur);
+            } else if (!cur.empty()) {
+                out.push_back(std::move(cur));
+                cur.clear();
+            }
+        }
+        if (!cur.empty()) out.push_back(std::move(cur));
+        return out;
+    };
+    const auto needle = tokenizeWords(canonicalTerm);
+    if (needle.empty()) return false;
+    const auto hay = tokenizeWords(text);
+    if (hay.size() < needle.size()) return false;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool ok = true;
+        for (size_t k = 0; k < needle.size(); ++k) {
+            if (hay[i + k] != needle[k]) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+uint32_t classifyContextScriptFamily(const std::string& topic,
+                                     const std::vector<std::string>& terms,
+                                     const std::string& speechSample) {
+    constexpr uint32_t kCjk = 1u << 0, kJa = 1u << 1, kKo = 1u << 2,
+                       kCyr = 1u << 3, kAra = 1u << 4, kLat = 1u << 5;
+    ScriptCounts sc = countScriptsUtf8(speechSample);
+    if (speechSample.empty()) {
+        for (const auto& t : terms) {
+            const ScriptCounts ts = countScriptsUtf8(t);
+            sc.latin += ts.latin; sc.cjk += ts.cjk; sc.kana += ts.kana;
+            sc.hangul += ts.hangul; sc.cyrillic += ts.cyrillic; sc.arabic += ts.arabic;
+        }
+        if (sc.total() == 0) sc = countScriptsUtf8(topic);
+    }
+    uint32_t mask = 0;
+    const int minNonLat = speechSample.empty() ? 1 : 6;
+    if (sc.hangul >= minNonLat) mask |= kKo;
+    if (sc.kana >= (speechSample.empty() ? 1 : 4)) mask |= kJa;
+    if (sc.cyrillic >= minNonLat) mask |= kCyr;
+    if (sc.arabic >= minNonLat) mask |= kAra;
+    if (sc.cjk >= minNonLat && sc.kana == 0) mask |= kCjk;
+    if (mask == 0 && sc.latin >= (speechSample.empty() ? 4 : 16)) mask |= kLat;
+    return mask;
 }
 
 std::string stripBrowserChromeFromTitle(std::string title) {
@@ -557,17 +607,58 @@ bool parseCaptionContextReply(const std::string& rawReply, CaptionSessionContext
 CaptionSessionContext mergeCaptionContextTurn(const CaptionSessionContext& prevCtx,
                                               const CaptionSessionContext& incoming,
                                               bool /*hasScreenshot*/,
-                                              bool windowSwitched) {
-    if (prevCtx.empty() || windowSwitched || didTopicSwitchDomain(prevCtx.topic, incoming.topic)) {
-        return incoming;
+                                              bool windowSwitched,
+                                              const std::string& recentDialogue) {
+    if (prevCtx.empty()) return incoming;
+
+    auto curG = parseGlossaryEntries(incoming.glossary);
+    const auto oldG = parseGlossaryEntries(prevCtx.glossary);
+    auto curA = parseAsrHintItems(incoming.asrHints);
+    const auto oldA = parseAsrHintItems(prevCtx.asrHints);
+
+    std::unordered_set<std::string> oldGKeys, oldAKeys;
+    std::vector<std::string> oldTerms, newTerms;
+    for (const auto& e : oldG) { oldGKeys.insert(e.dedupKey); oldTerms.push_back(e.canonical); }
+    for (const auto& t : oldA) { oldAKeys.insert(normalizeCaptionCompareKey(t)); oldTerms.push_back(t); }
+    for (const auto& e : curG) if (oldGKeys.find(e.dedupKey) == oldGKeys.end()) newTerms.push_back(e.canonical);
+    for (const auto& t : curA) if (oldAKeys.find(normalizeCaptionCompareKey(t)) == oldAKeys.end()) newTerms.push_back(t);
+
+    const bool domainSwitched = windowSwitched || didTopicSwitchDomain(prevCtx.topic, incoming.topic);
+    bool scriptShifted = false;
+    if (!domainSwitched) {
+        const uint32_t prevMask = classifyContextScriptFamily(prevCtx.topic, oldTerms, {});
+        const uint32_t speechMask = (!recentDialogue.empty() && countScriptsUtf8(recentDialogue).total() >= 12u)
+            ? classifyContextScriptFamily({}, {}, recentDialogue) : 0u;
+        const uint32_t incMask = classifyContextScriptFamily(incoming.topic, newTerms, {});
+        if (prevMask != 0 && speechMask != 0 && (prevMask & speechMask) == 0 &&
+            (incMask == 0 || (prevMask & incMask) == 0)) {
+            scriptShifted = true;
+        }
+    }
+
+    if (domainSwitched || scriptShifted) {
+        CaptionSessionContext reset = incoming;
+        if (!recentDialogue.empty() || scriptShifted) {
+            curG.erase(std::remove_if(curG.begin(), curG.end(), [&](const GlossaryEntry& e) {
+                return oldGKeys.find(e.dedupKey) != oldGKeys.end() &&
+                       !isTermReferencedInText(e.canonical, recentDialogue) &&
+                       !isTermReferencedInText(e.canonical, incoming.topic);
+            }), curG.end());
+            curA.erase(std::remove_if(curA.begin(), curA.end(), [&](const std::string& t) {
+                return oldAKeys.find(normalizeCaptionCompareKey(t)) != oldAKeys.end() &&
+                       !isTermReferencedInText(t, recentDialogue) &&
+                       !isTermReferencedInText(t, incoming.topic);
+            }), curA.end());
+            reset.glossary = packGlossaryEntries(curG, kMaxGlossaryItems, kMaxGlossaryBytes);
+            reset.asrHints = packAsrHintItems(curA, kMaxAsrHintItems, kMaxAsrHintBytes);
+        }
+        return reset;
     }
 
     CaptionSessionContext merged;
     merged.topic = !incoming.topic.empty() ? incoming.topic : prevCtx.topic;
     merged.speechGrounded = incoming.speechGrounded || prevCtx.speechGrounded;
 
-    auto curG = parseGlossaryEntries(incoming.glossary);
-    const auto oldG = parseGlossaryEntries(prevCtx.glossary);
     std::unordered_set<std::string> seenG;
     for (const auto& e : curG) seenG.insert(e.dedupKey);
     for (const auto& e : oldG) {
@@ -575,8 +666,6 @@ CaptionSessionContext mergeCaptionContextTurn(const CaptionSessionContext& prevC
     }
     merged.glossary = packGlossaryEntries(curG, kMaxGlossaryItems, kMaxGlossaryBytes);
 
-    auto curA = parseAsrHintItems(incoming.asrHints);
-    const auto oldA = parseAsrHintItems(prevCtx.asrHints);
     std::unordered_set<std::string> seenA;
     for (const auto& t : curA) seenA.insert(normalizeCaptionCompareKey(t));
     for (const auto& t : oldA) {
@@ -644,9 +733,9 @@ void buildCaptionContextReasonerPrompts(const std::string& targetLang,
     const std::string dest = targetLang.empty() ? "Simplified Chinese" : targetLang;
     outSystemPrompt =
         "Maintain a compact live-caption context & glossary card for FUTURE ASR and translation into " + dest + ".\n"
-        "- Focus ONLY on the active media/video/game/lecture being heard (title, speaker/character names, slides, HUD/chat); ignore browser chrome, social-feed/trending/recommended sidebars, ads, filenames, unspoken catalog/product codes (e.g. `ABC-123`), HoverDict, and unrelated foreground apps when <recent_speech> continues <prior_context>. Replace cleanly if the video/topic switched.\n"
-        "- Glossary: proper nouns, character/speaker/brand names, acronyms, and true domain jargon in their spoken language mapped as `term=natural_" + dest + "` (or `term(ASR:wrong)=natural_" + dest + "` ONLY when <recent_speech> has a verified phonetic mishearing; NEVER put the " + dest + " translation inside `(ASR:...)`, never pad with everyday words, unspoken codes, or X=X).\n"
-        "- ASR: ONLY proper nouns, names, and domain terms likely to be SPOKEN aloud in the media, in their exact spoken spelling/script (never unspoken IDs or sidebar UI labels).\n";
+        "- Focus ONLY on the active media/video/game/lecture being heard (title, speaker/player/character names, slides, in-play roster/chat); ignore browser chrome, static UI menu/navigation buttons, social-feed/trending/recommended sidebars, ads, filenames, unspoken catalog/product codes (e.g. `ABC-123`), HoverDict, and unrelated foreground apps when <recent_speech> continues <prior_context>. Replace cleanly if the video/topic switched.\n"
+        "- Glossary: SPOKEN proper nouns, character/hero/player/speaker/brand names, shortened domain/esports/technical nicknames & callouts, and acronyms written in the EXACT language & script spoken aloud in the media (e.g. native Hangul/Kana/Hanzi/Cyrillic when non-English is spoken — never normalize non-English spoken terms to English official/wiki names unless spoken in English) mapped strictly as `spoken_term=natural_" + dest + "` (never emit `(ASR:...)` parentheticals, static UI buttons, everyday words, unspoken codes, or X=X).\n"
+        "- ASR: ONLY proper nouns, character/player/ability names, shortened nicknames, and domain callouts likely to be SPOKEN aloud in the media, written in their exact spoken language & script (never unspoken IDs, menu buttons, or sidebar UI labels).\n";
     if (jsonOutput) {
         outSystemPrompt +=
             "Output ONLY compact JSON: {\"topic\":\"<1 concise line with language(s), subject, speaker>\",\"glossary\":\"<up to 16 semicolon-separated mappings or empty>\",\"asr\":\"<up to 32 comma-separated spoken terms or empty>\"}";
@@ -677,7 +766,7 @@ void buildCaptionContextReasonerPrompts(const std::string& targetLang,
     } else if (hasScreenshot) {
         outUserText += "Update topic, glossary, and ASR hints from the screenshot and raw ASR speech.";
     } else {
-        outUserText += "Audit raw ASR speech for domain terms/homophones and update topic, glossary, and ASR hints.";
+        outUserText += "Update topic, glossary, and ASR hints from <recent_speech>.";
     }
 }
 

@@ -1,6 +1,7 @@
 #include "caption/caption_client.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_translator.h"
+#include "caption/local_speech_stream.h"
 #include "ai/ai_client.h"
 #include "ai/ai_chat_transport.h"
 #include "ai/http_client.h"
@@ -14,6 +15,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 namespace hoverdict {
 
@@ -24,13 +27,16 @@ using namespace ai_detail;
 std::string buildSinglePassAudioSystemPrompt(const std::string& targetLang,
                                              CaptionDisplayMode mode,
                                              const std::string& sceneContextBlock,
-                                             bool continuingIncompleteSentence) {
+                                             bool continuingIncompleteSentence,
+                                             bool hasLeadingOverlap) {
     const std::string silenceRule =
         "CRITICAL RULE 1: Check the attached audio clip first. If it has NO clearly intelligible spoken human words "
         "(silence, music, SFX, noise), output ONLY `O: [SILENCE]`" +
         std::string(continuingIncompleteSentence ? " (never repeat [Active incomplete sentence] on silence).\n" : ".\n");
     const std::string origRule = continuingIncompleteSentence
-        ? "2. The clip continues [Active incomplete sentence] (~0.16s overlap). Output `O:` as the updated combined sentence (deduplicating overlap and fixing obvious homophones via <scene>). Do not force a period if unfinished.\n"
+        ? (hasLeadingOverlap
+               ? "2. The clip continues [Active incomplete sentence] (~0.16s leading audio overlap). Output `O:` as the updated combined sentence (deduplicating the boundary overlap only). Do not force a period if unfinished.\n"
+               : "2. The clip continues [Active incomplete sentence] after a brief pause with ZERO audio overlap. Output `O:` as [Active incomplete sentence] followed by the newly spoken words (do NOT drop repeated boundary words). Do not force a period if unfinished.\n")
         : "2. Transcribe ONLY the words spoken in this clip in their original language with natural punctuation, using <scene> only to disambiguate proper nouns/jargon.\n";
 
     std::string prompt;
@@ -54,11 +60,48 @@ std::string buildSinglePassAudioSystemPrompt(const std::string& targetLang,
 std::string mergeAsrPromptHints(const std::string& asrContextHint,
                                 const std::string& asrContinuationPrompt,
                                 size_t maxBytes = 240) {
-    const std::string hint = trimAscii(asrContextHint);
-    const std::string cont = trimAscii(asrContinuationPrompt);
-    if (hint.empty()) return truncateUtf8Bytes(cont, maxBytes);
-    if (cont.empty()) return truncateUtf8Bytes(hint, maxBytes);
-    return truncateUtf8Bytes(hint + ". " + cont, maxBytes);
+    return buildWhisperNaturalPrompt(asrContextHint, asrContinuationPrompt, maxBytes);
+}
+
+bool isExplicitAsrTranscribeModelName(const std::string& model) {
+    const std::string low = toLowerAscii(trimAscii(model));
+    if (low.empty()) return false;
+    if (isSpeechModelName(low)) return true;
+    static constexpr const char* kKeys[] = {
+        "whisper", "transcribe", "sensevoice", "funasr", "parakeet", "canary", "moonshine", "-asr", "_asr", "/asr"
+    };
+    for (const char* k : kKeys) {
+        if (low.find(k) != std::string::npos) return true;
+    }
+    return false;
+}
+
+void probeUncachedOllamaAudioIfNeeded(const std::string& primEp,
+                                      const std::string& primMd,
+                                      const std::string& primKey) {
+    if (primEp.empty() || primMd.empty()) return;
+    if (detectCloudConnector(primEp) == CloudConnectorKind::GenericOpenAi) {
+        static std::mutex sMu;
+        static std::unordered_map<std::string, uint64_t> sRetryAfter;
+        const std::string key = normalizeEndpointUrl(primEp) + "|" + toLowerAscii(trimAscii(primMd));
+        const uint64_t now = platform::monotonicMs();
+        bool shouldProbeTags = false;
+        {
+            std::lock_guard<std::mutex> lk(sMu);
+            auto it = sRetryAfter.find(key);
+            if (it == sRetryAfter.end() || now >= it->second) {
+                if (sRetryAfter.size() >= 64) sRetryAfter.clear();
+                sRetryAfter[key] = now + 15000ULL;
+                shouldProbeTags = true;
+            }
+        }
+        if (shouldProbeTags) {
+            LocalRuntimeManager::probeEndpointModels(primEp, primKey);
+        }
+    }
+    if (detectCloudConnector(primEp) == CloudConnectorKind::OllamaNative) {
+        probeOllamaModelCapabilities(primEp, primMd, primKey);
+    }
 }
 
 std::string formatAudioDurSec(double sec) {
@@ -270,9 +313,32 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
             return r;
         }
 
+        auto applyExplicitCloudAsrOverride = [&]() {
+            const bool extMode = (toLowerAscii(trimAscii(cfg.ai.externalAsrMode)) == "external");
+            const std::string extEp = trimAscii(cfg.ai.externalAsrEndpoint);
+            const std::string extMd = trimAscii(cfg.ai.externalAsrModel);
+            const std::string extKey = trimAscii(cfg.ai.externalAsrApiKey);
+            if (extMode && (!extEp.empty() || !extMd.empty())) {
+                r.externalSpeechEndpoint = extEp.empty() ? ep : extEp;
+                r.externalSpeechModel = extMd.empty() ? "whisper-1" : extMd;
+                r.externalSpeechApiKey = extKey.empty() ? key : extKey;
+            } else if (!extMd.empty()) {
+                r.externalSpeechEndpoint = extEp.empty() ? ep : extEp;
+                r.externalSpeechModel = extMd;
+                r.externalSpeechApiKey = extKey.empty() ? key : extKey;
+            } else if (isExplicitAsrTranscribeModelName(md)) {
+                r.externalSpeechModel = md;
+                if (cfg.ai.cloudTranslateModel.empty()) {
+                    r.translateEndpoint.clear();
+                    r.translateModel.clear();
+                }
+            }
+        };
+
         if (kind == CloudConnectorKind::OpenAiNative || lowHost.find("api.openai.com") != std::string::npos) {
             r.kind = CaptionRouteKind::RealtimeOpenAi;
             r.providerBadge = "OpenAI Live";
+            applyExplicitCloudAsrOverride();
             if (cfg.ai.cloudTranslateModel.empty() && isSlowerCloudReasoningModel(md)) {
                 r.translateModel = "gpt-4o-mini";
                 r.translateFallbackModel = md;
@@ -292,6 +358,15 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
             r.kind = CaptionRouteKind::TwoStageLocalSpeech;
             r.localSpeechModel = std::move(speechModel);
             r.providerBadge = r.localSpeechModel.displayName + " + Cloud";
+            return r;
+        }
+
+        if (kind == CloudConnectorKind::GenericOpenAi ||
+            (toLowerAscii(trimAscii(cfg.ai.externalAsrMode)) == "external" &&
+             !trimAscii(cfg.ai.externalAsrEndpoint).empty())) {
+            r.kind = CaptionRouteKind::TwoStageOpenAiCloud;
+            applyExplicitCloudAsrOverride();
+            r.providerBadge = !r.externalSpeechModel.empty() ? r.externalSpeechModel : "Cloud Transcribe";
             return r;
         }
     }
@@ -345,14 +420,18 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
             return r;
         }
 
-        if (builtinPrimaryReady && !primEp.empty() && !primMd.empty() &&
-            (isAudioCapableOmniModelName(primMd) || endpointModelSupportsOllamaAudio(primEp, primMd))) {
-            r.kind = CaptionRouteKind::SinglePassLocalOmni;
-            r.primaryEndpoint = primEp;
-            r.primaryModel = primMd;
-            r.primaryApiKey = primKey;
-            r.providerBadge = primMd;
-            return r;
+        if (builtinPrimaryReady && !primEp.empty() && !primMd.empty()) {
+            if (!isAudioCapableOmniModelName(primMd) && !endpointModelSupportsOllamaAudio(primEp, primMd)) {
+                probeUncachedOllamaAudioIfNeeded(primEp, primMd, primKey);
+            }
+            if (isAudioCapableOmniModelName(primMd) || endpointModelSupportsOllamaAudio(primEp, primMd)) {
+                r.kind = CaptionRouteKind::SinglePassLocalOmni;
+                r.primaryEndpoint = primEp;
+                r.primaryModel = primMd;
+                r.primaryApiKey = primKey;
+                r.providerBadge = primMd;
+                return r;
+            }
         }
     }
 
@@ -432,16 +511,19 @@ CaptionTurnOutcome executeCaptionChunk(
         }
 
         const bool continuingIncomplete = extendingActive && !audioChunk.isFullUtteranceWindow;
+        const bool hasLeadingOverlap = (audioChunk.leadingOverlapSamples > 0);
         ChatCallRequest req;
         req.endpoint = route.primaryEndpoint;
         req.model = route.primaryModel;
         req.apiKey = route.primaryApiKey;
         req.systemPrompt = buildSinglePassAudioSystemPrompt(
-            cfg.targetLanguage, displayMode, sceneContextBlock, continuingIncomplete);
+            cfg.targetLanguage, displayMode, sceneContextBlock, continuingIncomplete, hasLeadingOverlap);
         if (!rollingContextBlock.empty()) req.userText += rollingContextBlock;
         if (continuingIncomplete) {
             req.userText += "[Active incomplete sentence]\n" + activeSentenceDraft + "\n";
-            req.userText += "[Attached audio: next speech slice (~0.16s leading overlap) — output O: [SILENCE] if no clear speech; otherwise output the updated combined sentence" +
+            req.userText += std::string("[Attached audio: next speech slice (") +
+                            (hasLeadingOverlap ? "~0.16s leading overlap" : "no leading overlap") +
+                            ") — output O: [SILENCE] if no clear speech; otherwise output the updated combined sentence" +
                             std::string(displayMode == CaptionDisplayMode::OriginalOnly ? "]" : " + full translation]");
         } else {
             req.userText += "[Attached audio — output O: [SILENCE] if no clear speech; otherwise transcribe ONLY words spoken in this clip]";
@@ -548,15 +630,28 @@ CaptionTurnOutcome executeCaptionChunk(
         return outcome;
     }
 
-    // Path 2: OpenAI REST Transcription Fallback (Stage-2 translation always runs asynchronously in CaptionTranslationPool)
+    // Path 2: OpenAI-compatible REST Transcription Fallback (Stage-2 translation always runs asynchronously in CaptionTranslationPool)
     std::string rawSlice;
     const std::string mergedAsrPrompt = mergeAsrPromptHints(asrContextHint, asrContinuationPrompt, 240);
     if (route.kind == CaptionRouteKind::TwoStageOpenAiCloud || route.kind == CaptionRouteKind::RealtimeOpenAi) {
+        const std::string transEp = !route.externalSpeechEndpoint.empty()
+            ? route.externalSpeechEndpoint : route.primaryEndpoint;
+        const std::string transKey = !route.externalSpeechApiKey.empty()
+            ? route.externalSpeechApiKey : route.primaryApiKey;
+        std::string transMd = trimAscii(route.externalSpeechModel);
+        if (transMd.empty() && !trimAscii(cfg.ai.externalAsrModel).empty()) {
+            transMd = trimAscii(cfg.ai.externalAsrModel);
+        }
+        if (transMd.empty()) {
+            transMd = isExplicitAsrTranscribeModelName(route.primaryModel)
+                ? trimAscii(route.primaryModel)
+                : std::string("gpt-4o-mini-transcribe");
+        }
         EncodedAudioChunk enc;
         encodeCaptionAudioForCloud(audioChunk.pcm16Mono.data(), audioChunk.pcm16Mono.size(),
                                    audioChunk.sampleRate, /*allowAac=*/false, enc);
         if (!executeAudioTranscriptionsMultipart(
-                route.primaryEndpoint, "gpt-4o-mini-transcribe", route.primaryApiKey,
+                transEp, transMd, transKey,
                 enc, mergedAsrPrompt, timeoutMs, cancelFlag, rawSlice, outcome.errorMessage)) {
             return outcome;
         }

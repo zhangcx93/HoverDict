@@ -3,6 +3,12 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.6.5 (2026-12-29)
+
+- Eliminated multi-turn reasoning leaks, old-turn replays, and wire-tag artifacts on long BGM and multi-speaker Live Caption streams: lowered pre-warmed Gemini Live transcribe rollover to 1,400 soft / 2,000 hard tokens below the multi-genre degradation zone, keyed mid-turn bridge rollovers on frozen transcript silence so fluent monologues never chop mid-clause, stripped wire-level spk: tags, empty {} tokens, and un-fenced Markdown reasoning outlines before display or translation, and gated post-flush span appends on n-gram overlap to prevent revised-interim doubling
+- Hardened live-to-final subtitle reconciliation, boundary-echo removal, and same-language stability without word lists or character-ratio thresholds: matched committed rows chronologically across multi-tier head and tail anchors with bounded short-string LCS and superseded-draft retirement so leading-word and homophone finals update rows in place without duplicates, stripped decimal-safe adjacent-turn acoustic echoes, preserved confirmed Chinese/Japanese streams across pure shared-Hanzi tokens and multi-brand technical terms, and allocated fresh segment IDs on unfinalized polarity flips to eliminate font-weight jumps
+- Refined audio capture, quiet-speech leveling, local ASR fallback, and cross-platform overlay polish: made idle silence pacing, dual-stream mixing, and boost-only speech leveling sample-duration-aware with lock-free macOS microphone ring buffering and non-self-poisoning noise-floor tracking, isolated HTTP/2 pool resets to transport failures, added autoplay cross-language glossary expiry and idle local speech runtime unloading, and unified smooth Transparent-to-Card backdrop transitions and minimize-pause restoration across Windows and macOS
+
 ## v1.6.4 (2026-12-28)
 
 - Added retrospective, content-driven Live Caption line splitting for fast and jump-cut edited speech: Stage-2 LLMs now judge sentence and clause breakpoints purely from grammar and meaning (independent of live/final ASR event state), monotonically peeling off completed leading thoughts into concise subtitle rows as soon as subsequent words confirm the boundary

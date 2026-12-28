@@ -493,7 +493,8 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
                                const std::string& trimmedText,
                                size_t leadingTrimBytes,
                                bool isTrans,
-                               bool singlePrimary) -> int {
+                               bool singlePrimary,
+                               bool cjkDominant) -> int {
         if (trimmedText.empty()) return -1;
 
         const uint64_t cacheKey = (segId << 1u) | (isTrans ? 1u : 0u);
@@ -505,12 +506,14 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
             std::fabs(it->second.maxW - textMaxW) < 0.25f &&
             it->second.fontPt == builtFontSizePt_ &&
             it->second.uiLang == builtUiLang_ &&
-            it->second.singlePrimary == singlePrimary) {
+            it->second.singlePrimary == singlePrimary &&
+            it->second.cjkDominant == cjkDominant) {
             it->second.usedGen = curGen;
             RenderedLineHit item;
             item.segmentId = segId;
             item.layoutVersion = it->second.layoutVersion;
             item.isTranslation = isTrans;
+            item.singlePrimary = singlePrimary;
             item.leadingTrimBytes = leadingTrimBytes;
             item.text = it->second.text;
             item.layout = it->second.layout;
@@ -531,14 +534,14 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
         fresh.fontPt = builtFontSizePt_;
         fresh.uiLang = builtUiLang_;
         fresh.singlePrimary = singlePrimary;
+        fresh.cjkDominant = cjkDominant;
         fresh.layoutVersion = ++nextLayoutVersion_;
         fresh.usedGen = curGen;
         fresh.text = blob;
 
-        const bool cjk = isCjkDominantUtf8(blob->utf8);
         IDWriteTextFormat* tf = (isTrans || singlePrimary)
-            ? (cjk ? fmtTransCjk_.Get() : fmtTransLatin_.Get())
-            : (cjk ? fmtOrigCjk_.Get() : fmtOrigLatin_.Get());
+            ? (cjkDominant ? fmtTransCjk_.Get() : fmtTransLatin_.Get())
+            : (cjkDominant ? fmtOrigCjk_.Get() : fmtOrigLatin_.Get());
         if (!tf) return -1;
 
         const wchar_t* wptr = reinterpret_cast<const wchar_t*>(blob->u16.data());
@@ -557,6 +560,7 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
         item.segmentId = segId;
         item.layoutVersion = fresh.layoutVersion;
         item.isTranslation = isTrans;
+        item.singlePrimary = singlePrimary;
         item.leadingTrimBytes = leadingTrimBytes;
         item.text = fresh.text;
         item.layout = fresh.layout;
@@ -585,16 +589,20 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
         outBlk.isTail = isTail;
         float h = 0.0f;
         if (!resolved.originalText.empty()) {
+            const std::string& fullOrig = !seg.original.empty() ? seg.original : resolved.originalText;
             outBlk.origLineIdx = buildLineLayout(
                 seg.id, resolved.originalText, countLeadingAsciiTrimBytes(effOrigSrc),
-                false, resolved.origIsPrimary);
+                false, resolved.origIsPrimary, isCjkDominantUtf8(fullOrig));
             if (outBlk.origLineIdx >= 0) h += renderedLines_[static_cast<size_t>(outBlk.origLineIdx)].rectDip.height();
         }
         if (!resolved.translationText.empty()) {
             if (outBlk.origLineIdx >= 0) h += ui::kCaptionSegmentLineGapDip;
+            const std::string& fullTrans = !seg.translation.empty()
+                ? seg.translation
+                : ((seg.sameLanguage && !seg.original.empty()) ? seg.original : resolved.translationText);
             outBlk.transLineIdx = buildLineLayout(
                 seg.id, resolved.translationText, countLeadingAsciiTrimBytes(effTransSrc),
-                true, true);
+                true, true, isCjkDominantUtf8(fullTrans));
             if (outBlk.transLineIdx >= 0) h += renderedLines_[static_cast<size_t>(outBlk.transLineIdx)].rectDip.height();
         }
         if (outBlk.origLineIdx < 0 && outBlk.transLineIdx < 0) return false;
@@ -603,11 +611,15 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
     };
 
     float y = ui::kCaptionFeedTopPadDip;
+    size_t loBuilt = startIdx;
+    size_t hiBuilt = segs.size();
     if (viewportOnly && state_.pinnedToLive && segs.size() > startIdx + 10) {
         std::vector<SegmentVisualBlock> revBlocks;
         float accumH = 0.0f;
         const float needH = bodyH + 72.0f;
+        loBuilt = segs.size();
         for (size_t i = segs.size(); i > startIdx; --i) {
+            loBuilt = i - 1;
             SegmentVisualBlock blk;
             if (!makeBlockForSeg(i - 1, blk)) continue;
             accumH += blk.heightDip + ui::kCaptionSegmentBlockGapDip;
@@ -634,6 +646,8 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
                 }
             }
         }
+        loBuilt = lo;
+        hiBuilt = hi;
         for (size_t i = lo; i < hi; ++i) {
             SegmentVisualBlock blk;
             if (!makeBlockForSeg(i, blk)) continue;
@@ -644,7 +658,25 @@ void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScro
         }
     }
 
-    const float totalFeedH = (y > ui::kCaptionFeedTopPadDip) ? (y - 3.0f) : 0.0f;
+    float totalFeedH = (y > ui::kCaptionFeedTopPadDip) ? (y - 3.0f) : 0.0f;
+    const size_t totalWindowSegs = segs.size() - startIdx;
+    const size_t coveredSegs = (hiBuilt > loBuilt) ? (hiBuilt - loBuilt) : 0;
+    if (viewportOnly && !visualBlocks_.empty() && coveredSegs > 0 && coveredSegs < totalWindowSegs) {
+        const float slicePitch = (y - ui::kCaptionFeedTopPadDip) / static_cast<float>(coveredSegs);
+        const float prevAvgPitch = (state_.totalFeedHeightDip > bodyH)
+            ? (state_.totalFeedHeightDip / static_cast<float>(totalWindowSegs))
+            : slicePitch;
+        const float estPitch = std::max(slicePitch, prevAvgPitch);
+        const float leadOffset = static_cast<float>(loBuilt - startIdx) * estPitch;
+        const float tailExtra = static_cast<float>(segs.size() - hiBuilt) * estPitch;
+        if (leadOffset > 0.0f) {
+            for (auto& blk : visualBlocks_) {
+                blk.feedTopDip += leadOffset;
+                blk.topDip += leadOffset;
+            }
+        }
+        totalFeedH = std::max(totalFeedH + leadOffset + tailExtra, state_.totalFeedHeightDip);
+    }
     if (!viewportOnly && lineLayoutCache_.size() > renderedLines_.size() + 32) {
         for (auto it = lineLayoutCache_.begin(); it != lineLayoutCache_.end(); ) {
             if (it->second.usedGen != curGen) it = lineLayoutCache_.erase(it);

@@ -25,17 +25,114 @@ std::string truncateTailUtf8Clean(const std::string& text, size_t maxBytes) {
     return trimAscii(t.substr(start));
 }
 
-bool isEmbeddedAsciiTokenByte(char ch) {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-           (ch >= '0' && ch <= '9') || ch == '\'' || ch == '-' || ch == '_';
-}
-
 bool isValidLangNameToken(const std::string& s) {
     if (s.size() < 2u || s.size() > 24u) return false;
     for (char c : s) {
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == ' ')) return false;
     }
     return true;
+}
+
+std::string stripAsrPromptMetadataHeaders(std::string raw) {
+    for (char& c : raw) if (c == '\r' || c == '\n' || c == '\t') c = ';';
+    if (const size_t sc = raw.find("<scene>"); sc != std::string::npos) raw.erase(sc, 7);
+    if (const size_t esc = raw.find("</scene>"); esc != std::string::npos) raw.erase(esc, 8);
+
+    std::vector<std::string> cleanTerms;
+    for (size_t pos = 0; pos < raw.size(); ) {
+        size_t sep = raw.find(';', pos);
+        if (sep == std::string::npos) sep = raw.size();
+        std::string seg = trimAscii(raw.substr(pos, sep - pos));
+        pos = sep + 1;
+        if (seg.empty()) continue;
+        if (asciiStartsWithIgnoreCase(seg, "topic:") || asciiStartsWithIgnoreCase(seg, "context:") ||
+            asciiStartsWithIgnoreCase(seg, "subject:") || asciiStartsWithIgnoreCase(seg, "scene:")) {
+            continue;
+        }
+        for (const char* pfx : { "terms:", "glossary:", "asr:", "vocabulary:", "keywords:", "hints:" }) {
+            const size_t n = std::char_traits<char>::length(pfx);
+            if (asciiStartsWithIgnoreCase(seg, pfx)) { seg = trimAscii(seg.substr(n)); break; }
+        }
+        for (size_t cPos = 0; cPos < seg.size(); ) {
+            size_t cm = seg.find(',', cPos);
+            if (cm == std::string::npos) cm = seg.size();
+            std::string tok = trimAscii(seg.substr(cPos, cm - cPos));
+            cPos = cm + 1;
+            if (const size_t eq = tok.find('='); eq != std::string::npos) tok = trimAscii(tok.substr(0, eq));
+            if (const size_t lp = tok.find('('); lp != std::string::npos) tok = trimAscii(tok.substr(0, lp));
+            if (!tok.empty()) cleanTerms.push_back(std::move(tok));
+        }
+    }
+    std::string out;
+    for (const auto& t : cleanTerms) {
+        if (!out.empty()) out += ", ";
+        out += t;
+    }
+    return out;
+}
+
+struct ScriptPrefixUnit {
+    size_t endByte = 0;
+    size_t rollbackCost = 0;
+    bool isWord = false;
+    std::string normKey;
+};
+
+std::vector<ScriptPrefixUnit> tokenizeLocalScriptUnits(const std::string& t,
+                                                       size_t wordCost,
+                                                       size_t cjkCost) {
+    std::vector<ScriptPrefixUnit> units;
+    auto isWs = [](uint32_t cp) { return cp <= 0x20u || cp == 0x3000u; };
+    auto isCjkOrKana = [](uint32_t cp) { return isCjkIdeographCp(cp) || isKanaCp(cp); };
+    auto isWordCore = [](uint32_t cp) { return isUnicodeLetterCp(cp) || (cp >= '0' && cp <= '9'); };
+
+    for (size_t i = 0; i < t.size(); ) {
+        const size_t b0 = i;
+        const uint32_t cp = decodeUtf8Codepoint(t, i);
+        if (isWs(cp)) continue;
+
+        if (isCjkOrKana(cp)) {
+            std::string key;
+            encodeUtf8Codepoint(toLowerCodepoint(cp), key);
+            size_t endB = i;
+            while (endB < t.size()) {
+                size_t next = endB;
+                const uint32_t pCp = decodeUtf8Codepoint(t, next);
+                if (isWs(pCp) || isCjkOrKana(pCp) || isWordCore(pCp)) break;
+                endB = next;
+            }
+            units.push_back(ScriptPrefixUnit{ endB, cjkCost, false, std::move(key) });
+            i = endB;
+            continue;
+        }
+
+        if (isWordCore(cp)) {
+            std::string key;
+            encodeUtf8Codepoint(toLowerCodepoint(cp), key);
+            size_t endB = i;
+            size_t subSegments = 1u;
+            bool sawConnector = false;
+            while (endB < t.size()) {
+                size_t next = endB;
+                const uint32_t nCp = decodeUtf8Codepoint(t, next);
+                if (isWs(nCp) || isCjkOrKana(nCp)) break;
+                if (isWordCore(nCp)) {
+                    if (sawConnector && subSegments < 2u) ++subSegments;
+                    sawConnector = false;
+                    encodeUtf8Codepoint(toLowerCodepoint(nCp), key);
+                } else if (nCp == '-' || nCp == '/' || nCp == '_') {
+                    sawConnector = true;
+                }
+                endB = next;
+            }
+            units.push_back(ScriptPrefixUnit{ endB, wordCost * subSegments, true, std::move(key) });
+            i = endB;
+            continue;
+        }
+        if (!units.empty()) units.back().endByte = i;
+        (void)b0;
+    }
+    return units;
 }
 
 } // namespace
@@ -55,6 +152,21 @@ std::string buildLocalAsrSystemContext(const std::string& asrContextHint,
     return hint + "\n" + tail;
 }
 
+std::string buildWhisperNaturalPrompt(const std::string& asrContextHint,
+                                      const std::string& priorTranscriptTail,
+                                      size_t maxBytes) {
+    if (maxBytes == 0) return {};
+    const std::string cleanTerms = trimAscii(truncateUtf8Bytes(
+        stripAsrPromptMetadataHeaders(asrContextHint), std::min<size_t>(160, maxBytes)));
+    const size_t tailBudget = cleanTerms.empty()
+        ? maxBytes
+        : ((maxBytes > cleanTerms.size() + 18) ? (maxBytes - cleanTerms.size() - 2) : 0);
+    const std::string tail = (tailBudget >= 16) ? truncateTailUtf8Clean(priorTranscriptTail, tailBudget) : std::string{};
+    if (cleanTerms.empty()) return tail;
+    if (tail.empty()) return cleanTerms;
+    return truncateUtf8Bytes(cleanTerms + ". " + tail, maxBytes);
+}
+
 bool isLocalAsrSystemPromptEcho(const std::string& rawTranscript,
                                 const std::string& asrContextHint,
                                 const std::string& systemContext) {
@@ -67,6 +179,8 @@ bool isLocalAsrSystemPromptEcho(const std::string& rawTranscript,
     if (!asrContextHint.empty()) {
         const std::string normHint = normalizeCaptionCompareKey(asrContextHint);
         if (normHint.size() >= 8 && normOut == normHint) return true;
+        const std::string normNat = normalizeCaptionCompareKey(stripAsrPromptMetadataHeaders(asrContextHint));
+        if (normNat.size() >= 8 && normOut == normNat) return true;
     }
     return false;
 }
@@ -76,37 +190,43 @@ std::string computeQwenAsrStablePrefix(const std::string& text,
                                        size_t unfixedCjkChars) {
     const std::string t = trimAscii(text);
     if (t.empty()) return {};
+    const size_t w = std::max<size_t>(1u, unfixedWords);
+    const size_t c = std::max<size_t>(1u, unfixedCjkChars);
+    const auto units = tokenizeLocalScriptUnits(t, /*wordCost=*/c, /*cjkCost=*/w);
+    if (units.empty()) return {};
 
-    if (isUnspacedCjkUtf8(t)) {
-        std::vector<size_t> cpEnds;
-        cpEnds.reserve(t.size() / 2u + 1u);
-        size_t pos = 0;
-        while (pos < t.size()) {
-            const uint32_t cp = decodeUtf8Codepoint(t, pos);
-            if (cp > 0x20u && cp != 0x3000u) cpEnds.push_back(pos);
-        }
-        if (cpEnds.size() <= unfixedCjkChars + 2u) return {};
-        size_t cutByte = cpEnds[cpEnds.size() - unfixedCjkChars - 1u];
-        // Never slice inside an embedded Latin word/number (e.g. "GPT-4o" or "API")
-        while (cutByte > 0 && cutByte < t.size() &&
-               isEmbeddedAsciiTokenByte(t[cutByte - 1]) && isEmbeddedAsciiTokenByte(t[cutByte])) {
-            --cutByte;
-        }
-        return trimAscii(t.substr(0, cutByte));
+    const size_t targetRollback = w * c;
+    size_t rolledCost = 0;
+    size_t cutCount = units.size();
+    while (cutCount > 0 && rolledCost < targetRollback) {
+        --cutCount;
+        rolledCost += units[cutCount].rollbackCost;
     }
+    if (cutCount == 0 || rolledCost < targetRollback) return {};
 
-    // Spaced scripts: split on whitespace so attached settled punctuation (5+ words back) stays intact.
-    std::vector<std::pair<size_t, size_t>> words;
-    size_t i = 0;
-    while (i < t.size()) {
-        while (i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r')) ++i;
-        const size_t start = i;
-        while (i < t.size() && t[i] != ' ' && t[i] != '\t' && t[i] != '\n' && t[i] != '\r') ++i;
-        if (i > start) words.emplace_back(start, i);
+    size_t prefWords = 0, prefCjk = 0;
+    for (size_t k = 0; k < cutCount; ++k) {
+        if (units[k].isWord) ++prefWords;
+        else ++prefCjk;
     }
-    if (words.size() <= unfixedWords + 1u) return {};
-    const size_t cutIdx = words.size() - unfixedWords - 1u;
-    return trimAscii(t.substr(0, words[cutIdx].second));
+    if (prefWords * 2u + prefCjk < 3u) return {};
+    return trimAscii(t.substr(0, units[cutCount - 1u].endByte));
+}
+
+std::string computeLocalAgreementPrefix(const std::string& prevText,
+                                        const std::string& curText) {
+    const std::string p = trimAscii(prevText);
+    const std::string c = trimAscii(curText);
+    if (p.empty() || c.empty()) return {};
+    const auto pUnits = tokenizeLocalScriptUnits(p, 1u, 1u);
+    const auto cUnits = tokenizeLocalScriptUnits(c, 1u, 1u);
+    const size_t n = std::min(pUnits.size(), cUnits.size());
+    size_t matched = 0;
+    while (matched < n && !pUnits[matched].normKey.empty() &&
+           pUnits[matched].normKey == cUnits[matched].normKey) {
+        ++matched;
+    }
+    return (matched == 0) ? std::string{} : trimAscii(c.substr(0, cUnits[matched - 1u].endByte));
 }
 
 bool parseQwenAsrLanguageHeader(const std::string& reasoningText,
@@ -273,7 +393,6 @@ void LocalSpeechAudioWindow::buildNormalizedPcm(size_t frameCount, std::vector<i
     for (size_t i = 0; i < n; ++i) {
         outPcm.insert(outPcm.end(), activeFrames_[i].samples.begin(), activeFrames_[i].samples.end());
     }
-    normalizeSpeechPcm16Chunk(outPcm);
 }
 
 void LocalSpeechAudioWindow::pushPendingFinal(LocalAsrDecodeTask&& task) {

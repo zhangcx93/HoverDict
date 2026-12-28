@@ -1,5 +1,4 @@
 // Single source of truth for StrId enum and English master string table.
-HOVERDICT_STR(Ok, "OK")
 HOVERDICT_STR(Cancel, "Cancel")
 HOVERDICT_STR(SaveAndApply, "Save & Apply")
 HOVERDICT_STR(Close, "Close")

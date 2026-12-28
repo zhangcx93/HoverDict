@@ -43,7 +43,7 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
             outWireMode = GeminiLiveWireMode::LiveTranslate;
             setupJson = buildGeminiLiveTranslateSetupJson(
                 outModelName, cfg_.targetLanguageCode, /*minimalSetup=*/(setupTier == 1),
-                resumptionHandle, curPromptHint, curGlossaryHint);
+                resumptionHandle, curPromptHint, curGlossaryHint, curLanguageCodes);
         } else {
             outModelName = "gemini-transcribe-live-1";
             outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
@@ -138,6 +138,85 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
     }
     ws.close();
     return false;
+}
+
+void RealtimeCaptionSession::setPaused(bool paused) {
+    const bool prev = paused_.exchange(paused, std::memory_order_acq_rel);
+    if (prev == paused) return;
+    if (paused) {
+        connectCancel_.store(true, std::memory_order_release);
+        manualVadActive_.store(false, std::memory_order_release);
+        hearingSpeech_.store(false, std::memory_order_release);
+        silentAudioChunks_.store(99u, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> alk(audioMu_);
+            chunkAccum_.clear();
+            preRoll_.clear();
+            streamAwake_ = false;
+            silentChunksSinceVoice_ = activeChunksSinceCommit_ = bgmDipChunks_ = 0;
+            bgmFloorRms_ = 0.0015f;
+            prevAudibleRms_ = smoothAudibleRms_ = 0.0f;
+            speechLeveler_.reset();
+        }
+        {
+            std::lock_guard<std::mutex> qlk(queueMu_);
+            sendQueue_.clear();
+            wakeRequested_ = false;
+        }
+        std::shared_ptr<WsConnState> ac, sc;
+        {
+            std::lock_guard<std::mutex> clk(connMu_);
+            savedResumptionHandle_.clear();
+            ac = activeConn_;
+            sc = standbyConn_;
+        }
+        if (ac) { ac->routingActive.store(false, std::memory_order_release); ac->wakeLoop.store(true, std::memory_order_release); ac->cv.notify_all(); }
+        if (sc) { sc->routingActive.store(false, std::memory_order_release); sc->wakeLoop.store(true, std::memory_order_release); sc->cv.notify_all(); }
+        if (!ac) {
+            discardOpenTurn();
+            if (cbs_.onSessionBoundary && !stopRequested_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> elk(emitMu_);
+                cbs_.onSessionBoundary();
+            }
+        }
+        queueCv_.notify_all();
+    } else {
+        {
+            std::lock_guard<std::mutex> qlk(queueMu_);
+            wakeRequested_ = true;
+        }
+        queueCv_.notify_all();
+    }
+}
+
+void RealtimeCaptionSession::flushActiveSpeech() {
+    if (!running_.load(std::memory_order_acquire)) return;
+    bool hadAwake = false;
+    std::vector<int16_t> tail;
+    {
+        std::lock_guard<std::mutex> alk(audioMu_);
+        hadAwake = streamAwake_;
+        if (streamAwake_ && !chunkAccum_.empty()) {
+            tail = std::move(chunkAccum_);
+            chunkAccum_.clear();
+        }
+        streamAwake_ = false;
+        silentChunksSinceVoice_ = 0;
+        activeChunksSinceCommit_ = 0;
+        bgmDipChunks_ = 0;
+        preRoll_.clear();
+    }
+    openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+    hearingSpeech_.store(false, std::memory_order_release);
+    silentAudioChunks_.store(99u, std::memory_order_release);
+    if (!hadAwake) return;
+
+    {
+        std::lock_guard<std::mutex> qlk(queueMu_);
+        if (!tail.empty()) sendQueue_.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, std::move(tail), {}, true });
+        sendQueue_.push_back(OutboundItem{ OutboundItem::Kind::FlushEnd, {}, {}, false });
+    }
+    queueCv_.notify_one();
 }
 
 } // namespace hoverdict

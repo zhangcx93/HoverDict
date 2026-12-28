@@ -25,6 +25,10 @@ std::string buildLocalAsrSystemContext(const std::string& asrContextHint,
                                        const std::string& priorTranscriptTail,
                                        size_t maxBytes = 280);
 
+std::string buildWhisperNaturalPrompt(const std::string& asrContextHint,
+                                      const std::string& priorTranscriptTail,
+                                      size_t maxBytes = 240);
+
 bool isLocalAsrSystemPromptEcho(const std::string& rawTranscript,
                                 const std::string& asrContextHint,
                                 const std::string& systemContext);
@@ -32,6 +36,9 @@ bool isLocalAsrSystemPromptEcho(const std::string& rawTranscript,
 std::string computeQwenAsrStablePrefix(const std::string& text,
                                        size_t unfixedWords = 5,
                                        size_t unfixedCjkChars = 8);
+
+std::string computeLocalAgreementPrefix(const std::string& prevText,
+                                        const std::string& curText);
 
 bool parseQwenAsrLanguageHeader(const std::string& reasoningText,
                                 const std::string& rawContent,
@@ -179,13 +186,17 @@ public:
     void resetWindow();
 
     void requestStopAndUnload(uint64_t newGen);
+    bool unloadIfIdle(uint64_t idleTimeoutMs = 0);
     void shutdownBlocking();
     void shutdownWorker();
 
     bool isSpeechRuntimeRunning() const { return speechRuntime_.isRunning(); }
     bool hasActiveWork() const;
+    uint64_t currentWindowEpoch() const { return windowEpoch_.load(std::memory_order_acquire); }
+    uint64_t activeCallbackEpoch() const;
 
 private:
+    void rotateWindowEpochLocked();
     void ensureWorkerStartedLocked();
     void workerLoop();
     Callbacks copyCallbacks() const;
@@ -201,11 +212,14 @@ private:
     std::vector<int16_t> levelScratch_;
 
     uint64_t activeGen_ = 0;
+    std::atomic<uint64_t> windowEpoch_{ 1 };
     uint64_t warmupReqGen_ = 0;
     uint64_t unloadReqGen_ = 0;
+    uint64_t lastActivityMs_ = 0;
     AppConfig cfgSnap_;
     InstalledModel speechModel_;
     std::shared_ptr<std::atomic<bool>> cancelFlag_;
+    std::shared_ptr<std::atomic<bool>> decodeCancel_;
     std::string testEndpointOverride_;
     std::string testModelOverride_;
     std::string externalEndpoint_;

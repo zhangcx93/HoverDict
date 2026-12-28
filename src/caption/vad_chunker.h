@@ -17,21 +17,21 @@ struct VadChunkConfig {
     size_t preRollFrames = 9;         // 180 ms
     // Consecutive voice frames required to trigger speech state (rejects transient clicks/pings)
     size_t onsetSpeechFrames = 4;     // 80 ms
-    // Minimum active voiced frames required to emit (rejects coughs/clicks while preserving short phrases)
-    size_t minActiveVoiceFrames = 13; // 260 ms of clear voiced speech
+    // Minimum active voiced frames required to emit (rejects coughs/clicks while preserving short "Yes"/"好" confirmations)
+    size_t minActiveVoiceFrames = 8;  // 160 ms of clear voiced speech
     // Fast lead-in threshold for the first phrase after silence so streaming captions appear rapidly
     size_t leadInMinTotalFrames = 36; // 0.72 s
     size_t leadInSilenceFrames = 8;   // 160 ms micro-pause
     // Responsive phrase step once utterance reaches `clauseMinTotalFrames`
     size_t clauseMinTotalFrames = 50; // 1.00 s
     size_t clauseSilenceFrames = 10;  // 200 ms comma/breath pause
-    // Full sentence stop threshold for shorter utterances (e.g. "Yes, exactly.")
-    size_t shortMinTotalFrames = 20;  // 0.40 s
+    // Full sentence stop threshold for shorter utterances (e.g. "Yes." / "好。")
+    size_t shortMinTotalFrames = 14;  // 0.28 s
     size_t fullStopSilenceFrames = 22;// 440 ms full sentence pause
-    // Continuous non-stop fast talker window: cut at cleanest syllable valley every ~1.4-1.85s
-    // so fallback/local live captions stream smoothly without falling behind.
-    size_t softMaxFrames = 70;        // 1.40 s
-    size_t hardMaxFrames = 92;        // 1.84 s
+    // Continuous non-stop fast talker window: prefer natural breath pauses up to ~3.6-4.8s
+    // before falling back to lowest-energy syllable valley cuts.
+    size_t softMaxFrames = 180;       // 3.60 s
+    size_t hardMaxFrames = 240;       // 4.80 s
     // Overlap frames carried into continuation chunk after a mid-speech valley cut
     size_t overlapFrames = 8;         // 160 ms
 };
@@ -78,6 +78,7 @@ private:
         std::vector<int16_t> samples;
         float rms = 0.0f;
         bool isVoice = false;
+        bool emittedInPrevChunk = false;
     };
 
     bool classifyFrameVoice(const int16_t* frame, size_t n, float& outRms);

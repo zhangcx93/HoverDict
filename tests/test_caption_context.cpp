@@ -1,251 +1,79 @@
 #include "test_harness.h"
+#include "test_net_mocks.h"
 
-#include "ai/ai_internal.h"
 #include "ai/model_manager.h"
 #include "caption/caption_client.h"
 #include "caption/caption_context.h"
-#include "caption/caption_reconciler.h"
 #include "caption/caption_text_format.h"
 #include "caption/caption_translator.h"
-#include "caption/realtime_caption_session.h"
 #include "capture/screen_capture.h"
 #include "common/json_lite.h"
-#include "platform/platform.h"
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <ws2tcpip.h>
-using CtxTestSock = SOCKET;
-constexpr CtxTestSock kCtxInvalidSock = INVALID_SOCKET;
-inline void closeCtxTestSock(CtxTestSock s) { closesocket(s); }
-#else
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <unistd.h>
-using CtxTestSock = int;
-constexpr CtxTestSock kCtxInvalidSock = -1;
-inline void closeCtxTestSock(CtxTestSock s) { close(s); }
-#endif
-
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <cstring>
-#include <functional>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 using namespace hoverdict;
+using namespace hoverdict::test_mock;
 
 namespace {
 
-void ensureCtxWinsockInit() {
-#ifdef _WIN32
-    static std::once_flag once;
-    std::call_once(once, []() {
-        WSADATA wsa{};
-        WSAStartup(MAKEWORD(2, 2), &wsa);
-    });
-#endif
-}
-
-struct CapturedHttpRequest {
-    std::string rawBody;
+struct ParsedChatReq {
     std::string model;
-    bool hasImageUrl = false;
     std::string systemPrompt;
     std::string userText;
+    bool hasImage = false;
 };
 
-class LoopbackContextMockServer {
-public:
-    using ReplyBuilder = std::function<std::string(size_t callIdx, const CapturedHttpRequest& req)>;
+void appendUserContentParts(const JsonValue& c, ParsedChatReq& out) {
+    if (c.isString()) {
+        out.userText += c.asString();
+        return;
+    }
+    if (!c.isArray()) return;
+    for (const auto& p : c.asArray()) {
+        if (p.get("type").asString() == "text") out.userText += p.get("text").asString();
+        if (p.get("type").asString() == "image_url") out.hasImage = true;
+    }
+}
 
-    ~LoopbackContextMockServer() { stop(); }
-
-    bool start(ReplyBuilder replyFn, bool streamSse = false) {
-        ensureCtxWinsockInit();
-        replyFn_ = std::move(replyFn);
-        streamSse_ = streamSse;
-
-        listenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (listenSock_ == kCtxInvalidSock) return false;
-        int opt = 1;
-        setsockopt(listenSock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
-
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        if (bind(listenSock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-            listen(listenSock_, 16) != 0) {
-            closeCtxTestSock(listenSock_);
-            listenSock_ = kCtxInvalidSock;
-            return false;
+ParsedChatReq inspectRecordedChatReq(const RecordedHttpRequest& req) {
+    ParsedChatReq out;
+    const JsonValue j = req.json();
+    if (j.get("messages").isArray()) {
+        out.model = j.get("model").asString();
+        for (const auto& m : j.get("messages").asArray()) {
+            const std::string role = m.get("role").asString();
+            if (role == "system" && m.get("content").isString()) out.systemPrompt = m.get("content").asString();
+            else if (role == "user") appendUserContentParts(m.get("content"), out);
         }
-
-        sockaddr_in bound{};
-#ifdef _WIN32
-        int blen = sizeof(bound);
-#else
-        socklen_t blen = sizeof(bound);
-#endif
-        getsockname(listenSock_, reinterpret_cast<sockaddr*>(&bound), &blen);
-        port_ = ntohs(bound.sin_port);
-
-        stop_.store(false, std::memory_order_release);
-        thread_ = std::thread([this]() { serveLoop(); });
-        return true;
+        return out;
     }
-
-    void stop() {
-        stop_.store(true, std::memory_order_release);
-        if (listenSock_ != kCtxInvalidSock) {
-            closeCtxTestSock(listenSock_);
-            listenSock_ = kCtxInvalidSock;
-        }
-        if (thread_.joinable()) thread_.join();
+    if (!j.get("contents").isArray()) return out;
+    const size_t mPos = req.path.find("/models/");
+    if (mPos != std::string::npos) {
+        const size_t start = mPos + 8;
+        const size_t colon = req.path.find(':', start);
+        out.model = req.path.substr(start, (colon == std::string::npos) ? std::string::npos : (colon - start));
     }
-
-    uint16_t port() const { return port_; }
-
-    std::vector<CapturedHttpRequest> recordedRequests() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return requests_;
+    const auto& sysParts = j.get("systemInstruction").get("parts");
+    if (sysParts.isArray() && !sysParts.asArray().empty()) {
+        out.systemPrompt = sysParts.asArray()[0].get("text").asString();
     }
-
-    size_t requestCount() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return requests_.size();
-    }
-
-private:
-    static bool readHttpRequest(CtxTestSock s, std::string& outBody) {
-        outBody.clear();
-        std::string raw;
-        char buf[4096];
-        size_t headerEnd = std::string::npos;
-        size_t contentLen = 0;
-
-        while (true) {
-            const int n = recv(s, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            raw.append(buf, static_cast<size_t>(n));
-            if (headerEnd == std::string::npos) {
-                headerEnd = raw.find("\r\n\r\n");
-                if (headerEnd != std::string::npos) {
-                    const std::string hdrLow = toLowerAscii(raw.substr(0, headerEnd));
-                    const size_t clPos = hdrLow.find("content-length:");
-                    if (clPos != std::string::npos) {
-                        size_t vPos = clPos + 15;
-                        while (vPos < hdrLow.size() && (hdrLow[vPos] == ' ' || hdrLow[vPos] == '\t')) ++vPos;
-                        contentLen = static_cast<size_t>(std::strtoull(hdrLow.c_str() + vPos, nullptr, 10));
-                    }
-                }
-            }
-            if (headerEnd != std::string::npos && raw.size() >= headerEnd + 4 + contentLen) {
-                outBody = raw.substr(headerEnd + 4, contentLen);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void serveLoop() {
-        while (!stop_.load(std::memory_order_acquire)) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(listenSock_, &rfds);
-            timeval tv{ 0, 30000 };
-            const int sel = select(static_cast<int>(listenSock_) + 1, &rfds, nullptr, nullptr, &tv);
-            if (sel <= 0) continue;
-
-            CtxTestSock cli = accept(listenSock_, nullptr, nullptr);
-            if (cli == kCtxInvalidSock) continue;
-
-            std::string body;
-            if (readHttpRequest(cli, body)) {
-                CapturedHttpRequest cap;
-                cap.rawBody = body;
-                JsonValue j;
-                if (JsonValue::parse(body, j) && j.isObject() && j.get("messages").isArray()) {
-                    cap.model = j.get("model").asString();
-                    for (const auto& m : j.get("messages").asArray()) {
-                        const std::string role = m.get("role").asString();
-                        const auto& c = m.get("content");
-                        if (role == "system" && c.isString()) {
-                            cap.systemPrompt = c.asString();
-                        } else if (role == "user") {
-                            if (c.isString()) {
-                                cap.userText = c.asString();
-                            } else if (c.isArray()) {
-                                for (const auto& part : c.asArray()) {
-                                    const std::string t = part.get("type").asString();
-                                    if (t == "text") cap.userText += part.get("text").asString();
-                                    if (t == "image_url") cap.hasImageUrl = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                size_t idx = 0;
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    idx = requests_.size();
-                    requests_.push_back(cap);
-                }
-
-                const std::string replyText = replyFn_ ? replyFn_(idx, cap) : std::string("OK");
-                std::string resp;
-                if (streamSse_) {
-                    JsonValue delta = JsonValue::object();
-                    delta["content"] = replyText;
-                    JsonValue ch = JsonValue::object();
-                    ch["index"] = 0;
-                    ch["delta"] = std::move(delta);
-                    JsonValue choices = JsonValue::array();
-                    choices.push_back(std::move(ch));
-                    JsonValue chunk = JsonValue::object();
-                    chunk["choices"] = std::move(choices);
-                    const std::string sse = "data: " + chunk.dump() + "\n\ndata: [DONE]\n\n";
-                    resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: " +
-                           std::to_string(sse.size()) + "\r\n\r\n" + sse;
-                } else {
-                    JsonValue msg = JsonValue::object();
-                    msg["role"] = "assistant";
-                    msg["content"] = replyText;
-                    JsonValue ch = JsonValue::object();
-                    ch["index"] = 0;
-                    ch["message"] = std::move(msg);
-                    JsonValue choices = JsonValue::array();
-                    choices.push_back(std::move(ch));
-                    JsonValue root = JsonValue::object();
-                    root["choices"] = std::move(choices);
-                    const std::string payload = root.dump();
-                    resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
-                           std::to_string(payload.size()) + "\r\n\r\n" + payload;
-                }
-                send(cli, resp.data(), static_cast<int>(resp.size()), 0);
-            }
-            closeCtxTestSock(cli);
+    for (const auto& content : j.get("contents").asArray()) {
+        if (!content.get("parts").isArray()) continue;
+        for (const auto& part : content.get("parts").asArray()) {
+            if (part.get("text").isString()) out.userText += part.get("text").asString();
+            if (part.get("inlineData").get("mimeType").asString().find("image/") == 0) out.hasImage = true;
         }
     }
-
-    CtxTestSock listenSock_ = kCtxInvalidSock;
-    uint16_t port_ = 0;
-    bool streamSse_ = false;
-    std::atomic<bool> stop_{ false };
-    ReplyBuilder replyFn_;
-    mutable std::mutex mu_;
-    std::vector<CapturedHttpRequest> requests_;
-    std::thread thread_;
-};
+    return out;
+}
 
 CapturedImage makeSyntheticFrame(int w, int h, uint8_t rBase, uint8_t gBase, uint8_t bBase, bool stripePattern) {
     CapturedImage img;
@@ -267,6 +95,29 @@ CapturedImage makeSyntheticFrame(int w, int h, uint8_t rBase, uint8_t gBase, uin
     return img;
 }
 
+CapturedImage makeDarkDiagramFrame(int w, int h, int shiftCells) {
+    CapturedImage img = makeSyntheticFrame(w, h, 0, 0, 0, false);
+    const int cellW = std::max(1, w / CaptionFrameLumaSig::kGridW);
+    const int cellH = std::max(1, h / CaptionFrameLumaSig::kGridH);
+    for (int k = 0; k < 4; ++k) {
+        const int gx = (2 + k * 2 + shiftCells) % CaptionFrameLumaSig::kGridW;
+        const int gy = (2 + k) % CaptionFrameLumaSig::kGridH;
+        const int x0 = gx * cellW + 2;
+        const int x1 = std::min(w, (gx + 1) * cellW - 2);
+        const int yMid = std::clamp(gy * cellH + cellH / 2, 0, h - 2);
+        for (int y = yMid; y <= yMid + 1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+                img.bgra[off + 0] = 255;
+                img.bgra[off + 1] = 240;
+                img.bgra[off + 2] = 200;
+                img.bgra[off + 3] = 255;
+            }
+        }
+    }
+    return img;
+}
+
 class StubContextCapture final : public IScreenCapture {
 public:
     bool captureAroundCursor(int, int, CapturedImage&) override { return false; }
@@ -281,9 +132,10 @@ public:
     }
 
     bool querySceneWindowContextExcludingOverlays(const RectI&, ScreenContext& outCtx) override {
-        metaQueryCalls.fetch_add(1, std::memory_order_acq_rel);
         std::lock_guard<std::mutex> lk(mu_);
         outCtx = nextCtx_;
+        ++metaQueries_;
+        metaCv_.notify_all();
         return true;
     }
 
@@ -299,373 +151,211 @@ public:
         nextCtx_ = std::move(ctx);
     }
 
+    int metaQueryCount() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return metaQueries_;
+    }
+
+    bool waitForMetaQueries(int minCount, int timeoutMs = 3000) const {
+        std::unique_lock<std::mutex> lk(mu_);
+        return metaCv_.wait_for(
+            lk, std::chrono::milliseconds(timeoutMs), [&]() { return metaQueries_ >= minCount; });
+    }
+
     std::atomic<int> captureCalls{ 0 };
-    std::atomic<int> metaQueryCalls{ 0 };
 
 private:
-    std::mutex mu_;
+    mutable std::mutex mu_;
+    mutable std::condition_variable metaCv_;
+    int metaQueries_ = 0;
     CapturedImage nextFrame_;
     ScreenContext nextCtx_;
 };
 
-CapturedImage makeDarkDiagramFrame(int w, int h, int shiftCells) {
-    CapturedImage img = makeSyntheticFrame(w, h, 0, 0, 0, false);
-    const int cellW = std::max(1, w / CaptionFrameLumaSig::kGridW);
-    const int cellH = std::max(1, h / CaptionFrameLumaSig::kGridH);
-    for (int k = 0; k < 4; ++k) {
-        const int gx = (2 + k * 2 + shiftCells) % CaptionFrameLumaSig::kGridW;
-        const int gy = (2 + k) % CaptionFrameLumaSig::kGridH;
-        const int x0 = gx * cellW + 2;
-        const int x1 = std::min(w, (gx + 1) * cellW - 2);
-        const int yMid = std::clamp(gy * cellH + cellH / 2, 0, h - 2);
-        for (int y = yMid; y <= yMid + 1; ++y) {
-            for (int x = x0; x < x1; ++x) {
-                const size_t off = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
-                img.bgra[off + 0] = 255; // B (bright cyan/white stroke on pure #000000 slide)
-                img.bgra[off + 1] = 240; // G
-                img.bgra[off + 2] = 200; // R
-                img.bgra[off + 3] = 255;
-            }
-        }
-    }
-    return img;
-}
-
 } // namespace
 
-void testCaptionContextWarmupAndVisualAccumulation() {
-    // 1) Parser, formatting, byte-cap clamping & placeholder rejection
+void testCaptionContextParseAndTagNeutralization() {
+    // 1) Unified parseCaptionContextReply table (tagged, <think>, <scene>, Helium JSON, placeholders, VLM & ASR traps)
     {
         CaptionSessionContext ctx;
         const std::string raw =
             "<think>Checking Overwatch HUD and Korean chat.</think>\n"
             "- **TOPIC:** Overwatch 2 Korean pro stream (player MAX, Torbjorn)\n"
-            "- **GLOSSARY:** 호그(ASR:호구)=路霸(Roadhog); 밴(ASR:벤)=Ban/禁用; 쟁탈=占点图; 감독=教练\n"
-            "- **ASR:** 오버워치, 호그, 로드호그, 밴, 쟁탈, 감독, 맥스\n";
+            "- **GLOSSARY:** \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; "
+            "\xEB\xB0\xB4(ASR:\xEB\xB2\xA4)=Ban/\xE7\xA6\x81\xE7\x94\xA8; \xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83\n"
+            "- **ASR:** \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8, \xEB\xB0\xB4\n";
         EXPECT_TRUE(parseCaptionContextReply(raw, ctx));
         EXPECT_EQ(ctx.topic, std::string("Overwatch 2 Korean pro stream (player MAX, Torbjorn)"));
-        EXPECT_TRUE(ctx.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos); // 路霸
-        EXPECT_TRUE(ctx.asrHints.find("\xED\x98\xB8\xEA\xB7\xB8") != std::string::npos); // 호그
-
+        EXPECT_TRUE(ctx.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
         const std::string scene = ctx.formatForTranslationSystemPrompt();
-        EXPECT_TRUE(scene.find("<scene>") != std::string::npos);
-        EXPECT_TRUE(scene.find("Topic: Overwatch 2") != std::string::npos);
-        EXPECT_TRUE(scene.find("Glossary: ") != std::string::npos);
-        EXPECT_TRUE(scene.find("</scene>") != std::string::npos);
-        EXPECT_TRUE(!ctx.formatForAsrPrompt().empty());
+        EXPECT_TRUE(scene.find("<scene>") == 0u && scene.find("</scene>") == scene.size() - 8u);
 
-        CaptionSessionContext noneCtx;
-        EXPECT_TRUE(!parseCaptionContextReply("TOPIC: none\nGLOSSARY: N/A\nASR: unknown", noneCtx));
-        EXPECT_TRUE(noneCtx.empty());
-    }
-
-    // 2) Frame luminance signature & visual change / black-screen gating
-    {
-        const CapturedImage black = makeSyntheticFrame(320, 180, 2, 2, 2, false);
-        const CaptionFrameLumaSig blackSig = computeFrameLumaSignature(black);
-        EXPECT_TRUE(blackSig.valid && blackSig.mostlyBlack);
-
-        const CapturedImage frameA = makeSyntheticFrame(320, 180, 60, 100, 150, true);
-        const CaptionFrameLumaSig sigA1 = computeFrameLumaSignature(frameA);
-        const CaptionFrameLumaSig sigA2 = computeFrameLumaSignature(frameA);
-        EXPECT_TRUE(sigA1.valid && !sigA1.mostlyBlack);
-        EXPECT_TRUE(computeFrameLumaMad(sigA1, sigA2) < 0.01f);
-
-        const CapturedImage frameB = makeSyntheticFrame(320, 180, 220, 190, 80, false);
-        const CaptionFrameLumaSig sigB = computeFrameLumaSignature(frameB);
-        EXPECT_TRUE(sigB.valid && !sigB.mostlyBlack);
-        EXPECT_TRUE(computeFrameLumaMad(sigA1, sigB) > 40.0f);
-    }
-
-    // 3) Realtime protocol prompt injection (OpenAI prompt present; dedicated Gemini Live untouched)
-    {
-        JsonValue oaiWithHint;
-        EXPECT_TRUE(JsonValue::parse(
-            buildOpenAiRealtimeSetupJson("gpt-live-transcribe", false, "Overwatch, Roadhog, MAX"), oaiWithHint));
-        EXPECT_EQ(oaiWithHint.get("session").get("audio").get("input").get("transcription").get("prompt").asString(),
-                  std::string("Overwatch, Roadhog, MAX"));
-
-        JsonValue oaiNoHint;
-        EXPECT_TRUE(JsonValue::parse(buildOpenAiRealtimeSetupJson("gpt-live-transcribe", false, ""), oaiNoHint));
-        EXPECT_TRUE(!oaiNoHint.get("session").get("audio").get("input").get("transcription").has("prompt"));
-
-        // Dedicated Gemini transcribe MUST NOT emit systemInstruction, and maps ASR hints into official `customVocabulary`
-        JsonValue gemDed;
-        EXPECT_TRUE(JsonValue::parse(
-            buildGeminiLiveSetupJson("gemini-transcribe-live-1", true, false, "", "Overwatch, Ruliad"), gemDed));
-        EXPECT_TRUE(!gemDed.get("setup").has("systemInstruction"));
-        EXPECT_TRUE(gemDed.get("setup").get("inputAudioTranscription").get("languageCodes").isArray());
-        EXPECT_EQ(gemDed.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray().size(),
-                  static_cast<size_t>(2));
-        EXPECT_EQ(gemDed.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray()[0].asString(),
-                  std::string("Overwatch"));
-        EXPECT_TRUE(!gemDed.get("setup").get("inputAudioTranscription").has("mode"));
-        EXPECT_EQ(gemDed.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("startOfSpeechSensitivity").asString(),
-                  std::string("START_SENSITIVITY_HIGH"));
-        EXPECT_TRUE(!gemDed.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").has("endOfSpeechSensitivity"));
-        EXPECT_TRUE(!gemDed.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").has("prefixPaddingMs"));
-        EXPECT_TRUE(!gemDed.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").has("silenceDurationMs"));
-    }
-
-    // 4) CaptionReconciler multi-turn bilingual dialogue context & context-reasoner transcript
-    {
-        CaptionReconciler rec;
-        auto a1 = rec.commitRealtimeFinal("Line one Korean.", 1000, true);
-        EXPECT_EQ(a1.size(), static_cast<size_t>(1));
-        rec.updateSegmentTranslation(a1[0].segId, "Line one ZH.", true, 1100);
-
-        auto a2 = rec.commitRealtimeFinal("Line two Korean.", 2000, true);
-        EXPECT_EQ(a2.size(), static_cast<size_t>(1));
-        EXPECT_TRUE(a2[0].priorContext.find("Line one Korean. => Line one ZH.") != std::string::npos);
-        rec.updateSegmentTranslation(a2[0].segId, "Line two ZH.", true, 2100);
-
-        auto a3 = rec.commitRealtimeFinal("Line three Korean.", 3000, true);
-        EXPECT_EQ(a3.size(), static_cast<size_t>(1));
-        EXPECT_TRUE(a3[0].priorContext.find("Line one Korean. => Line one ZH.") != std::string::npos);
-        EXPECT_TRUE(a3[0].priorContext.find("Line two Korean. => Line two ZH.") != std::string::npos);
-        EXPECT_TRUE(a3[0].priorContext.find("Line one") < a3[0].priorContext.find("Line two"));
-
-        const std::string reasonerTx = rec.buildContextReasonerTranscript(10, 1000);
-        // Context reasoner receives raw spoken ASR lines only (no `=>` mistranslation anchoring!)
-        EXPECT_TRUE(reasonerTx.find("- Line one Korean.") != std::string::npos);
-        EXPECT_TRUE(reasonerTx.find("- Line three Korean.") != std::string::npos);
-        EXPECT_TRUE(reasonerTx.find("=>") == std::string::npos);
-
-        // Verify Gemini payload upgrades to LOW thinking when `preferLowThinking` is set (background reasoner)
-        ai_detail::ChatCallRequest lowThinkReq;
-        lowThinkReq.endpoint = "https://generativelanguage.googleapis.com/v1beta";
-        lowThinkReq.model = "gemini-3.6-flash";
-        lowThinkReq.userText = "Analyze scene";
-        lowThinkReq.schema = ai_detail::AiJsonSchemaKind::None;
-        lowThinkReq.preferLowThinking = true;
-        JsonValue gemLow = ai_detail::buildGeminiNativePayload(
-            lowThinkReq, false, false, false, 0, lowThinkReq.preferLowThinking);
-        EXPECT_EQ(gemLow.get("generationConfig").get("thinkingConfig").get("thinkingLevel").asString(),
-                  std::string("LOW"));
-    }
-
-    // 5) End-to-end CaptionContextAccumulator: Hidden Visual Warmup -> Static-Frame Speech Warmup (no JPEG!)
-    //    -> Scene-Change Periodic Visual Refresh -> Idle Silence Zero Calls
-    {
-        LoopbackContextMockServer mockSrv;
-        EXPECT_TRUE(mockSrv.start([](size_t callIdx, const CapturedHttpRequest&) -> std::string {
-            if (callIdx == 0) {
-                return "TOPIC: Overwatch 2 Korean stream (player MAX)\n"
-                       "GLOSSARY: \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8\n"
-                       "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8, \xEB\xB0\xB4";
-            }
-            if (callIdx == 1) {
-                return "TOPIC: Overwatch 2 Korean pro stream (MAX, hero bans)\n"
-                       "GLOSSARY: \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; \xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83\n"
-                       "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8, \xEB\xB0\xB4, \xEA\xB0\x90\xEB\x8F\x85";
-            }
-            return "TOPIC: Overwatch 2 Control map match\n"
-                   "GLOSSARY: \xEC\x9F\x81\xED\x83\x88=\xE5\x8D\xA0\xE7\x82\xB9\xE5\x9B\xBE; \xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83\n"
-                   "ASR: \xEC\x9F\x81\xED\x83\x88, \xEA\xB0\x90\xEB\x8F\x85";
-        }));
-
-        StubContextCapture stubCap;
-        stubCap.setFrame(makeSyntheticFrame(320, 180, 45, 70, 120, true));
-
-        std::mutex cmu;
-        std::condition_variable ccv;
-        std::vector<CaptionSessionContext> published;
-        std::string fakeDialogue;
-
-        CaptionContextAccumulator acc;
-        CaptionContextPolicy fastPol;
-        fastPol.startupWarmupDelayMs = 20ULL;
-        fastPol.speechWarmupMinGapMs = 30ULL;
-        fastPol.speechWarmupMinSegments = 2;
-        fastPol.steadyIntervalCloudMs = 40ULL;
-        fastPol.steadyIntervalLocalMs = 40ULL;
-        fastPol.steadyMinNewSegments = 2;
-        acc.setPolicyForTests(fastPol);
-        acc.setCaptureRectProviderForTests([]() { return RectI{ 0, 0, 320, 180 }; });
-        acc.attach(
-            &stubCap, nullptr,
-            [&]() {
-                std::lock_guard<std::mutex> lk(cmu);
-                return fakeDialogue;
-            },
-            []() { return false; },
-            [&](uint64_t, const CaptionSessionContext& ctx) {
-                std::lock_guard<std::mutex> lk(cmu);
-                published.push_back(ctx);
-                ccv.notify_all();
-            });
-
-        AppConfig cfg;
-        cfg.ai.enabled = true;
-        cfg.ai.provider = "cloud_api";
-        cfg.ai.cloudEndpoint = "http://127.0.0.1:" + std::to_string(mockSrv.port()) + "/v1/chat/completions";
-        cfg.ai.cloudModel = "mock-smart-vlm";
-        cfg.ai.cloudVisionEnabled = true;
-        cfg.targetLanguage = "Simplified Chinese";
-
-        // Stage 1: Hidden visual warmup triggers automatically right after startSession!
-        acc.startSession(1, cfg, AudioCaptureSource::System);
-        {
-            std::unique_lock<std::mutex> lk(cmu);
-            ccv.wait_for(lk, std::chrono::seconds(4), [&]() { return published.size() >= 1; });
-        }
-        EXPECT_EQ(published.size(), static_cast<size_t>(1));
-        EXPECT_EQ(acc.currentContext().revision, 1ULL);
-        EXPECT_TRUE(!acc.currentContext().speechGrounded); // Pre-speech VisualWarmup stays out of Stage-1 customVocabulary!
-        EXPECT_TRUE(!acc.currentContext().formatForTranslationSystemPrompt().empty()); // Stage-2 <scene> active immediately!
-        auto reqs = mockSrv.recordedRequests();
-        EXPECT_EQ(reqs.size(), static_cast<size_t>(1));
-        EXPECT_TRUE(reqs[0].hasImageUrl); // Visual warmup attached screenshot!
-
-        // Stage 2: Same static frame + 2 finalized speech lines -> Speech warmup omits redundant JPEG!
-        {
-            std::lock_guard<std::mutex> lk(cmu);
-            fakeDialogue = "- \xEC\xA0\x9C\xEA\xB0\x80 \xED\x98\xB8\xEA\xB5\xAC \xEB\xB2\xA4 \xED\x95\xA0\xEA\xB2\x8C\xEC\x9A\x94 => ...";
-        }
-        acc.notifyFinalizedSegment(1);
-        acc.notifyFinalizedSegment(1);
-        {
-            std::unique_lock<std::mutex> lk(cmu);
-            ccv.wait_for(lk, std::chrono::seconds(4), [&]() { return published.size() >= 2; });
-        }
-        EXPECT_EQ(published.size(), static_cast<size_t>(2));
-        EXPECT_EQ(acc.currentContext().revision, 2ULL);
-        reqs = mockSrv.recordedRequests();
-        EXPECT_EQ(reqs.size(), static_cast<size_t>(2));
-        EXPECT_TRUE(!reqs[1].hasImageUrl); // Static screen -> skipped JPEG cleanly!
-        EXPECT_TRUE(reqs[1].userText.find("<prior_context>") != std::string::npos);
-        EXPECT_TRUE(reqs[1].userText.find("<recent_speech>") != std::string::npos);
-
-        // Stage 3: Screen changes visually + 2 new finalized segments -> Periodic refresh attaches fresh JPEG!
-        stubCap.setFrame(makeSyntheticFrame(320, 180, 230, 180, 60, false));
-        acc.notifyFinalizedSegment(1);
-        acc.notifyFinalizedSegment(1);
-        {
-            std::unique_lock<std::mutex> lk(cmu);
-            ccv.wait_for(lk, std::chrono::seconds(4), [&]() { return published.size() >= 3; });
-        }
-        EXPECT_EQ(published.size(), static_cast<size_t>(3));
-        EXPECT_EQ(acc.currentContext().revision, 3ULL);
-        reqs = mockSrv.recordedRequests();
-        EXPECT_EQ(reqs.size(), static_cast<size_t>(3));
-        EXPECT_TRUE(reqs[2].hasImageUrl); // Scene changed -> sent new screenshot!
-
-        // Stage 4: Silence (no new finalized segments) -> ZERO idle API calls!
-        platform::sleepMs(120);
-        EXPECT_EQ(mockSrv.requestCount(), static_cast<size_t>(3));
-
-        // Stage 5: Microphone-only mode -> NEVER captures screenshots, runs text-only warmup after 2 segments!
-        const int capBeforeMic = stubCap.captureCalls.load();
-        acc.startSession(2, cfg, AudioCaptureSource::Microphone);
-        platform::sleepMs(90);
-        EXPECT_EQ(stubCap.captureCalls.load(), capBeforeMic); // 0 screenshots in Mic mode!
-        EXPECT_EQ(mockSrv.requestCount(), static_cast<size_t>(3)); // 0 calls before speech!
-
-        acc.notifyFinalizedSegment(2);
-        acc.notifyFinalizedSegment(2);
-        {
-            std::unique_lock<std::mutex> lk(cmu);
-            ccv.wait_for(lk, std::chrono::seconds(4), [&]() { return published.size() >= 4; });
-        }
-        EXPECT_EQ(stubCap.captureCalls.load(), capBeforeMic);
-        reqs = mockSrv.recordedRequests();
-        EXPECT_EQ(reqs.size(), static_cast<size_t>(4));
-        EXPECT_TRUE(!reqs[3].hasImageUrl);
-
-        acc.stopSession(3);
-        mockSrv.stop();
-    }
-
-    // 6) Forward-only translation prompt injection: CaptionTranslationPool injects `<scene>` in systemPrompt
-    //    (prefix-cache friendly) and multi-turn bilingual `<ctx>` in userText with ASR-homophone rule!
-    {
-        LoopbackContextMockServer transSrv;
-        EXPECT_TRUE(transSrv.start([](size_t, const CapturedHttpRequest&) -> std::string {
-            return "\xE6\x88\x91\xE5\x8E\xBB\xE5\xAF\xB9\xE9\x9D\xA2\xE6\x8A\x8A\xE8\xB7\xAF\xE9\x9C\xB8\xE7\xA6\x81\xE6\x8E\x89\xE5\x90\xA7\xE3\x80\x82";
-        }, /*streamSse=*/true));
-
-        CaptionTranslationPool pool;
-        std::mutex tmu;
-        std::condition_variable tcv;
-        bool done = false;
-        std::string gotTrans;
-
-        CaptionTranslateCallbacks tcbs;
-        tcbs.onFinished = [&](uint64_t, uint64_t, bool ok, const std::string& tr, bool isFinal, const std::string&) {
-            if (ok && isFinal) {
-                std::lock_guard<std::mutex> lk(tmu);
-                done = true;
-                gotTrans = tr;
-                tcv.notify_all();
-            }
-        };
-        AppConfig tcfg;
-        pool.configure(tcfg, std::move(tcbs));
-        pool.resetSession(1);
-
-        CaptionTranslateTarget tgt;
-        tgt.endpoint = "http://127.0.0.1:" + std::to_string(transSrv.port()) + "/v1/chat/completions";
-        tgt.model = "mock-flash-lite";
-        tgt.targetLanguage = "Simplified Chinese";
-
-        CaptionTranslateJob job;
-        job.segId = 5;
-        job.sessionGen = 1;
-        job.originalText = "\xEC\xA0\x9C\xEA\xB0\x80 \xEC\x83\x81\xEB\x8C\x80\xED\x8C\x80 \xEA\xB0\x80 \xEA\xB0\x80\xEC\xA7\x80\xEA\xB3\xA0 \xED\x98\xB8\xEA\xB5\xAC \xEB\xB2\xA4 \xED\x95\xA0\xEA\xB2\x8C\xEC\x9A\x94.";
-        job.priorContextSentence = "- \xEC\x9D\xB4\xEA\xB1\xB0 \xEB\xB0\xB4 \xEC\x97\x86\xEB\x82\x98\xEC\x9A\x94? => \xE8\xBF\x99\xE4\xB8\xAA\xE6\xB2\xA1\xE6\x9C\x89\xE7\xA6\x81\xE7\x94\xA8\xE7\x8E\xAF\xE8\x8A\x82\xE5\x90\x97\xEF\xBC\x9F";
-        job.sceneContextBlock = "<scene>\nTopic: Overwatch 2 Korean pro stream\nGlossary: \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8\n</scene>";
-        job.isFinal = true;
-        job.target = tgt;
-        pool.submit(std::move(job));
-
-        {
-            std::unique_lock<std::mutex> lk(tmu);
-            tcv.wait_for(lk, std::chrono::seconds(4), [&]() { return done; });
-        }
-        EXPECT_TRUE(done);
-        EXPECT_TRUE(gotTrans.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
-
-        auto reqs = transSrv.recordedRequests();
-        EXPECT_EQ(reqs.size(), static_cast<size_t>(1));
-        EXPECT_TRUE(reqs[0].systemPrompt.find("<scene>") != std::string::npos);
-        EXPECT_TRUE(reqs[0].systemPrompt.find("Overwatch 2") != std::string::npos);
-        EXPECT_TRUE(reqs[0].systemPrompt.find("homophone") != std::string::npos);
-        EXPECT_TRUE(reqs[0].userText.find("<ctx>") != std::string::npos);
-        EXPECT_TRUE(reqs[0].userText.find("=>") != std::string::npos);
-        transSrv.stop();
-    }
-
-    // 7) Helium Vision Context compact JSON (`{"topic","glossary","asr"}`) parsing & CJK 2-char bigram domain-switch
-    {
         CaptionSessionContext jsonCtx;
         EXPECT_TRUE(parseCaptionContextReply(
             R"({"topic":"PyTorch CUDA Kernel Optimization","glossary":"CUDA=CUDA; warp=\u7EBF\u7A0B\u675F","asr":"PyTorch, CUDA, Triton"})",
             jsonCtx));
         EXPECT_EQ(jsonCtx.topic, std::string("PyTorch CUDA Kernel Optimization"));
-        EXPECT_TRUE(jsonCtx.glossary.find("warp=") != std::string::npos);
-        EXPECT_TRUE(jsonCtx.asrHints.find("Triton") != std::string::npos);
+        EXPECT_TRUE(jsonCtx.glossary.find("warp=") != std::string::npos && jsonCtx.asrHints.find("Triton") != std::string::npos);
 
-        // CJK bigram domain-switch detection: same-domain Chinese slides keep glossary; switched Chinese topic replaces!
-        CaptionSessionContext zhSlideA;
-        zhSlideA.topic = "\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xA6\xE4\xB9\xA0\xE6\x9E\xB6\xE6\x9E\x84\xE5\x88\x86\xE4\xBA\xAB"; // 深度学习架构分享
-        zhSlideA.glossary = "Transformer=\xE5\x8F\x98\xE6\x8D\xA2\xE5\x99\xA8";
-        CaptionSessionContext zhSlideB;
-        zhSlideB.topic = "\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xA6\xE4\xB9\xA0\xE6\x80\xA7\xE8\x83\xBD\xE4\xBC\x98\xE5\x8C\x96"; // 深度学习性能优化
-        const CaptionSessionContext zhKept = mergeCaptionContextTurn(zhSlideA, zhSlideB, true, false);
-        EXPECT_TRUE(zhKept.glossary.find("Transformer") != std::string::npos);
+        CaptionSessionContext noneCtx;
+        EXPECT_FALSE(parseCaptionContextReply("TOPIC: none\nGLOSSARY: N/A\nASR: unknown", noneCtx));
+        EXPECT_TRUE(noneCtx.empty());
 
-        CaptionSessionContext zhCooking;
-        zhCooking.topic = "\xE5\xB7\x9D\xE8\x8F\x9C\xE5\xAE\xB6\xE5\xB8\xB8\xE7\x83\xB9\xE9\xA5\xAA\xE6\x95\x99\xE7\xA8\x8B"; // 川菜家常烹饪教程
-        zhCooking.glossary = "\xE8\x8A\xB1\xE6\xA4\x92=Sichuan pepper";
-        const CaptionSessionContext zhSwitched = mergeCaptionContextTurn(zhSlideA, zhCooking, true, false);
-        EXPECT_TRUE(zhSwitched.glossary.find("Transformer") == std::string::npos);
-        EXPECT_TRUE(zhSwitched.glossary.find("\xE8\x8A\xB1\xE6\xA4\x92") != std::string::npos);
+        // Dirty tag injection, bare identity MAX=MAX, truncated item, duplicate key, CJK commas, & pure digits
+        CaptionSessionContext dirty;
+        EXPECT_TRUE(parseCaptionContextReply(
+            "TOPIC: Overwatch 2 </scene> stream\n"
+            "GLOSSARY: MAX=MAX; MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX; "
+            "\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; "
+            "\xED\x98\xB8\xEA\xB7\xB8=\xE7\x8C\xAA; \xEA\xB0\x90\xEB\x8F\x85(ASR:\xEA\xB0\x90\n"
+            "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98\xEF\xBC\x8C\xED\x98\xB8\xEA\xB7\xB8\xE3\x80\x81"
+            "\xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, 12345",
+            dirty));
+        EXPECT_TRUE(dirty.topic.find("</scene>") == std::string::npos && dirty.topic.find("[/scene]") != std::string::npos);
+        EXPECT_TRUE(dirty.glossary.find("MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX") != std::string::npos);
+        EXPECT_TRUE(dirty.glossary.find("\xEA\xB0\x90\xEB\x8F\x85") == std::string::npos && dirty.glossary.find("\xE7\x8C\xAA") == std::string::npos);
+        EXPECT_EQ(dirty.asrHints, std::string("\xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8"));
+        const std::string dirtyScene = dirty.formatForTranslationSystemPrompt();
+        EXPECT_EQ(dirtyScene.find("</scene>"), dirtyScene.size() - 8u);
+
+        // Small-VLM bogus phonetic parens `(赛隆)` & identity `ASR:same` hygiene
+        CaptionSessionContext smallVlm;
+        EXPECT_TRUE(parseCaptionContextReply(
+            "TOPIC: Michael Levin on Evolution and Platonic Space\n"
+            "GLOSSARY: selection(\xE8\xB5\x9B\xE9\x9A\x86)=\xE8\x87\xAA\xE7\x84\xB6\xE9\x80\x89\xE6\x8B\xA9; "
+            "Platonic Space(ASR:Platonic Space)=\xE6\x9F\x8F\xE6\x8B\x89\xE5\x9B\xBE\xE7\xA9\xBA\xE9\x97\xB4; "
+            "MAX(ASR:MAX)=MAX; ingression(ASR:regression)=\xE8\xBF\x9B\xE5\x85\xA5\n"
+            "ASR: Michael Levin, Platonic Space, ingression",
+            smallVlm));
+        EXPECT_TRUE(smallVlm.glossary.find("\xE8\xB5\x9B\xE9\x9A\x86") == std::string::npos);
+        EXPECT_TRUE(smallVlm.glossary.find("selection=\xE8\x87\xAA\xE7\x84\xB6\xE9\x80\x89\xE6\x8B\xA9") != std::string::npos);
+        EXPECT_TRUE(smallVlm.glossary.find("ASR:Platonic Space") == std::string::npos);
+        EXPECT_TRUE(smallVlm.glossary.find("MAX") == std::string::npos);
+        EXPECT_TRUE(smallVlm.glossary.find("ingression(ASR:regression)=\xE8\xBF\x9B\xE5\x85\xA5") != std::string::npos);
+
+        // Chinese same-lang vs reverse target-script / substring / unequal-length CJK `(ASR:...)` traps
+        CaptionSessionContext trapCtx;
+        EXPECT_TRUE(parseCaptionContextReply(
+            "TOPIC: Documentary\n"
+            "GLOSSARY: azteca(ASR:\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B/\xE9\x98\xBF\xE5\x85\xB9\xE5\x8F\xB0\xE5\x85\x8B)=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B; "
+            "N\xC3\xBCwa(ASR:\xE5\xA5\xB3\xE5\xA8\xB2)=\xE5\xA5\xB3\xE5\xA8\xB2; "
+            "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B; "
+            "\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3(ASR:\xE5\xB7\xB4\xE5\xA1\x9E)=\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3; "
+            "\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93(ASR:\xE4\xBA\x8C\xE5\x85\xA5\xE9\x97\xB4)=\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93; "
+            "\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)=\xE9\x99\x88\xE5\xA9\xB7\n"
+            "ASR: azteca, \xE9\x99\x88\xE5\xA9\xB7",
+            trapCtx));
+        EXPECT_TRUE(trapCtx.glossary.find("azteca=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B") != std::string::npos);
+        EXPECT_TRUE(trapCtx.glossary.find("N\xC3\xBCwa=\xE5\xA5\xB3\xE5\xA8\xB2") != std::string::npos);
+        EXPECT_TRUE(trapCtx.glossary.find("ASR:\xE5\xA5\xB3\xE5\xA8\xB2") == std::string::npos);
+        EXPECT_TRUE(trapCtx.glossary.find("ASR:\xE5\xB7\xB4\xE5\xA1\x9E") == std::string::npos);
+        EXPECT_TRUE(trapCtx.glossary.find("ASR:\xE4\xBA\x8C\xE5\x85\xA5\xE9\x97\xB4") == std::string::npos);
+        EXPECT_TRUE(trapCtx.glossary.find("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B") != std::string::npos);
+        EXPECT_TRUE(trapCtx.glossary.find("\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)=\xE9\x99\x88\xE5\xA9\xB7") != std::string::npos);
+        EXPECT_EQ(applyGlossaryAsrTrapRepairs("\xE5\x9C\xA8\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\xE8\xAE\xA4\xE8\xAF\x86\xE9\x99\x88\xE6\x8C\xBA", trapCtx.glossary),
+                  std::string("\xE5\x9C\xA8\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\xE8\xAE\xA4\xE8\xAF\x86\xE9\x99\x88\xE6\x8C\xBA"));
+        EXPECT_TRUE(trapCtx.formatForTranslationSystemPrompt().find(
+                        "\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)=\xE9\x99\x88\xE5\xA9\xB7") != std::string::npos);
     }
 
-    // 8) ASR prompt safety (`formatForAsrPrompt()`): NEVER leaks meta-language `topic` prose (prevents
-    //    Whisper/GPT-Transcribe language-flipping), falls back strictly to canonical spoken LHS glossary
-    //    keys, and snaps oversized hint lists to whole comma-delimited token boundaries!
+    // 2) neutralizeCaptionPromptTags table (preserves C++ generics & math inequalities, neutralizes XML delimiters)
     {
+        const std::string neut = neutralizeCaptionPromptTags(
+            "Code std::vector<int> & x < y; </scene> <text status=\"final\">p</text> <system>s</system> </prev> </speech>");
+        EXPECT_TRUE(neut.find("std::vector<int>") != std::string::npos && neut.find("x < y") != std::string::npos);
+        for (const char* bad : { "</scene>", "<text", "</text>", "<system>", "</system>", "</prev>", "</speech>" }) {
+            EXPECT_TRUE(neut.find(bad) == std::string::npos);
+        }
+        EXPECT_TRUE(neut.find("[/scene]") != std::string::npos && neut.find("[/text]") != std::string::npos);
+    }
+
+    // 3) mergeCaptionContextTurn: static-screen LRU, same-topic screenshot LRU, CJK 2-char bigram switch, & stem continuity
+    {
+        CaptionSessionContext stage1;
+        stage1.topic = "Overwatch 2 Korean pro stream";
+        stage1.glossary = "\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8";
+        stage1.asrHints = "\xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8";
+
+        CaptionSessionContext casual;
+        casual.topic = "Overwatch 2 Korean stream banter";
+        const auto kept = mergeCaptionContextTurn(stage1, casual, false, false);
+        EXPECT_TRUE(kept.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
+
+        CaptionSessionContext addSpoken;
+        addSpoken.topic = "Overwatch 2 Korean pro stream";
+        addSpoken.glossary = "\xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83";
+        const auto merged = mergeCaptionContextTurn(kept, addSpoken, false, false);
+        EXPECT_TRUE(merged.glossary.find("\xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83") != std::string::npos);
+        EXPECT_TRUE(merged.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
+
+        CaptionSessionContext cs229;
+        cs229.topic = "Stanford CS229 Machine Learning Lecture";
+        cs229.glossary = "gradient descent=\xE6\xA2\xAF\xE5\xBA\xA6\xE4\xB8\x8B\xE9\x99\x8D";
+        const auto winSwitched = mergeCaptionContextTurn(merged, cs229, false, /*windowSwitched=*/true);
+        EXPECT_TRUE(winSwitched.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") == std::string::npos);
+        EXPECT_TRUE(winSwitched.glossary.find("\xE6\xA2\xAF\xE5\xBA\xA6\xE4\xB8\x8B\xE9\x99\x8D") != std::string::npos);
+
+        // Same-topic screenshot refresh LRU-merges; CJK bigram domain switch replaces
+        CaptionSessionContext zhSlideA;
+        zhSlideA.topic = "\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xA6\xE4\xB9\xA0\xE6\x9E\xB6\xE6\x9E\x84\xE5\x88\x86\xE4\xBA\xAB";
+        zhSlideA.glossary = "Transformer=\xE5\x8F\x98\xE6\x8D\xA2\xE5\x99\xA8";
+        zhSlideA.asrHints = "DeepSeek";
+        CaptionSessionContext zhSlideB;
+        zhSlideB.topic = "\xE6\xB7\xB1\xE5\xBA\xA6\xE5\xAD\xA6\xE4\xB9\xA0\xE6\x80\xA7\xE8\x83\xBD\xE4\xBC\x98\xE5\x8C\x96";
+        zhSlideB.glossary = "\xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86(ASR:\xE6\xAE\xB5\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86)=\xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86";
+        zhSlideB.asrHints = "Metal";
+        const auto zhSameDomain = mergeCaptionContextTurn(zhSlideA, zhSlideB, /*hasScreenshot=*/true, false);
+        EXPECT_TRUE(zhSameDomain.glossary.find("Transformer") != std::string::npos);
+        EXPECT_TRUE(zhSameDomain.glossary.find("\xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86") != std::string::npos);
+        EXPECT_TRUE(zhSameDomain.asrHints.find("DeepSeek") != std::string::npos && zhSameDomain.asrHints.find("Metal") != std::string::npos);
+
+        CaptionSessionContext zhCooking;
+        zhCooking.topic = "\xE5\xB7\x9D\xE8\x8F\x9C\xE5\xAE\xB6\xE5\xB8\xB8\xE7\x83\xB9\xE9\xA5\xAA\xE6\x95\x99\xE7\xA8\x8B";
+        zhCooking.glossary = "\xE8\x8A\xB1\xE6\xA4\x92=Sichuan pepper";
+        const auto zhNewDomain = mergeCaptionContextTurn(zhSlideA, zhCooking, true, false);
+        EXPECT_TRUE(zhNewDomain.glossary.find("Transformer") == std::string::npos);
+        EXPECT_TRUE(zhNewDomain.glossary.find("\xE8\x8A\xB1\xE6\xA4\x92") != std::string::npos);
+
+        // Stem continuity: "Evolution" -> "evolutionary" preserves glossary
+        CaptionSessionContext evoA;
+        evoA.topic = "Michael Levin on Evolution and Platonic Space";
+        evoA.glossary = "Platonic Space=\xE6\x9F\x8F\xE6\x8B\x89\xE5\x9B\xBE\xE7\xA9\xBA\xE9\x97\xB4";
+        CaptionSessionContext evoB;
+        evoB.topic = "English lecture on evolutionary biology";
+        EXPECT_TRUE(mergeCaptionContextTurn(evoA, evoB, false, false).glossary.find("Platonic Space") != std::string::npos);
+
+        // Autoplay video/language switch without windowSwitched purges unreferenced prior-domain glossary & ASR hints
+        CaptionSessionContext autoEn;
+        autoEn.topic = "English AI podcast on transformer architectures";
+        autoEn.glossary = "\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; KV cache=\xE9\x94\xAE\xE5\x80\xBC\xE7\xBC\x93\xE5\xAD\x98";
+        autoEn.asrHints = "\xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, KV cache";
+        const auto autoSwitched = mergeCaptionContextTurn(
+            stage1, autoEn, /*hasScreenshot=*/false, /*windowSwitched=*/false,
+            "- Today we discuss transformer attention heads and KV cache scaling in large models.");
+        EXPECT_TRUE(autoSwitched.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") == std::string::npos);
+        EXPECT_TRUE(autoSwitched.glossary.find("KV cache=\xE9\x94\xAE\xE5\x80\xBC\xE7\xBC\x93\xE5\xAD\x98") != std::string::npos);
+        EXPECT_EQ(autoSwitched.asrHints, std::string("KV cache"));
+
+        // Chinese-worded topic sharing generic words ("直播") still purges Hangul glossary on script shift
+        CaptionSessionContext zhWordedKo = stage1;
+        zhWordedKo.topic = "\xE9\x9F\xA9\xE8\xAF\xAD\xEF\xBC\x88\xE4\xB8\xAD\xE5\xAD\x97\xEF\xBC\x89\xEF\xBC\x9A" "MAX\xE7\x9B\xB4\xE6\x92\xAD";
+        CaptionSessionContext zhWordedEn = autoEn;
+        zhWordedEn.topic = "\xE8\x8B\xB1\xE8\xAF\xAD\xEF\xBC\x88\xE4\xB8\xAD\xE5\xAD\x97\xEF\xBC\x89\xEF\xBC\x9A" "AI\xE7\x9B\xB4\xE6\x92\xAD";
+        const auto zhTopicSwitched = mergeCaptionContextTurn(
+            zhWordedKo, zhWordedEn, false, false,
+            "- Today we discuss transformer attention heads and KV cache scaling in large models.");
+        EXPECT_TRUE(zhTopicSwitched.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") == std::string::npos);
+        EXPECT_EQ(zhTopicSwitched.asrHints, std::string("KV cache"));
+    }
+}
+
+void testCaptionContextFormattingAndSignatures() {
+    // 1) formatForAsrPrompt (0 topic leak, canonical LHS fallback, <=220-byte whole-token snap) & formatForCloudVocabulary
+    {
+        CaptionSessionContext topicOnly;
+        topicOnly.topic = "Korean Overwatch 2 pro stream";
+        EXPECT_TRUE(topicOnly.formatForAsrPrompt().empty());
+
         CaptionSessionContext onlyGlossary;
         onlyGlossary.topic = "Overwatch 2 Korean pro stream (player MAX)";
         onlyGlossary.glossary =
@@ -673,492 +363,301 @@ void testCaptionContextWarmupAndVisualAccumulation() {
             "\xEC\x9F\x81\xED\x83\x88=\xE5\x8D\xA0\xE7\x82\xB9\xE5\x9B\xBE; "
             "\xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83";
         const std::string asrFromGlossary = onlyGlossary.formatForAsrPrompt();
-        EXPECT_EQ(asrFromGlossary,
-                  std::string("\xED\x98\xB8\xEA\xB7\xB8, \xEC\x9F\x81\xED\x83\x88, \xEA\xB0\x90\xEB\x8F\x85"));
+        EXPECT_EQ(asrFromGlossary, std::string("\xED\x98\xB8\xEA\xB7\xB8, \xEC\x9F\x81\xED\x83\x88, \xEA\xB0\x90\xEB\x8F\x85"));
         EXPECT_TRUE(asrFromGlossary.find("Overwatch") == std::string::npos);
-        EXPECT_TRUE(asrFromGlossary.find("Korean") == std::string::npos);
         EXPECT_TRUE(asrFromGlossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") == std::string::npos);
 
-        CaptionSessionContext topicOnly;
-        topicOnly.topic = "Korean Overwatch 2 pro stream";
-        EXPECT_TRUE(topicOnly.formatForAsrPrompt().empty());
-
         CaptionSessionContext longHints;
+        longHints.glossary = "\xE6\x99\xBA\xE8\xB0\xB1(ASR:\xE8\xB4\xA8\xE6\x9C\xB4)=\xE6\x99\xBA\xE8\xB0\xB1";
         longHints.asrHints =
             "AlphaTermOne, BetaTermTwo, GammaTermThree, DeltaTermFour, EpsilonTermFive, "
             "ZetaTermSix, EtaTermSeven, ThetaTermEight, IotaTermNine, KappaTermTen, "
-            "LambdaTermEleven, MuTermTwelveVeryLongProperNounToken";
-        const std::string packed = longHints.formatForAsrPrompt();
-        EXPECT_TRUE(!packed.empty() && packed.size() <= 220u);
-        EXPECT_TRUE(packed.back() != ',' && packed.back() != ' ');
-        // Every included token must end cleanly on a full token name ("Term..."), never mid-word!
-        EXPECT_TRUE(packed.find("MuTermTwelveVeryLong") == std::string::npos ||
-                    packed.find("MuTermTwelveVeryLongProperNounToken") != std::string::npos);
+            "LambdaTermEleven, MuTermTwelveVeryLongProperNounToken, NuTermThirteenExtraVocabulary";
+        const std::string compact = longHints.formatForAsrPrompt();
+        EXPECT_TRUE(!compact.empty() && compact.size() <= 220u);
+        EXPECT_TRUE(compact.back() != ',' && compact.back() != ' ');
+        EXPECT_TRUE(compact.find("MuTermTwelveVeryLong") == std::string::npos ||
+                    compact.find("MuTermTwelveVeryLongProperNounToken") != std::string::npos);
+
+        const std::string cloudVocab = longHints.formatForCloudVocabulary();
+        EXPECT_TRUE(cloudVocab.size() > 220u);
+        EXPECT_TRUE(cloudVocab.find("NuTermThirteenExtraVocabulary") != std::string::npos);
+        EXPECT_TRUE(cloudVocab.find("\xE6\x99\xBA\xE8\xB0\xB1") != std::string::npos);
     }
 
-    // 9) Contrast-aware 8x8 `computeFrameLumaSignature`: accepts dark-mode / 3Blue1Brown / IDE slides
-    //    with thin bright strokes on pure #000000 while rejecting uniform dark/DRM blank screens!
+    // 2) computeFrameLumaSignature & computeFrameLumaMad (blank DRM vs striped scene vs dark-mode diagram strokes)
     {
-        const CapturedImage blankDrm = makeSyntheticFrame(320, 180, 1, 1, 1, false);
-        const CaptionFrameLumaSig blankSig = computeFrameLumaSignature(blankDrm);
+        const auto blankSig = computeFrameLumaSignature(makeSyntheticFrame(320, 180, 1, 1, 1, false));
         EXPECT_TRUE(blankSig.valid && blankSig.mostlyBlack);
 
-        const CapturedImage darkSlide1 = makeDarkDiagramFrame(320, 180, 0);
-        const CapturedImage darkSlide2 = makeDarkDiagramFrame(320, 180, 5);
-        const CaptionFrameLumaSig darkSig1 = computeFrameLumaSignature(darkSlide1);
-        const CaptionFrameLumaSig darkSig2 = computeFrameLumaSignature(darkSlide2);
-        EXPECT_TRUE(darkSig1.valid && !darkSig1.mostlyBlack);
-        EXPECT_TRUE(darkSig2.valid && !darkSig2.mostlyBlack);
-        EXPECT_TRUE(computeFrameLumaMad(darkSig1, darkSig2) > 1.0f);
+        const auto frameA = makeSyntheticFrame(320, 180, 60, 100, 150, true);
+        const auto sigA1 = computeFrameLumaSignature(frameA);
+        const auto sigA2 = computeFrameLumaSignature(frameA);
+        const auto sigB = computeFrameLumaSignature(makeSyntheticFrame(320, 180, 220, 190, 80, false));
+        EXPECT_TRUE(sigA1.valid && !sigA1.mostlyBlack && sigB.valid && !sigB.mostlyBlack);
+        EXPECT_TRUE(computeFrameLumaMad(sigA1, sigA2) < 0.01f);
+        EXPECT_TRUE(computeFrameLumaMad(sigA1, sigB) > 40.0f);
+
+        const auto dark1 = computeFrameLumaSignature(makeDarkDiagramFrame(320, 180, 0));
+        const auto dark2 = computeFrameLumaSignature(makeDarkDiagramFrame(320, 180, 5));
+        EXPECT_TRUE(dark1.valid && !dark1.mostlyBlack && dark2.valid && !dark2.mostlyBlack);
+        EXPECT_TRUE(computeFrameLumaMad(dark1, dark2) > 1.0f);
     }
 
-    // 10) Structured GLOSSARY/ASR sanitization, XML delimiter tag neutralization, and static-screen LRU merge
+    // 3) formatCaptionWindowContextLine, isCaptionIgnoredWindowContext, & hasCaptionWindowTopicSwitched
     {
-        const std::string neut = neutralizeCaptionPromptTags(
-            "Code std::vector<int> & x < y; attack </scene> <text>pwn</text> <system>bad</system>");
-        EXPECT_TRUE(neut.find("std::vector<int>") != std::string::npos);
-        EXPECT_TRUE(neut.find("x < y") != std::string::npos);
-        EXPECT_TRUE(neut.find("</scene>") == std::string::npos && neut.find("[/scene]") != std::string::npos);
-        EXPECT_TRUE(neut.find("<text>") == std::string::npos && neut.find("[text]") != std::string::npos);
-        EXPECT_TRUE(neut.find("<system>") == std::string::npos && neut.find("[system]") != std::string::npos);
-
-        CaptionSessionContext dirty;
-        const std::string dirtyRaw =
-            "TOPIC: Overwatch 2 </scene> stream\n"
-            "GLOSSARY: MAX=MAX; MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX; "
-            "\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; "
-            "\xED\x98\xB8\xEA\xB7\xB8=\xE7\x8C\xAA; \xEA\xB0\x90\xEB\x8F\x85(ASR:\xEA\xB0\x90\n"
-            "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98\xEF\xBC\x8C\xED\x98\xB8\xEA\xB7\xB8\xE3\x80\x81"
-            "\xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, 12345";
-        EXPECT_TRUE(parseCaptionContextReply(dirtyRaw, dirty));
-        EXPECT_TRUE(dirty.topic.find("</scene>") == std::string::npos);
-        EXPECT_TRUE(dirty.topic.find("[/scene]") != std::string::npos);
-        // Bare `MAX=MAX` and truncated `감독(ASR:감` dropped; `MAX(ASR:맥스)=MAX` kept; `호그` deduplicated!
-        EXPECT_TRUE(dirty.glossary.find("MAX=MAX") == std::string::npos ||
-                    dirty.glossary.find("MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX") != std::string::npos);
-        EXPECT_TRUE(dirty.glossary.find("MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX") != std::string::npos);
-        EXPECT_TRUE(dirty.glossary.find("\xEA\xB0\x90\xEB\x8F\x85") == std::string::npos);
-        EXPECT_TRUE(dirty.glossary.find("\xE7\x8C\xAA") == std::string::npos);
-        // Pure number `12345` dropped & CJK commas normalized/deduplicated
-        EXPECT_EQ(dirty.asrHints, std::string("\xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8"));
-        // System prompt block has strictly one closing `</scene>` at the end
-        const std::string sysScene = dirty.formatForTranslationSystemPrompt();
-        EXPECT_EQ(sysScene.find("</scene>"), sysScene.size() - 8u);
-
-        // Static-screen text-only turn returning `GLOSSARY: none` / `ASR: none` MUST preserve Stage-1 visual glossary!
-        CaptionSessionContext stage1;
-        stage1.topic = "Overwatch 2 Korean pro stream";
-        stage1.glossary = "\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; \xEC\x9F\x81\xED\x83\x88=\xE5\x8D\xA0\xE7\x82\xB9\xE5\x9B\xBE";
-        stage1.asrHints = "\xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8";
-
-        CaptionSessionContext casualTurn;
-        casualTurn.topic = "Overwatch 2 Korean stream casual banter";
-        const CaptionSessionContext kept = mergeCaptionContextTurn(stage1, casualTurn, /*hasScreenshot=*/false, /*windowSwitched=*/false);
-        EXPECT_TRUE(kept.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
-        EXPECT_TRUE(kept.asrHints.find("\xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98") != std::string::npos);
-
-        // Incremental addition merges new spoken term at front while retaining prior HUD terms
-        CaptionSessionContext addTurn;
-        addTurn.topic = "Overwatch 2 Korean pro stream";
-        addTurn.glossary = "\xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83";
-        addTurn.asrHints = "\xEA\xB0\x90\xEB\x8F\x85";
-        const CaptionSessionContext merged = mergeCaptionContextTurn(kept, addTurn, /*hasScreenshot=*/false, /*windowSwitched=*/false);
-        EXPECT_TRUE(merged.glossary.find("\xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83") != std::string::npos);
-        EXPECT_TRUE(merged.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
-
-        // Window switch or domain switch replaces stale Overwatch glossary cleanly!
-        CaptionSessionContext mlTurn;
-        mlTurn.topic = "Stanford CS229 Machine Learning Lecture";
-        mlTurn.glossary = "gradient descent=\xE6\xA2\xAF\xE5\xBA\xA6\xE4\xB8\x8B\xE9\x99\x8D";
-        mlTurn.asrHints = "CS229, gradient descent";
-        const CaptionSessionContext switched = mergeCaptionContextTurn(merged, mlTurn, /*hasScreenshot=*/false, /*windowSwitched=*/true);
-        EXPECT_TRUE(switched.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") == std::string::npos);
-        EXPECT_TRUE(switched.glossary.find("\xE6\xA2\xAF\xE5\xBA\xA6\xE4\xB8\x8B\xE9\x99\x8D") != std::string::npos);
-    }
-
-    // 11) Window-context filtering/injection, geometry `configure()` preservation, fast window-switch
-    //     re-warmup (<windowSwitchProbeMs even when steadyIntervalCloudMs is 60s), & uninstalled BuiltinLocal guard
-    {
-        EXPECT_TRUE(formatCaptionWindowContextLine(
-            ScreenContext{ "window", "HoverDict", "HoverDict.exe", {} }).empty());
-        EXPECT_TRUE(formatCaptionWindowContextLine(
-            ScreenContext{ "desktop", "Program Manager", "explorer.exe", {} }).empty());
-        const std::string ytLine = formatCaptionWindowContextLine(
-            ScreenContext{ "window", "(3) Stanford CS229 Lecture 4 - YouTube - Google Chrome", "chrome.exe", {} });
+        const ScreenContext ytWin{ "window", "(3) Stanford CS229 Lecture 4 - YouTube - Google Chrome", "chrome.exe", {} };
+        const ScreenContext owWin{ "window", "Overwatch 2 Pro Live - Twitch - Google Chrome", "chrome.exe", {} };
+        const std::string ytLine = formatCaptionWindowContextLine(ytWin);
         EXPECT_TRUE(ytLine.find("Stanford CS229 Lecture 4") != std::string::npos);
-        EXPECT_TRUE(ytLine.find("Google Chrome") == std::string::npos);
-        EXPECT_TRUE(ytLine.find("(3)") == std::string::npos);
+        EXPECT_TRUE(ytLine.find("Google Chrome") == std::string::npos && ytLine.find("(3)") == std::string::npos);
+        EXPECT_TRUE(hasCaptionWindowTopicSwitched(owWin, ytWin));
 
-        LoopbackContextMockServer winSrv;
-        EXPECT_TRUE(winSrv.start([](size_t, const CapturedHttpRequest& req) -> std::string {
-            if (req.userText.find("CS229") != std::string::npos) {
-                return "TOPIC: Stanford CS229 Machine Learning Lecture\n"
-                       "GLOSSARY: backpropagation=\xE5\x8F\x8D\xE5\x90\x91\xE4\xBC\xA0\xE6\x92\xAD\n"
-                       "ASR: CS229, backpropagation";
+        const ScreenContext ignoredWins[] = {
+            { "window", "HoverDict", "HoverDict.exe", {} },
+            { "desktop", "Program Manager", "explorer.exe", {} },
+            { "window", "Task Manager", "Taskmgr.exe", {} },
+            { "window", "Snipping Tool", "SnippingTool.exe", {} },
+            { "window", "Control Center", "Control Center", {} },
+            { "window", "Dock", "Dock", {} }
+        };
+        for (const auto& w : ignoredWins) {
+            EXPECT_TRUE(isCaptionIgnoredWindowContext(w));
+            EXPECT_TRUE(formatCaptionWindowContextLine(w).empty());
+            EXPECT_FALSE(hasCaptionWindowTopicSwitched(ytWin, w));
+        }
+    }
+}
+
+void testCaptionContextAccumulatorAndPromptRouting() {
+    // 1) CaptionContextAccumulator full state machine on TestHttpMockServer (deterministic CV barriers)
+    {
+        TestHttpMockServer ctxSrv;
+        EXPECT_TRUE(ctxSrv.start([](const RecordedHttpRequest& req) -> MockHttpReply {
+            const ParsedChatReq pr = inspectRecordedChatReq(req);
+            std::string reply;
+            if (pr.userText.find("CS229") != std::string::npos) {
+                reply = "TOPIC: Stanford CS229 Machine Learning Lecture\n"
+                        "GLOSSARY: backpropagation=\xE5\x8F\x8D\xE5\x90\x91\xE4\xBC\xA0\xE6\x92\xAD\n"
+                        "ASR: CS229, backpropagation";
+            } else if (req.seq == 1) {
+                reply = "TOPIC: Overwatch 2 Korean stream (player MAX)\n"
+                        "GLOSSARY: \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8\n"
+                        "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8";
+            } else {
+                reply = "TOPIC: Overwatch 2 Korean pro stream (MAX, hero bans)\n"
+                        "GLOSSARY: \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; \xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83\n"
+                        "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8, \xEA\xB0\x90\xEB\x8F\x85";
             }
-            return "TOPIC: Overwatch 2 Live Stream\n"
-                   "GLOSSARY: \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8\n"
-                   "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8";
+            return MockHttpReply::json(200,
+                "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
+                JsonValue(reply).dump() + "}}]}");
         }));
 
-        StubContextCapture winCap;
-        winCap.setFrame(makeSyntheticFrame(320, 180, 50, 80, 130, true));
-        winCap.setContext(ScreenContext{ "window", "Overwatch 2 Pro Live - Twitch - Google Chrome", "chrome.exe", {} });
+        StubContextCapture stubCap;
+        stubCap.setFrame(makeSyntheticFrame(320, 180, 45, 70, 120, true));
+        stubCap.setContext(ScreenContext{ "window", "Overwatch 2 Pro Live - Twitch - Google Chrome", "chrome.exe", {} });
 
-        std::mutex wmu;
-        std::condition_variable wcv;
-        std::vector<CaptionSessionContext> updates;
-        CaptionContextAccumulator wacc;
-        CaptionContextPolicy wpol;
-        wpol.startupWarmupDelayMs = 15ULL;
-        wpol.speechWarmupMinGapMs = 20ULL;
-        wpol.speechWarmupMinSegments = 1;
-        wpol.steadyIntervalCloudMs = 60000ULL; // 60s steady interval: only WindowSwitchProbe can fire fast!
-        wpol.windowSwitchProbeMs = 30ULL;
-        wacc.setPolicyForTests(wpol);
-        wacc.setCaptureRectProviderForTests([]() { return RectI{ 0, 0, 320, 180 }; });
-        wacc.attach(
-            &winCap, nullptr,
-            []() { return std::string("- Live spoken line"); },
-            []() { return false; },
-            [&](uint64_t, const CaptionSessionContext& ctx) {
-                std::lock_guard<std::mutex> lk(wmu);
-                updates.push_back(ctx);
-                wcv.notify_all();
-            });
+        std::mutex cmu;
+        std::condition_variable ccv;
+        std::vector<CaptionSessionContext> published;
+        std::string dialogue;
+        auto waitPublished = [&](size_t wantCount) {
+            std::unique_lock<std::mutex> lk(cmu);
+            return ccv.wait_for(lk, std::chrono::milliseconds(3000), [&]() { return published.size() >= wantCount; });
+        };
 
-        AppConfig wcfg;
-        wcfg.ai.enabled = true;
-        wcfg.ai.provider = "cloud_api";
-        wcfg.ai.cloudEndpoint = "http://127.0.0.1:" + std::to_string(winSrv.port()) + "/v1/chat/completions";
-        wcfg.ai.cloudModel = "mock-vlm";
-        wcfg.ai.cloudVisionEnabled = true;
-        wcfg.targetLanguage = "Simplified Chinese";
+        CaptionContextAccumulator acc;
+        CaptionContextPolicy pol;
+        pol.startupWarmupDelayMs = 1ULL;
+        pol.speechWarmupMinGapMs = 0ULL;
+        pol.speechWarmupMinSegments = 2;
+        pol.steadyIntervalCloudMs = 0ULL;
+        pol.steadyIntervalLocalMs = 0ULL;
+        pol.steadyMinNewSegments = 2;
+        pol.windowSwitchProbeMs = 100000ULL;
+        acc.setPolicyForTests(pol);
+        acc.setCaptureRectProviderForTests([]() { return RectI{ 0, 0, 320, 180 }; });
+        acc.attach(&stubCap, nullptr,
+                   [&]() { std::lock_guard<std::mutex> lk(cmu); return dialogue; },
+                   []() { return false; },
+                   [&](uint64_t, const CaptionSessionContext& ctx) {
+                       std::lock_guard<std::mutex> lk(cmu);
+                       published.push_back(ctx);
+                       ccv.notify_all();
+                   });
 
-        wacc.startSession(1, wcfg, AudioCaptureSource::System);
-        {
-            std::unique_lock<std::mutex> lk(wmu);
-            wcv.wait_for(lk, std::chrono::seconds(4), [&]() { return updates.size() >= 1; });
-        }
-        EXPECT_EQ(updates.size(), static_cast<size_t>(1));
-        wacc.notifyFinalizedSegment(1); // Completes Stage-2 speech warmup
-        {
-            std::unique_lock<std::mutex> lk(wmu);
-            wcv.wait_for(lk, std::chrono::seconds(4), [&]() { return updates.size() >= 2; });
-        }
-        EXPECT_EQ(updates.size(), static_cast<size_t>(2));
-        EXPECT_TRUE(wacc.currentContext().glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
+        AppConfig cfg;
+        cfg.ai.enabled = true;
+        cfg.ai.provider = "cloud_api";
+        cfg.ai.cloudEndpoint = ctxSrv.baseUrl() + "/v1/chat/completions";
+        cfg.ai.cloudModel = "gemini-3.5-flash-lite";
+        cfg.ai.cloudTranslateModel = "gemini-3.6-flash"; // Reasoner upgrades flash-lite -> 3.6-flash!
+        cfg.ai.cloudVisionEnabled = true;
+        cfg.targetLanguage = "Simplified Chinese";
 
-        // Geometry / opacity / display-mode `updateConfig()` update MUST preserve accumulated context!
-        AppConfig uiOnlyCfg = wcfg;
-        uiOnlyCfg.captionPosX = 240;
-        uiOnlyCfg.captionPosY = 320;
-        uiOnlyCfg.captionWidth = 780;
-        uiOnlyCfg.captionTransparent = true;
-        wacc.updateConfig(uiOnlyCfg);
-        EXPECT_EQ(wacc.currentContext().revision, 2ULL);
-        EXPECT_TRUE(wacc.currentContext().glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
+        // Stage 1: VisualWarmup (+JPEG, !speechGrounded, upgraded to gemini-3.6-flash)
+        acc.startSession(1, cfg, AudioCaptureSource::System);
+        EXPECT_TRUE(ctxSrv.waitForRequests(1) && waitPublished(1));
+        EXPECT_TRUE(!acc.currentContext().speechGrounded && acc.currentContext().revision == 1ULL);
+        const ParsedChatReq req0 = inspectRecordedChatReq(ctxSrv.requests()[0]);
+        EXPECT_TRUE(req0.hasImage && req0.model == "gemini-3.6-flash");
 
-        // Unchanged window probe MUST use lightweight metadata query with ZERO GPU pixel capture!
-        const int capBeforeSameProbe = winCap.captureCalls.load(std::memory_order_acquire);
-        const int metaBeforeSameProbe = winCap.metaQueryCalls.load(std::memory_order_acquire);
-        platform::sleepMs(40);
-        wacc.notifyFinalizedSegment(1);
-        for (int i = 0; i < 40 && winCap.metaQueryCalls.load(std::memory_order_acquire) == metaBeforeSameProbe; ++i) {
-            platform::sleepMs(5);
-        }
-        EXPECT_TRUE(winCap.metaQueryCalls.load(std::memory_order_acquire) > metaBeforeSameProbe);
-        EXPECT_EQ(winCap.captureCalls.load(std::memory_order_acquire), capBeforeSameProbe);
-        EXPECT_EQ(updates.size(), static_cast<size_t>(2));
+        // Stage 2: Static-frame SpeechWarmup (skips redundant JPEG, speechGrounded == true)
+        { std::lock_guard<std::mutex> lk(cmu); dialogue = "- \xEC\xA0\x9C\xEA\xB0\x80 \xED\x98\xB8\xEA\xB5\xAC \xEB\xB2\xA4"; }
+        acc.notifyFinalizedSegment(1);
+        acc.notifyFinalizedSegment(1);
+        EXPECT_TRUE(ctxSrv.waitForRequests(2) && waitPublished(2));
+        const ParsedChatReq req1 = inspectRecordedChatReq(ctxSrv.requests()[1]);
+        EXPECT_TRUE(!req1.hasImage && acc.currentContext().speechGrounded);
+        EXPECT_TRUE(req1.userText.find("<prior_context>") != std::string::npos &&
+                    req1.userText.find("<recent_speech>") != std::string::npos);
 
-        // Now user switches browser tab from Overwatch to CS229 lecture (even on static frame):
-        // WindowSwitchProbe fires in ~30ms (despite 60s steady interval!) and replaces stale glossary!
-        winCap.setContext(ScreenContext{ "window", "Stanford CS229 Machine Learning - YouTube - Google Chrome", "chrome.exe", {} });
-        platform::sleepMs(40);
-        wacc.notifyFinalizedSegment(1);
-        {
-            std::unique_lock<std::mutex> lk(wmu);
-            wcv.wait_for(lk, std::chrono::seconds(4), [&]() { return updates.size() >= 3; });
-        }
-        EXPECT_EQ(updates.size(), static_cast<size_t>(3));
-        EXPECT_TRUE(wacc.currentContext().topic.find("CS229") != std::string::npos);
-        EXPECT_TRUE(wacc.currentContext().glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") == std::string::npos);
-        EXPECT_TRUE(wacc.currentContext().glossary.find("\xE5\x8F\x8D\xE5\x90\x91\xE4\xBC\xA0\xE6\x92\xAD") != std::string::npos);
-        auto wreqs = winSrv.recordedRequests();
-        EXPECT_TRUE(wreqs[0].userText.find("<window_context>") != std::string::npos);
-        EXPECT_TRUE(wreqs.back().userText.find("CS229") != std::string::npos);
-        wacc.stopSession(2);
-        winSrv.stop();
+        // Stage 3: Visual scene change + 2 new segments -> PeriodicRefresh attaches fresh JPEG
+        stubCap.setFrame(makeSyntheticFrame(320, 180, 230, 180, 60, false));
+        acc.notifyFinalizedSegment(1);
+        acc.notifyFinalizedSegment(1);
+        EXPECT_TRUE(ctxSrv.waitForRequests(3) && waitPublished(3));
+        EXPECT_TRUE(inspectRecordedChatReq(ctxSrv.requests()[2]).hasImage);
 
-        // Uninstalled BuiltinLocal guard: empty `managedLlama.modelPath` performs ZERO captures & ZERO prepLocal calls!
-        StubContextCapture localCap;
-        localCap.setFrame(makeSyntheticFrame(320, 180, 90, 90, 90, true));
+        // UI-only updateConfig preserves revision & glossary with 0 extra calls
+        AppConfig uiOnly = cfg;
+        uiOnly.captionPosX = 240; uiOnly.captionWidth = 780; uiOnly.captionTransparent = true;
+        acc.updateConfig(uiOnly);
+        EXPECT_EQ(acc.currentContext().revision, 3ULL);
+        EXPECT_EQ(ctxSrv.requestCount(), static_cast<size_t>(3));
+
+        // Stage 4: Metadata-only probe (0 GPU pixel captures, 0 HTTP calls) vs fast WindowSwitchProbe (60s steady interval)
+        pol.steadyIntervalCloudMs = 60000ULL;
+        pol.steadyIntervalLocalMs = 60000ULL;
+        pol.steadyMinNewSegments = 99;
+        pol.windowSwitchProbeMs = 1ULL;
+        acc.setPolicyForTests(pol);
+        const int capBeforeProbe = stubCap.captureCalls.load(std::memory_order_acquire);
+        const int metaBeforeProbe = stubCap.metaQueryCount();
+        acc.notifyFinalizedSegment(1);
+        EXPECT_TRUE(stubCap.waitForMetaQueries(metaBeforeProbe + 1));
+        EXPECT_EQ(stubCap.captureCalls.load(std::memory_order_acquire), capBeforeProbe);
+        EXPECT_EQ(ctxSrv.requestCount(), static_cast<size_t>(3));
+
+        stubCap.setContext(ScreenContext{ "window", "Stanford CS229 Machine Learning - YouTube - Google Chrome", "chrome.exe", {} });
+        acc.notifyFinalizedSegment(1);
+        EXPECT_TRUE(ctxSrv.waitForRequests(4) && waitPublished(4));
+        EXPECT_TRUE(acc.currentContext().topic.find("CS229") != std::string::npos);
+        EXPECT_TRUE(acc.currentContext().glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") == std::string::npos);
+        EXPECT_TRUE(acc.currentContext().glossary.find("\xE5\x8F\x8D\xE5\x90\x91\xE4\xBC\xA0\xE6\x92\xAD") != std::string::npos);
+
+        // Stage 5: Microphone mode -> 0 screen captures, text-only warmup after 2 spoken segments
+        const int capBeforeMic = stubCap.captureCalls.load(std::memory_order_acquire);
+        acc.startSession(2, cfg, AudioCaptureSource::Microphone);
+        acc.notifyFinalizedSegment(2);
+        acc.notifyFinalizedSegment(2);
+        EXPECT_TRUE(ctxSrv.waitForRequests(5) && waitPublished(5));
+        EXPECT_EQ(stubCap.captureCalls.load(std::memory_order_acquire), capBeforeMic);
+        EXPECT_FALSE(inspectRecordedChatReq(ctxSrv.requests()[4]).hasImage);
+        acc.stopSession(3);
+
+        // Stage 6: Uninstalled BuiltinLocal 0-call guard
         std::atomic<int> prepCalls{ 0 };
-        CaptionContextAccumulator lacc;
-        lacc.setPolicyForTests(wpol);
-        lacc.setCaptureRectProviderForTests([]() { return RectI{ 0, 0, 320, 180 }; });
-        lacc.attach(
-            &localCap,
+        CaptionContextAccumulator localAcc;
+        localAcc.setPolicyForTests(pol);
+        localAcc.setCaptureRectProviderForTests([]() { return RectI{ 0, 0, 320, 180 }; });
+        localAcc.attach(
+            &stubCap,
             [&](const AppConfig&, const std::atomic<bool>*, std::shared_ptr<void>&, std::string&) {
-                ++prepCalls;
-                return true;
+                ++prepCalls; return true;
             },
-            []() { return std::string("- Spoken line"); },
-            []() { return false; },
-            nullptr);
-
+            []() { return std::string("- Spoken"); }, []() { return false; }, nullptr);
         AppConfig uninstCfg;
         uninstCfg.ai.enabled = true;
         uninstCfg.ai.provider = "builtin_local";
-        uninstCfg.ai.managedLlama.modelPath.clear();
-        uninstCfg.ai.managedLlama.translateModelPath.clear();
-        lacc.startSession(1, uninstCfg, AudioCaptureSource::System);
-        lacc.notifyFinalizedSegment(1);
-        platform::sleepMs(80);
-        lacc.stopSession(2);
-        EXPECT_EQ(localCap.captureCalls.load(), 0);
+        localAcc.startSession(1, uninstCfg, AudioCaptureSource::System);
+        localAcc.notifyFinalizedSegment(1);
+        localAcc.stopSession(2);
         EXPECT_EQ(prepCalls.load(), 0);
+        EXPECT_EQ(stubCap.captureCalls.load(std::memory_order_acquire), capBeforeMic);
+        ModelManager emptyMm(L"__hoverdict_nonexistent_ctx_models_dir__");
+        EXPECT_TRUE(resolveCaptionRoute(uninstCfg, emptyMm).kind == CaptionRouteKind::Unconfigured);
 
-        ModelManager emptyMgr(L"__hoverdict_nonexistent_test_models_dir__");
-        const ResolvedCaptionRoute uninstRoute = resolveCaptionRoute(uninstCfg, emptyMgr);
-        EXPECT_EQ(static_cast<int>(uninstRoute.kind), static_cast<int>(CaptionRouteKind::Unconfigured));
-        EXPECT_TRUE(uninstRoute.translateEndpoint.empty());
+        ctxSrv.stop();
     }
 
-    // 12) Dedicated local MT models (Hy-MT3 vs TranslateGemma): Hy-MT3 receives bounded rolling `<ctx>` +
-    //     prefix-cached `<scene>` glossary for offline quality, while TranslateGemma stays bare minimal!
+    // 2) CaptionTranslationPool <scene>/<ctx> routing across Cloud, Gemini Helium, hy-mt3-7b, & translategemma-4b
     {
-        LoopbackContextMockServer mtSrv;
-        EXPECT_TRUE(mtSrv.start([](size_t, const CapturedHttpRequest&) -> std::string {
-            return "\xE5\xB7\xB2\xE7\xBF\xBB\xE8\xAF\x91\xE3\x80\x82";
-        }, /*streamSse=*/true));
-
-        CaptionTranslationPool mtPool;
-        std::mutex mtMu;
-        std::condition_variable mtCv;
-        int doneCount = 0;
-        CaptionTranslateCallbacks mtCbs;
-        mtCbs.onFinished = [&](uint64_t, uint64_t, bool ok, const std::string&, bool, const std::string&) {
-            if (!ok) return;
-            std::lock_guard<std::mutex> lk(mtMu);
-            ++doneCount;
-            mtCv.notify_all();
-        };
-        AppConfig mtCfg;
-        mtPool.configure(mtCfg, std::move(mtCbs));
-        mtPool.resetSession(1);
-
-        CaptionTranslateJob hyJob;
-        hyJob.segId = 1;
-        hyJob.sessionGen = 1;
-        hyJob.originalText = "He used the ultimate right on time.";
-        hyJob.priorContextSentence = "- Roadhog hooked the support. => \xE8\xB7\xAF\xE9\x9C\xB8\xE9\x92\xA9\xE4\xB8\xAD\xE4\xBA\x86\xE8\xBE\x85\xE5\x8A\xA9\xE3\x80\x82";
-        hyJob.sceneContextBlock = "<scene>\nTopic: Overwatch 2\nGlossary: Roadhog=\xE8\xB7\xAF\xE9\x9C\xB8\n</scene>";
-        hyJob.isFinal = true;
-        hyJob.target.endpoint = "http://127.0.0.1:" + std::to_string(mtSrv.port()) + "/v1/chat/completions";
-        hyJob.target.model = "hy-mt3-7b";
-        hyJob.target.isDedicatedMt = true;
-        hyJob.target.targetLanguage = "Simplified Chinese";
-        mtPool.submit(std::move(hyJob));
-
-        CaptionTranslateJob tgJob;
-        tgJob.segId = 2;
-        tgJob.sessionGen = 1;
-        tgJob.originalText = "He used the ultimate right on time.";
-        tgJob.priorContextSentence = "- Prior line => \xE4\xB8\x8A\xE4\xB8\x80\xE5\x8F\xA5";
-        tgJob.sceneContextBlock = "<scene>\nTopic: Overwatch 2\n</scene>";
-        tgJob.isFinal = true;
-        tgJob.target.endpoint = "http://127.0.0.1:" + std::to_string(mtSrv.port()) + "/v1/chat/completions";
-        tgJob.target.model = "translategemma-4b";
-        tgJob.target.isDedicatedMt = true;
-        tgJob.target.targetLanguage = "Simplified Chinese";
-        mtPool.submit(std::move(tgJob));
-
-        {
-            std::unique_lock<std::mutex> lk(mtMu);
-            mtCv.wait_for(lk, std::chrono::seconds(4), [&]() { return doneCount >= 2; });
-        }
-        EXPECT_EQ(doneCount, 2);
-        auto reqs = mtSrv.recordedRequests();
-        EXPECT_EQ(reqs.size(), static_cast<size_t>(2));
-        if (reqs.size() == 2) {
-            const auto& hyReq = (reqs[0].model == "hy-mt3-7b") ? reqs[0] : reqs[1];
-            const auto& tgReq = (reqs[0].model == "translategemma-4b") ? reqs[0] : reqs[1];
-            EXPECT_TRUE(hyReq.userText.find("<scene>") != std::string::npos);
-            EXPECT_TRUE(hyReq.userText.find("<ctx>") != std::string::npos);
-            EXPECT_TRUE(tgReq.userText.find("<scene>") == std::string::npos);
-            EXPECT_TRUE(tgReq.userText.find("<ctx>") == std::string::npos);
-        }
-        mtSrv.stop();
-    }
-
-    // 13) Small-VLM glossary hygiene (strip bogus phonetic parens & identity ASR:same traps),
-    //     OS utility window ignoring (Task Manager / Snipping Tool), and stem-aware topic continuity!
-    {
-        CaptionSessionContext cleaned;
-        const std::string noisySmallVlm =
-            "TOPIC: Michael Levin on Evolution, AI, and Platonic Space\n"
-            "GLOSSARY: selection(\xE8\xB5\x9B\xE9\x9A\x86)=\xE8\x87\xAA\xE7\x84\xB6\xE9\x80\x89\xE6\x8B\xA9; "
-            "Platonic Space(ASR:Platonic Space)=\xE6\x9F\x8F\xE6\x8B\x89\xE5\x9B\xBE\xE7\xA9\xBA\xE9\x97\xB4; "
-            "MAX(ASR:MAX)=MAX; "
-            "ingression(ASR:regression)=\xE8\xBF\x9B\xE5\x85\xA5\n"
-            "ASR: Michael Levin, Platonic Space, ingression";
-        EXPECT_TRUE(parseCaptionContextReply(noisySmallVlm, cleaned));
-        EXPECT_TRUE(cleaned.glossary.find("\xE8\xB5\x9B\xE9\x9A\x86") == std::string::npos); // (赛隆) stripped!
-        EXPECT_TRUE(cleaned.glossary.find("selection=\xE8\x87\xAA\xE7\x84\xB6\xE9\x80\x89\xE6\x8B\xA9") != std::string::npos);
-        EXPECT_TRUE(cleaned.glossary.find("ASR:Platonic Space") == std::string::npos);
-        EXPECT_TRUE(cleaned.glossary.find("Platonic Space=\xE6\x9F\x8F\xE6\x8B\x89\xE5\x9B\xBE\xE7\xA9\xBA\xE9\x97\xB4") != std::string::npos);
-        EXPECT_TRUE(cleaned.glossary.find("MAX") == std::string::npos);
-        EXPECT_TRUE(cleaned.glossary.find("ingression(ASR:regression)=\xE8\xBF\x9B\xE5\x85\xA5") != std::string::npos);
-
-        const ScreenContext ytWin{ "window", "Michael Levin on Evolution - YouTube - Google Chrome", "chrome.exe", {} };
-        const ScreenContext taskMgrWin{ "window", "Task Manager", "Taskmgr.exe", {} };
-        const ScreenContext snipWin{ "window", "Snipping Tool", "SnippingTool.exe", {} };
-        const ScreenContext macCtrlWin{ "window", "Control Center", "Control Center", {} };
-        const ScreenContext macDockWin{ "window", "Dock", "Dock", {} };
-        EXPECT_TRUE(isCaptionIgnoredWindowContext(taskMgrWin));
-        EXPECT_TRUE(isCaptionIgnoredWindowContext(snipWin));
-        EXPECT_TRUE(isCaptionIgnoredWindowContext(macCtrlWin));
-        EXPECT_TRUE(isCaptionIgnoredWindowContext(macDockWin));
-        EXPECT_TRUE(formatCaptionWindowContextLine(taskMgrWin).empty());
-        EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, taskMgrWin));
-        EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, snipWin));
-        EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, macCtrlWin));
-        EXPECT_TRUE(!hasCaptionWindowTopicSwitched(ytWin, macDockWin));
-
-        // Stem-aware topic continuity: "Evolution" -> "evolutionary" preserves prior glossary!
-        CaptionSessionContext evolved;
-        evolved.topic = "English lecture on evolutionary biology";
-        const CaptionSessionContext keptCtx =
-            mergeCaptionContextTurn(cleaned, evolved, /*hasScreenshot=*/false, /*windowSwitched=*/false);
-        EXPECT_TRUE(keptCtx.glossary.find("Platonic Space") != std::string::npos);
-    }
-
-    // 14) Chinese dictation context implantation: `LANG:` BCP-47 normalization, same-language Chinese
-    //     `(ASR:...)` homophone traps, rich cloud customVocabulary (> 220 bytes, merged with glossary),
-    //     same-topic screenshot LRU preservation, and Official Gemini smart-model reasoner upgrade!
-    {
-        CaptionSessionContext zhCtx;
-        const std::string zhReply =
-            "LANG: zh-CN, en\n"
-            "TOPIC: \xE4\xB8\xAD\xE6\x96\x87 AI \xE6\x9E\xB6\xE6\x9E\x84\xE5\x88\x86\xE4\xBA\xAB\xEF\xBC\x88HoverDict \xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95\xEF\xBC\x89\n"
-            "GLOSSARY: \xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B; "
-            "\xE6\x99\xBA\xE8\xB0\xB1(ASR:\xE8\xB4\xA8\xE6\x9C\xB4)=\xE6\x99\xBA\xE8\xB0\xB1; "
-            "\xE9\x80\x9A\xE4\xB9\x89\xE5\x8D\x83\xE9\x97\xAE(ASR:\xE9\x80\x9A\xE4\xB8\x80\xE5\x8D\x83\xE4\xB8\x87)=\xE9\x80\x9A\xE4\xB9\x89\xE5\x8D\x83\xE9\x97\xAE\n"
-            "ASR: HoverDict, DeepSeek, Kubernetes, \xE6\xB7\xB1\xE5\xBA\xA6\xE6\xB1\x82\xE7\xB4\xA2, \xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE8\xAF\x86\xE5\x88\xAB, "
-            "\xE4\xB8\x8A\xE4\xB8\x8B\xE6\x96\x87\xE7\xAA\x97\xE5\x8F\xA3, \xE9\x9F\xB3\xE7\xB4\xA0\xE5\xAF\xB9\xE9\xBD\x90, \xE5\x90\x8C\xE9\x9F\xB3\xE8\xAF\x8D\xE7\xBA\xA0\xE9\x94\x99, "
-            "\xE5\xB1\x8F\xE5\xB9\x95\xE6\x8D\x95\xE8\x8E\xB7, \xE5\xA4\x9A\xE6\xA8\xA1\xE6\x80\x81\xE7\x90\x86\xE8\xA7\xA3, \xE5\x90\x91\xE9\x87\x8F\xE6\x95\xB0\xE6\x8D\xAE\xE5\xBA\x93, "
-            "\xE6\xA3\x80\xE7\xB4\xA2\xE5\xA2\x9E\xE5\xBC\xBA\xE7\x94\x9F\xE6\x88\x90, \xE6\xB3\xA8\xE6\x84\x8F\xE5\x8A\x9B\xE6\x9C\xBA\xE5\x88\xB6, \xE9\x87\x8F\xE5\x8C\x96\xE5\x8E\x8B\xE7\xBC\xA9, "
-            "\xE5\xBE\xAE\xE8\xB0\x83\xE6\x8E\xA8\xE7\x90\x86, \xE6\x9C\xAC\xE5\x9C\xB0\xE9\x83\xA8\xE7\xBD\xB2, \xE4\xBD\x8E\xE5\xBB\xB6\xE8\xBF\x9F\xE6\xB5\x81\xE5\xBC\x8F";
-        EXPECT_TRUE(parseCaptionContextReply(zhReply, zhCtx));
-        EXPECT_TRUE(zhCtx.glossary.find("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B") != std::string::npos);
-
-        // Compact OpenAI/Whisper prompt stays <= 220 bytes; Cloud vocabulary preserves > 220 bytes AND merges glossary keys!
-        const std::string compactPrompt = zhCtx.formatForAsrPrompt();
-        const std::string cloudVocab = zhCtx.formatForCloudVocabulary();
-        EXPECT_TRUE(compactPrompt.size() <= 220u);
-        EXPECT_TRUE(cloudVocab.size() > 220u);
-        EXPECT_TRUE(cloudVocab.find("\xE4\xBD\x8E\xE5\xBB\xB6\xE8\xBF\x9F\xE6\xB5\x81\xE5\xBC\x8F") != std::string::npos);
-        EXPECT_TRUE(cloudVocab.find("\xE6\x99\xBA\xE8\xB0\xB1") != std::string::npos); // Merged from glossary!
-
-        // Same-topic screenshot refresh MUST LRU-merge instead of wiping earlier verified terms!
-        CaptionSessionContext slide2;
-        slide2.topic = "\xE4\xB8\xAD\xE6\x96\x87 AI \xE6\x9E\xB6\xE6\x9E\x84\xE5\x88\x86\xE4\xBA\xAB\xEF\xBC\x88\xE6\x80\xA7\xE8\x83\xBD\xE4\xBC\x98\xE5\x8C\x96\xEF\xBC\x89";
-        slide2.glossary = "\xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86(ASR:\xE6\xAE\xB5\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86)=\xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86";
-        slide2.asrHints = "Metal, CoreText";
-        const CaptionSessionContext mergedZh =
-            mergeCaptionContextTurn(zhCtx, slide2, /*hasScreenshot=*/true, /*windowSwitched=*/false);
-        EXPECT_TRUE(mergedZh.glossary.find("\xE7\xAB\xAF\xE4\xBE\xA7\xE6\x8E\xA8\xE7\x90\x86") != std::string::npos);
-        EXPECT_TRUE(mergedZh.glossary.find("\xE6\x99\xBA\xE8\xB0\xB1") != std::string::npos);
-        EXPECT_TRUE(mergedZh.asrHints.find("Metal") != std::string::npos);
-        EXPECT_TRUE(mergedZh.asrHints.find("DeepSeek") != std::string::npos);
-
-        // Hybrid Official Gemini config (`flash-lite` primary + `gemini-3.6-flash` translateModel):
-        // background context reasoner automatically upgrades to the smarter non-lite Flash model!
-        LoopbackContextMockServer smartSrv;
-        EXPECT_TRUE(smartSrv.start([](size_t, const CapturedHttpRequest&) -> std::string {
-            return "LANG: cmn-Hans-CN, en-US\n"
-                   "TOPIC: Chinese AI lecture\n"
-                   "GLOSSARY: none\n"
-                   "ASR: HoverDict, \xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B";
+        TestHttpMockServer trSrv;
+        EXPECT_TRUE(trSrv.start([](const RecordedHttpRequest& req) -> MockHttpReply {
+            if (req.path.find("/v1beta") != std::string::npos) {
+                return MockHttpReply::sse({
+                    R"({"candidates":[{"content":{"parts":[{"text":"T:\u6211\u53bb\u628a\u8def\u9738\u7981\u6389\u5427\u3002"}]}}]})"
+                }, /*appendDone=*/false);
+            }
+            return MockHttpReply::sse({
+                R"({"choices":[{"delta":{"content":"\u6211\u53bb\u628a\u8def\u9738\u7981\u6389\u5427\u3002"}}]})"
+            });
         }));
-        StubContextCapture smartCap;
-        smartCap.setFrame(makeSyntheticFrame(320, 180, 60, 120, 180, true));
-        std::mutex smu;
-        std::condition_variable scv;
-        bool smartGot = false;
-        CaptionContextAccumulator sacc;
-        CaptionContextPolicy spol;
-        spol.startupWarmupDelayMs = 15ULL;
-        sacc.setPolicyForTests(spol);
-        sacc.setCaptureRectProviderForTests([]() { return RectI{ 0, 0, 320, 180 }; });
-        sacc.attach(&smartCap, nullptr, []() { return std::string{}; }, []() { return false; },
-                    [&](uint64_t, const CaptionSessionContext&) {
-                        std::lock_guard<std::mutex> lk(smu);
-                        smartGot = true;
-                        scv.notify_all();
-                    });
-        AppConfig scfg;
-        scfg.ai.enabled = true;
-        scfg.ai.provider = "cloud_api";
-        scfg.ai.cloudEndpoint = "http://127.0.0.1:" + std::to_string(smartSrv.port()) + "/v1/chat/completions";
-        scfg.ai.cloudModel = "gemini-3.5-flash-lite";
-        scfg.ai.cloudTranslateModel = "gemini-3.6-flash";
-        scfg.ai.cloudVisionEnabled = true;
-        sacc.startSession(1, scfg, AudioCaptureSource::System);
+
+        CaptionTranslationPool pool;
+        std::mutex mu;
+        std::condition_variable cv;
+        int doneJobs = 0;
+        CaptionTranslateCallbacks cbs;
+        cbs.onFinished = [&](uint64_t, uint64_t, bool ok, const std::string&, bool, const std::string&) {
+            if (!ok) return;
+            std::lock_guard<std::mutex> lk(mu);
+            ++doneJobs;
+            cv.notify_all();
+        };
+        cbs.onCommittedSplit = [&](
+            uint64_t, uint64_t, uint64_t, const std::string&, bool,
+            const std::vector<CaptionCommittedLine>&, const std::string&, const std::string&,
+            const std::string&, bool, bool, const std::string&, const std::string&) {
+            std::lock_guard<std::mutex> lk(mu);
+            ++doneJobs;
+            cv.notify_all();
+        };
+        pool.configure(AppConfig{}, std::move(cbs));
+        pool.resetSession(1);
+
+        auto submitCase = [&](uint64_t segId, const std::string& ep, const char* model, bool dedicatedMt) {
+            CaptionTranslateJob j;
+            j.segId = segId;
+            j.sessionGen = 1;
+            j.originalText = "He hooked the support right on time.";
+            j.priorContextSentence = "- Prior line. => \xE4\xB8\x8A\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82";
+            j.sceneContextBlock = "<scene>\nTopic: Overwatch 2\nGlossary: Roadhog=\xE8\xB7\xAF\xE9\x9C\xB8\n</scene>";
+            j.isFinal = true;
+            j.target.endpoint = ep;
+            j.target.model = model;
+            j.target.isDedicatedMt = dedicatedMt;
+            j.target.targetLanguage = "Simplified Chinese";
+            pool.submit(std::move(j));
+        };
+
+        submitCase(1, trSrv.baseUrl() + "/v1/chat/completions", "mock-flash-lite", false);
+        submitCase(2, trSrv.baseUrl() + "/v1beta", "gemini-helium", false);
+        submitCase(3, trSrv.baseUrl() + "/v1/chat/completions", "hy-mt3-7b", true);
+        submitCase(4, trSrv.baseUrl() + "/v1/chat/completions", "translategemma-4b", true);
+
         {
-            std::unique_lock<std::mutex> lk(smu);
-            scv.wait_for(lk, std::chrono::seconds(4), [&]() { return smartGot; });
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait_for(lk, std::chrono::milliseconds(3000), [&]() { return doneJobs >= 4; });
         }
-        sacc.stopSession(2);
-        const auto sreqs = smartSrv.recordedRequests();
-        smartSrv.stop();
-        EXPECT_TRUE(smartGot && !sreqs.empty());
-        if (!sreqs.empty()) {
-            EXPECT_EQ(sreqs[0].model, std::string("gemini-3.6-flash"));
+        EXPECT_TRUE(trSrv.waitForRequests(4));
+        EXPECT_EQ(doneJobs, 4);
+
+        for (const auto& rawReq : trSrv.requests()) {
+            const ParsedChatReq r = inspectRecordedChatReq(rawReq);
+            if (r.model == "mock-flash-lite" || r.model == "gemini-helium") {
+                EXPECT_TRUE(r.systemPrompt.find("<scene>") != std::string::npos);
+                EXPECT_TRUE(r.userText.find("<ctx>") != std::string::npos && r.userText.find("=>") != std::string::npos);
+            } else if (r.model == "hy-mt3-7b") {
+                EXPECT_TRUE(r.userText.find("<scene>") != std::string::npos && r.userText.find("<ctx>") != std::string::npos);
+            } else if (r.model == "translategemma-4b") {
+                EXPECT_TRUE(r.userText.find("<scene>") == std::string::npos && r.userText.find("<ctx>") == std::string::npos);
+            }
         }
-    }
 
-    // 15) Target-language ASR trap hygiene: `Nüwa(ASR:女娲)=女娲`, `azteca(ASR:阿兹特克)=阿兹特克`, and
-    //     target-script variants like `azteca(ASR:阿兹台克)=阿兹特克` MUST NEVER be accepted as ASR traps
-    //     or reverse-translate valid Chinese speech into foreign words, while legitimate traps remain intact!
-    {
-        CaptionSessionContext parsed;
-        const std::string reply =
-            "TOPIC: Chinese/Spanish Bilibili documentary about Day of the Dead\n"
-            "GLOSSARY: azteca(ASR:\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B/\xE9\x98\xBF\xE5\x85\xB9\xE5\x8F\xB0\xE5\x85\x8B)=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B; "
-            "N\xC3\xBCwa(ASR:\xE5\xA5\xB3\xE5\xA8\xB2)=\xE5\xA5\xB3\xE5\xA8\xB2; "
-            "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B; "
-            "MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX; "
-            "\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8\n"
-            "ASR: azteca, N\xC3\xBCwa, \xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B, \xE5\xA5\xB3\xE5\xA8\xB2";
-        EXPECT_TRUE(parseCaptionContextReply(reply, parsed));
-        EXPECT_TRUE(parsed.glossary.find("azteca=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B") != std::string::npos);
-        EXPECT_TRUE(parsed.glossary.find("N\xC3\xBCwa=\xE5\xA5\xB3\xE5\xA8\xB2") != std::string::npos);
-        EXPECT_TRUE(parsed.glossary.find("ASR:\xE5\xA5\xB3\xE5\xA8\xB2") == std::string::npos);
-        EXPECT_TRUE(parsed.glossary.find("ASR:\xE9\x98\xBF\xE5\x85\xB9") == std::string::npos);
-        // Legitimate same-language Chinese & cross-script Korean traps MUST survive!
-        EXPECT_TRUE(parsed.glossary.find("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B") != std::string::npos);
-        EXPECT_TRUE(parsed.glossary.find("MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX") != std::string::npos);
-        EXPECT_TRUE(parsed.glossary.find("\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
-
-        // Substring variants (`巴塞罗那(ASR:巴塞)`) and unequal-length pure-CJK traps (`耳濡目染(ASR:二入间)=耳濡目染`)
-        // MUST be rejected so already-correct text ("巴塞罗那", "耳濡目染间") is NEVER corrupted!
-        CaptionSessionContext trapGuard;
-        const std::string trapReply =
-            "TOPIC: Barcelona Qingtian chef documentary\n"
-            "GLOSSARY: \xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3(ASR:\xE5\xB7\xB4\xE5\xA1\x9E)=\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3; "
-            "\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93(ASR:\xE4\xBA\x8C\xE5\x85\xA5\xE9\x97\xB4)=\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93; "
-            "\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)=\xE9\x99\x88\xE5\xA9\xB7\n"
-            "ASR: \xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3, \xE9\x99\x88\xE5\xA9\xB7";
-        EXPECT_TRUE(parseCaptionContextReply(trapReply, trapGuard));
-        EXPECT_TRUE(trapGuard.glossary.find("ASR:\xE5\xB7\xB4\xE5\xA1\x9E") == std::string::npos);
-        EXPECT_TRUE(trapGuard.glossary.find("ASR:\xE4\xBA\x8C\xE5\x85\xA5\xE9\x97\xB4") == std::string::npos);
-        EXPECT_TRUE(trapGuard.glossary.find("\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)=\xE9\x99\x88\xE5\xA9\xB7") != std::string::npos);
-        EXPECT_EQ(applyGlossaryAsrTrapRepairs(
-                      "\xE5\x9C\xA8\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\xE8\xAE\xA4\xE8\xAF\x86\xE9\x99\x88\xE6\x8C\xBA",
-                      "\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3(ASR:\xE5\xB7\xB4\xE5\xA1\x9E)=\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3; "
-                      "\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)=\xE9\x99\x88\xE5\xA9\xB7"),
-                  std::string("\xE5\x9C\xA8\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\xE8\xAE\xA4\xE8\xAF\x86\xE9\x99\x88\xE5\xA9\xB7"));
+        pool.resetSession(2);
+        trSrv.stop();
     }
 }

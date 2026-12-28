@@ -5,6 +5,11 @@
 
 namespace hoverdict {
 
+// Strips non-speech wire/model protocol artifacts from raw Stage-1 ASR transcripts:
+// empty brace tokens `{}`, speaker-diarization tags (`spk:0`, `spk:0spk:1`), and un-fenced
+// Markdown reasoning-outline lines (`^\s*[*+-]\s+\*\*`).
+std::string stripWireProtocolArtifacts(const std::string& rawLine);
+
 // Strips lightweight inline Markdown formatting (**bold**, __bold__, `code`, ~~strike~~, [label](url))
 // into plain subtitle text while preserving normal currency ($100), shell/code variables ($foo),
 // file paths (\to\file), headings/numbers (# 1, > 50%), and math symbols (C* algebra).

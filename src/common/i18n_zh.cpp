@@ -3,7 +3,6 @@
 namespace hoverdict::i18n_detail {
 
 static constexpr ZhOverride kZhTable[] = {
-    { StrId::Ok, "确定", "確定" },
     { StrId::Cancel, "取消", nullptr },
     { StrId::SaveAndApply, "保存并应用", "儲存並套用" },
     { StrId::Close, "关闭", "關閉" },

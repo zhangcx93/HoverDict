@@ -28,9 +28,7 @@ bool ActiveModelsGuard::matches(const InstalledModel& model) const {
     const std::string mpLow = toLowerAscii(model.modelPath);
     return (!mpLow.empty() && (mpLow == primPath_ || mpLow == transPath_)) ||
            (!model.id.empty() && (model.id == visId_ || model.id == transId_ ||
-                                  model.id == speechId_ || model.id == ttsId_)) ||
-           model.role == ModelRole::SpeechRecognition ||
-           model.role == ModelRole::TextToSpeech;
+                                  model.id == speechId_ || model.id == ttsId_));
 }
 
 namespace {
@@ -463,7 +461,11 @@ void AppServices::startManagedAiOrProbe(const AppConfig& cfg,
     if (onImmediateStatus) onImmediateStatus(st.text, st.ready);
 
     if (prov == AiProvider::Off || prov == AiProvider::CloudApi || !isAiEffectivelyConfigured(snap)) {
-        enqueueRuntimeTask([this](const std::atomic<bool>&) { localRuntime_.stopManagedLlama(); });
+        const bool unloadSpeech = (prov == AiProvider::Off || !isAiEffectivelyConfigured(snap)) && !caption_.isActive();
+        enqueueRuntimeTask([this, unloadSpeech](const std::atomic<bool>&) {
+            localRuntime_.stopManagedLlama();
+            if (unloadSpeech) caption_.unloadIdleSpeechRuntime(0);
+        });
         return;
     }
 
@@ -534,9 +536,10 @@ void AppServices::startManagedAiOrProbe(const AppConfig& cfg,
 
 bool AppServices::suspendManagedLlamaForStandby(const AppConfig& cfg,
                                                 const std::function<void(const std::string&, bool)>& onStatus) {
-    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return false;
+    const bool unloadedSpeech = caption_.unloadIdleSpeechRuntime(0);
+    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return unloadedSpeech;
     const uint64_t gen = localRuntime_.requestStandbyForSuspend();
-    if (gen == 0) return false;
+    if (gen == 0) return unloadedSpeech;
     logInfo("System sleep detected — unloading managed llama-server to save RAM/battery (will wake automatically on next lookup)");
     if (onStatus) onStatus(formatStandbyAiStatus(cfg), false);
     runtimeWorker_.submit([this, gen](const std::atomic<bool>&) {
@@ -548,9 +551,10 @@ bool AppServices::suspendManagedLlamaForStandby(const AppConfig& cfg,
 bool AppServices::checkIdleManagedLlamaUnload(const AppConfig& cfg,
                                               const std::function<void(const std::string&, bool)>& onStatus,
                                               uint64_t idleTimeoutMs) {
-    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return false;
+    const bool unloadedSpeech = caption_.unloadIdleSpeechRuntime(idleTimeoutMs);
+    if (cfg.ai.effectiveProvider() != AiProvider::BuiltinLocal) return unloadedSpeech;
     const uint64_t gen = localRuntime_.requestStandbyIfIdle(platform::monotonicMs(), idleTimeoutMs);
-    if (gen == 0) return false;
+    if (gen == 0) return unloadedSpeech;
     const uint64_t mins = std::max<uint64_t>(1, idleTimeoutMs / 60000ULL);
     logInfo("Managed llama-server idle for " + std::to_string(mins) +
             " min — unloading to save RAM/battery (will wake automatically on next lookup)");

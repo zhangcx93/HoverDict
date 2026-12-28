@@ -57,6 +57,7 @@ public:
     void clearTranscript();
     void retryAfterError(const AppConfig& cfg);
     void dismissError();
+    bool unloadIdleSpeechRuntime(uint64_t idleTimeoutMs = 0);
 
     bool isActive() const { return active_.load(std::memory_order_acquire); }
     bool isPaused() const { return paused_.load(std::memory_order_acquire); }
@@ -78,6 +79,10 @@ private:
     void ctrlWorkerLoop();
     uint64_t signalCtrlWorker(bool spawnIfNeeded = true);
     void notifyUpdated();
+    void notifyCtrlIfSpecPending();
+    bool canAcceptTranslationCallback(uint64_t sessGen) const;
+    void rotateClearCancelLocked();
+    void flushDueSpeculativeTranslations();
 
     void configureTranslationPoolLocked();
     void pushRealtimeContext(const CaptionSessionContext& ctx);
@@ -101,8 +106,10 @@ private:
     AppConfig cfgSnap_;
     ResolvedCaptionRoute cachedRoute_;
     uint64_t translationEpoch_ = 1;
+    uint64_t minLocalWindowEpoch_ = 0;
     bool routeResolved_ = false;
     bool wsFallbackForced_ = false;
+    bool forceAsrReconnect_ = false;
     bool pendingBackfillOnRouteResolve_ = false;
     bool streamSameLang_ = false;
     CaptionReconciler reconciler_;
@@ -129,7 +136,9 @@ private:
     std::atomic<uint8_t> source_{ static_cast<uint8_t>(AudioCaptureSource::System) };
     std::atomic<uint8_t> displayMode_{ static_cast<uint8_t>(CaptionDisplayMode::Bilingual) };
     std::atomic<uint64_t> sessionGen_{ 0 };
+    std::atomic<uint64_t> clearEpoch_{ 1 };
     std::shared_ptr<std::atomic<bool>> sessionCancel_;
+    std::shared_ptr<std::atomic<bool>> clearCancel_;
 
     // Thread-owning sub-engines (destroyed first in reverse declaration order).
     CaptionTranslationPool translationPool_;

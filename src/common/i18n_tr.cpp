@@ -3,7 +3,6 @@
 namespace hoverdict::i18n_detail {
 
 static constexpr StrOverride kTrTable[] = {
-    { StrId::Ok, "Tamam" },
     { StrId::Cancel, "İptal" },
     { StrId::SaveAndApply, "Kaydet ve Uygula" },
     { StrId::Close, "Kapat" },

@@ -48,6 +48,9 @@ std::string sanitizeCaptionTranscript(std::string raw,
                                       bool isTranslation = false,
                                       bool preserveNewlines = false);
 
+// Returns true when `raw` matches an explicit bracketed/parenthesized non-speech acoustic tag (e.g. `[music]`, `(laughter)`).
+bool isExplicitAcousticNoiseTag(const std::string& raw);
+
 // Joins `existingPrefix` and `newSlice` while deduplicating 1-5 overlapping boundary words/characters.
 std::string joinOverlapDedupedTranscript(const std::string& existingPrefix, const std::string& newSlice);
 
@@ -234,12 +237,38 @@ public:
     uint64_t lastActivityMs() const { return lastActivityMs_; }
 
 private:
+    struct CommittedRowSpan {
+        uint64_t segId = 0;
+        std::string asrSlice;
+        std::string asrNormKey;
+        size_t normCps = 0;
+        std::string tailAnchor;
+        std::string nextHeadHint;
+    };
+
     CaptionSegment* findById(uint64_t segId);
     CaptionSegment* insertSegmentOrdered(CaptionSegment&& seg);
+    uint64_t effectiveOrderId(uint64_t segId) const;
+    void recordSplitChildOrigin(uint64_t childId, uint64_t parentId);
+    bool hasAlreadySplitSegment(uint64_t segId) const;
+    void markSegmentAsSplit(uint64_t segId);
     bool isOpenTurnUnfinalizedSegment(uint64_t segId) const;
     bool isOpenTurnSegment(uint64_t segId) const;
     std::string sliceOpenTurnUncommitted(const std::string& fullWithMerged) const;
+    std::string reconcileCommittedTurnRows(const std::string& fullWithMerged,
+                                           bool isFinal,
+                                           uint64_t nowMs,
+                                           bool& inoutChanged,
+                                           std::vector<RealtimeSegmentAction>& outActions,
+                                           std::string* outPrependedLead = nullptr,
+                                           uint64_t* outPrependedAnchorSegId = nullptr,
+                                           size_t* outMatchedSpanIdx = nullptr);
+    size_t appendCommittedRowSpans(const std::string& fullWithMerged,
+                                   size_t startByte,
+                                   const std::vector<uint64_t>& rowIds,
+                                   const std::vector<CaptionCommittedLine>& rows);
     void commitOpenTurnPrefixBytes(const std::string& fullWithMerged, size_t cutByte);
+    bool releasePendingHeldSplit(uint64_t nowMs, std::vector<RealtimeSegmentAction>& outActions);
     bool rollbackOpenTurn(bool keepFirstSlot,
                           uint64_t nowMs,
                           bool emitCancelActions,
@@ -250,14 +279,18 @@ private:
     std::deque<CaptionSegment> segments_;
     uint64_t nextId_ = 1; // Strictly monotonic across `clear()` to prevent cross-clear stale-ID overwrites
     uint64_t lastActivityMs_ = 0;
+    std::vector<uint64_t> splitSegIds_;
+    std::vector<std::pair<uint64_t, uint64_t>> splitOriginPairs_;
 
     // Minimal open-turn state (owned explicitly by adapter `turnId`)
     uint64_t openTurnId_ = 0;
+    uint64_t lastObservedTurnId_ = 0;
+    uint64_t lastObservedTurnStartMs_ = 0;
     uint64_t syntheticTurnSeq_ = 0;
     bool openTurnAtomic_ = false;
     bool openTurnHasNativeTranslation_ = false;
+    bool openTurnHadConfirmedSame_ = false;
     bool openTurnHadNonExpectOrConfirmedSame_ = false;
-    std::string openTurnGlossary_;
     std::string openTurnRawText_;
     std::string openTurnPrevRawText_;
     uint64_t openTurnMergedPrevId_ = 0;
@@ -269,6 +302,7 @@ private:
     size_t openTurnCommittedNormCps_ = 0;
     std::string openTurnCommittedAnchor_;
     std::vector<uint64_t> openTurnCommittedSegIds_;
+    std::vector<CommittedRowSpan> openTurnCommittedSpans_;
     std::vector<uint64_t> openTurnSegIds_;
     std::vector<bool> openTurnSegFinalized_;
     std::vector<CaptionCommittedLine> openTurnHeldSplit_;
@@ -297,5 +331,10 @@ size_t countConfirmedLeadingLines(const std::string& prevUncommitted,
 
 // Checks whether `candidateLine` covers `prevOrig` at its opening (tolerant to minor contractions/stutter cleanup).
 bool doesLineCoverPrevPrefix(const std::string& prevOrig, const std::string& candidateLine);
+
+// Strips acoustic boundary tail echoes where a fresh turn begins with the trailing clause/words of `prevOrig`.
+std::string stripAdjacentTurnBoundaryEcho(const std::string& prevOrig,
+                                          bool prevClosed,
+                                          const std::string& cleanFull);
 
 } // namespace hoverdict

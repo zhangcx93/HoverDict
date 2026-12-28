@@ -315,9 +315,10 @@ CaptionChromeLayout computeCaptionChromeLayout(float widthDip,
         std::min(heightDip, L.unlockPillDip.bottom + 16.0f)
     };
 
-    // Constant body viewport: never changes with hover state so words never jump under cursor!
-    // When height is compact (< 108 DIP), tighten top inset slightly; otherwise keep full 31 DIP lane.
-    const float bodyTop = (heightDip < 108.0f) ? 22.0f : (kCaptionHeaderLaneDip + 2.0f);
+    // Constant body viewport: never changes with hover state so words never jump under cursor.
+    // Stay >= kCaptionHeaderLaneDip (30 DIP, clearing 28 DIP toolbar buttons) and ease smoothly to 32 DIP.
+    const float compactT = std::clamp((heightDip - kCaptionMinHeightDip) / 32.0f, 0.0f, 1.0f);
+    const float bodyTop = kCaptionHeaderLaneDip + 2.0f * compactT;
     const float bodyBot = std::max(bodyTop + 36.0f, heightDip - kCaptionPadBottomDip);
     L.bodyViewportDip = { kCaptionPadXDip, bodyTop, widthDip - kCaptionPadXDip, bodyBot };
     L.feedViewportDip = L.bodyViewportDip;
@@ -543,9 +544,12 @@ CaptionSegmentDisplayLines resolveCaptionSegmentDisplayLines(
         out.translationText = trimAscii(animatedTranslation);
         if (mode == CaptionDisplayMode::TranslationOnly &&
             out.translationText.empty() &&
-            seg.sameLanguage &&
             !animatedOriginal.empty()) {
-            out.translationText = trimAscii(animatedOriginal);
+            if (seg.sameLanguage) {
+                out.translationText = trimAscii(animatedOriginal);
+            } else if (!seg.streaming) {
+                out.originalText = trimAscii(animatedOriginal);
+            }
         }
     }
 

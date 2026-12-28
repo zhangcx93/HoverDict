@@ -104,7 +104,7 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::collectUntranslatedRecent(
         if (!it->original.empty() && it->translation.empty() && !it->sameLanguage) {
             const bool isFin = !isOpenTurnUnfinalizedSegment(it->id);
             out.push_back(RealtimeSegmentAction{
-                it->id, it->original, buildPriorDialogueContext(it->id), {}, isFin, false, /*forceSpeculative=*/!isFin
+                it->id, it->original, {}, {}, isFin, false, /*forceSpeculative=*/!isFin
             });
         }
     }
@@ -126,7 +126,7 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::prepareTargetLanguageRetra
         if (markStreaming) it->streaming = true;
         const bool isFin = !isOpenTurnUnfinalizedSegment(it->id);
         out.push_back(RealtimeSegmentAction{
-            it->id, it->original, buildPriorDialogueContext(it->id), {}, isFin, false, /*forceSpeculative=*/!isFin
+            it->id, it->original, {}, {}, isFin, false, /*forceSpeculative=*/!isFin
         });
     }
     std::reverse(out.begin(), out.end());
@@ -285,18 +285,39 @@ bool decodePartialJsonStringValue(const std::string& s, size_t openQuote, std::s
         else if (e == 't') out.push_back(' ');
         else if (e == 'r') {}
         else if (e == 'u') {
+            auto parseHex4 = [&](size_t pos, uint32_t& outHex) -> bool {
+                if (pos + 4 > s.size()) return false;
+                uint32_t v = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const char h = s[pos + k];
+                    v <<= 4;
+                    if (h >= '0' && h <= '9') v |= static_cast<uint32_t>(h - '0');
+                    else if (h >= 'a' && h <= 'f') v |= static_cast<uint32_t>(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') v |= static_cast<uint32_t>(h - 'A' + 10);
+                    else return false;
+                }
+                outHex = v;
+                return true;
+            };
             if (i + 4 > s.size()) return true;
             uint32_t cp = 0;
-            bool ok = true;
-            for (int k = 0; k < 4; ++k) {
-                const char h = s[i + k];
-                cp <<= 4;
-                if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
-                else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(h - 'a' + 10);
-                else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(h - 'A' + 10);
-                else { ok = false; break; }
+            if (!parseHex4(i, cp)) continue;
+            i += 4;
+            if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                if (i >= s.size() || (s[i] == '\\' && i + 6 > s.size())) return true;
+                uint32_t low = 0;
+                if (i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u' &&
+                    parseHex4(i + 2, low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                    encodeUtf8Codepoint(0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u)), out);
+                    i += 6;
+                } else {
+                    encodeUtf8Codepoint(0xFFFDu, out);
+                }
+            } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                encodeUtf8Codepoint(0xFFFDu, out);
+            } else {
+                encodeUtf8Codepoint(cp, out);
             }
-            if (ok) { encodeUtf8Codepoint(cp, out); i += 4; }
         }
     }
     return true;
@@ -799,7 +820,7 @@ bool tryExtractCaptionLiveDeltaPartial(const std::string& raw, std::string& outO
     if (outOp == "append") {
         outText = cleanAppendDeltaValue(outText, /*streamingPartial=*/!txtClosed);
     } else {
-        outText = normalizeCaptionRichText(outText, /*streamingPartial=*/!txtClosed);
+        outText = sanitizeCaptionTranscript(std::move(outText), /*streamingPartial=*/!txtClosed, /*isTranslation=*/true);
     }
     return !outText.empty();
 }
@@ -876,76 +897,124 @@ bool tryExtractCaptionLocalLinesPartial(const std::string& raw,
         (!tClosed && !tTrim.empty() && tTrim.front() == '[' && tTrim.size() <= 16u)) {
         return false;
     }
-    outPartialTrans = normalizeCaptionRichText(tVal, /*streamingPartial=*/!tClosed);
+    outPartialTrans = sanitizeCaptionTranscript(std::move(tVal), /*streamingPartial=*/!tClosed, /*isTranslation=*/true);
     return !outPartialTrans.empty();
-}
-
-bool isSameLanguageCaptionSentinel(const std::string& raw) {
-    const std::string lo = toLowerAscii(trimAscii(raw));
-    // Never match bare `"same"` — `"Same"` is a valid English translation!
-    return lo == "[same]" || lo == "[same_lang]" || lo == "[no_translation]";
 }
 
 namespace {
 
-void stripXmlBlock(std::string& s, const char* openTag, const char* closeTag) {
-    if (s.find('<') == std::string::npos) return;
-    const size_t openLen = std::strlen(openTag);
-    const size_t closeLen = std::strlen(closeTag);
-    while (true) {
-        const std::string lo = toLowerAscii(s);
-        const size_t p = lo.find(openTag);
-        if (p == std::string::npos) break;
-        const size_t q = lo.find(closeTag, p + openLen);
-        if (q != std::string::npos) s.erase(p, (q + closeLen) - p);
-        else s.erase(p, openLen);
-    }
+bool isCleanCommittedPrefixCutBoundary(const std::string& fullText, size_t cut) {
+    if (cut == 0 || cut >= fullText.size()) return true;
+    const unsigned char p = static_cast<unsigned char>(fullText[cut - 1]);
+    const bool prevBound = (p <= 0x20u || p == '.' || p == ',' || p == '?' || p == '!' || p == ';' || p == ':' || p == '"' || p == ')');
+    size_t probe = cut;
+    const uint32_t nextCp = decodeUtf8Codepoint(fullText, probe);
+    return prevBound || nextCp <= 0x20u || isUnspacedScriptCp(nextCp) || !isUnicodeLetterCp(nextCp);
 }
 
 } // namespace
 
-std::string cleanTranslatedCaptionOutput(std::string raw, bool streamingPartial) {
-    raw = ai_detail::stripThinkBlocks(std::move(raw));
-    if (isSameLanguageCaptionSentinel(raw)) return {};
-    stripXmlBlock(raw, "<scene>", "</scene>");
-    stripXmlBlock(raw, "<ctx>", "</ctx>");
-    stripXmlBlock(raw, "<draft>", "</draft>");
-    raw = trimAscii(raw);
-    if (isSameLanguageCaptionSentinel(raw)) return {};
-    if (asciiStartsWithIgnoreCase(raw, "<text")) {
-        const size_t gt = raw.find('>');
-        if (gt != std::string::npos && gt <= 32 && (gt == 5 || raw[5] == ' ')) {
-            raw = trimAscii(raw.substr(gt + 1));
-        } else if (streamingPartial && raw.size() <= 32 && (raw.size() == 5 || raw[5] == ' ')) {
-            return {};
+std::string CaptionReconciler::reconcileCommittedTurnRows(const std::string& fullWithMerged,
+                                                          bool isFinal,
+                                                          uint64_t nowMs,
+                                                          bool& inoutChanged,
+                                                          std::vector<RealtimeSegmentAction>& outActions,
+                                                          std::string* outPrependedLead,
+                                                          uint64_t* outPrependedAnchorSegId,
+                                                          size_t* outMatchedSpanIdx) {
+    if (outPrependedLead) outPrependedLead->clear();
+    if (outPrependedAnchorSegId) *outPrependedAnchorSegId = 0;
+    if (outMatchedSpanIdx) *outMatchedSpanIdx = 0;
+    if (openTurnCommittedSpans_.empty()) return sliceOpenTurnUncommitted(fullWithMerged);
+    const size_t cut = openTurnCommittedPrefix_.size();
+    if (cut > 0 && fullWithMerged.size() >= cut &&
+        fullWithMerged.compare(0, cut, openTurnCommittedPrefix_) == 0 &&
+        isCleanCommittedPrefixCutBoundary(fullWithMerged, cut)) {
+        std::string tail = (cut < fullWithMerged.size()) ? trimAscii(fullWithMerged.substr(cut)) : std::string{};
+        if (!tail.empty() && openTurnCommittedSpans_.back().nextHeadHint.empty()) {
+            openTurnCommittedSpans_.back().nextHeadHint = tail;
         }
-    } else if (streamingPartial && !raw.empty() && raw.front() == '<' && raw.size() < 7) {
-        const std::string lowHead = toLowerAscii(raw);
-        for (const char* tag : { "<text", "<ctx>", "<scene>", "<draft>" }) {
-            if (std::strncmp(tag, lowHead.c_str(), lowHead.size()) == 0) return {};
-        }
+        return tail;
     }
-    if (raw.size() >= 7 && asciiStartsWithIgnoreCase(raw.substr(raw.size() - 7), "</text>")) {
-        raw = trimAscii(raw.substr(0, raw.size() - 7));
-    } else if (streamingPartial && !raw.empty()) {
-        static constexpr const char* kCloseTag = "</text>";
-        for (size_t k = std::min<size_t>(6, raw.size()); k >= 1; --k) {
-            if (std::strncmp(kCloseTag, toLowerAscii(raw.substr(raw.size() - k)).c_str(), k) == 0) {
-                raw = trimAscii(raw.substr(0, raw.size() - k));
+
+    size_t curByte = 0, startSpanIdx = 0;
+    const std::string fullNorm = normalizeCaptionCompareKey(fullWithMerged);
+    for (size_t k = 0; k < openTurnCommittedSpans_.size(); ++k) {
+        const auto& spk = openTurnCommittedSpans_[k];
+        if (spk.normCps < 5u) continue;
+        size_t spanStartCps = static_cast<size_t>(-1);
+        for (size_t hc : { size_t{ 8u }, size_t{ 6u }, size_t{ 5u } }) {
+            size_t headBytes = 0, headSeen = 0;
+            while (headBytes < spk.asrNormKey.size() && headSeen < hc) { decodeUtf8Codepoint(spk.asrNormKey, headBytes); ++headSeen; }
+            if (headSeen < std::min<size_t>(hc, spk.normCps)) continue;
+            const std::string headNeedle = spk.asrNormKey.substr(0, headBytes);
+            const size_t hit = !headNeedle.empty() ? fullNorm.find(headNeedle) : std::string::npos;
+            if (hit != std::string::npos) {
+                spanStartCps = (hit > 0) ? countUtf8Codepoints(fullNorm.substr(0, hit)) : 0u;
                 break;
             }
         }
+        if (spanStartCps == static_cast<size_t>(-1) && !spk.tailAnchor.empty() &&
+            countUtf8Codepoints(spk.tailAnchor) >= 6u) {
+            const size_t tHit = fullNorm.find(spk.tailAnchor);
+            if (tHit != std::string::npos) {
+                const size_t endCps = countUtf8Codepoints(fullNorm.substr(0, tHit + spk.tailAnchor.size()));
+                spanStartCps = (endCps > spk.normCps + 3u) ? (endCps - spk.normCps) : 0u;
+            }
+        }
+        if (spanStartCps != static_cast<size_t>(-1)) {
+            startSpanIdx = k;
+            if (outMatchedSpanIdx) *outMatchedSpanIdx = k;
+            if (spanStartCps >= 6u) {
+                curByte = findUncommittedTurnTailByteOffset(fullWithMerged, spanStartCps);
+                if (outPrependedLead && curByte > 0) *outPrependedLead = trimAscii(fullWithMerged.substr(0, curByte));
+                if (outPrependedAnchorSegId) *outPrependedAnchorSegId = spk.segId;
+            }
+            break;
+        }
     }
-    if (isSameLanguageCaptionSentinel(raw)) return {};
-    raw = sanitizeCaptionTranscript(std::move(raw), streamingPartial, /*isTranslation=*/true);
-    if (asciiStartsWithIgnoreCase(raw, "t:")) raw = trimAscii(raw.substr(2));
-    else if (asciiStartsWithIgnoreCase(raw, "translation:")) raw = trimAscii(raw.substr(12));
-    if (raw.size() >= 2 &&
-        ((raw.front() == '"' && raw.back() == '"') || (raw.front() == '\'' && raw.back() == '\''))) {
-        raw = trimAscii(raw.substr(1, raw.size() - 2));
+
+    for (size_t j = startSpanIdx; j < openTurnCommittedSpans_.size(); ++j) {
+        while (curByte < fullWithMerged.size() && static_cast<unsigned char>(fullWithMerged[curByte]) <= 0x20u) ++curByte;
+        if (curByte >= fullWithMerged.size()) break;
+        auto& sp = openTurnCommittedSpans_[j];
+        if (!sp.asrSlice.empty() && fullWithMerged.size() >= curByte + sp.asrSlice.size() &&
+            fullWithMerged.compare(curByte, sp.asrSlice.size(), sp.asrSlice) == 0 &&
+            isCleanCommittedPrefixCutBoundary(fullWithMerged, curByte + sp.asrSlice.size())) {
+            curByte += sp.asrSlice.size();
+            while (curByte < fullWithMerged.size() && static_cast<unsigned char>(fullWithMerged[curByte]) <= 0x20u) ++curByte;
+            continue;
+        }
+        const std::string rem = fullWithMerged.substr(curByte);
+        std::string nextHint = (j + 1u < openTurnCommittedSpans_.size())
+            ? (!openTurnCommittedSpans_[j + 1u].asrSlice.empty() ? openTurnCommittedSpans_[j + 1u].asrSlice : sp.nextHeadHint)
+            : ((openTurnSegIds_.size() == 1u && !segmentOriginal(openTurnSegIds_[0]).empty())
+                   ? segmentOriginal(openTurnSegIds_[0]) : sp.nextHeadHint);
+
+        const size_t relCut = findUncommittedTurnTailByteOffset(rem, sp.normCps, sp.tailAnchor, nextHint);
+        const std::string newSlice = trimAscii(rem.substr(0, relCut));
+        const std::string newNorm = normalizeCaptionCompareKey(newSlice);
+        const size_t newNormCps = countUtf8Codepoints(newNorm);
+        const bool unrelated = isUnrelatedTurnRewrite(sp.asrSlice, newSlice);
+        CaptionSegment* cSeg = findById(sp.segId);
+        const bool wouldSwallowLiveTail = (j + 1u == openTurnCommittedSpans_.size() && !openTurnSegIds_.empty() &&
+                                           relCut >= rem.size() && newNormCps <= sp.normCps);
+        const bool validRepair = !newNorm.empty() && newNorm != sp.asrNormKey && !wouldSwallowLiveTail &&
+                                 !unrelated && newNormCps <= sp.normCps + std::max<size_t>(10u, sp.normCps / 3u);
+        if (validRepair) {
+            if (cSeg && cSeg->original != newSlice) { cSeg->original = newSlice; cSeg->updatedAtMs = nowMs; inoutChanged = true; }
+            sp.asrSlice = newSlice;
+            sp.asrNormKey = newNorm;
+            sp.normCps = newNormCps;
+            sp.tailAnchor = buildCommittedTurnAnchor({ { newSlice, {} } });
+        }
+        if (!unrelated) curByte = std::min(fullWithMerged.size(), curByte + relCut);
     }
-    if (isSameLanguageCaptionSentinel(raw)) return {};
-    return raw;
+
+    commitOpenTurnPrefixBytes(fullWithMerged, curByte);
+    std::string tail = (curByte < fullWithMerged.size()) ? trimAscii(fullWithMerged.substr(curByte)) : std::string{};
+    if (!tail.empty() && !openTurnCommittedSpans_.empty()) openTurnCommittedSpans_.back().nextHeadHint = tail;
+    return tail;
 }
 
 } // namespace hoverdict

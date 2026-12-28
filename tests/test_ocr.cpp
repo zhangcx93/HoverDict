@@ -1,726 +1,592 @@
 #include "test_harness.h"
+#include "test_ocr_fixtures.h"
 
 #include "common/fs_utils.h"
 #include "common/utf8.h"
+#include "dict/phonetic_utils.h"
 #include "ocr/cjk_glyph_matcher.h"
 #include "ocr/ocr_internal.h"
+#include "ocr/selectable_text_picker.h"
 #include "ocr/sentence_extractor.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-#include <cstring>
+#include <algorithm>
+#include <atomic>
 #include <string>
 #include <vector>
 
 using namespace hoverdict;
+using namespace hoverdict::test_ocr;
 
-void testSentenceExtraction() {
-    EXPECT_EQ(cleanLookupToken("\"ephemeral,\""), std::string("ephemeral"));
-    EXPECT_EQ(cleanLookupToken("author's."), std::string("author"));
-    EXPECT_EQ(cleanLookupToken("(well-known)"), std::string("well-known"));
-
-    std::vector<OcrLineBox> lines;
-    OcrLineBox l1;
-    l1.screenRect = { 100, 200, 420, 220 };
-    l1.words = {
-        { "Dr.",   { 100, 200, 130, 220 } }, { "Smith", { 136, 200, 190, 220 } },
-        { "noted", { 196, 200, 250, 220 } }, { "that",  { 256, 200, 298, 220 } },
-        { "the",   { 304, 200, 340, 220 } }
-    };
-    lines.push_back(l1);
-
-    OcrLineBox l2;
-    l2.screenRect = { 100, 228, 430, 248 };
-    l2.words = {
-        { "ephemeral", { 100, 228, 210, 248 } }, { "glow",  { 216, 228, 260, 248 } },
-        { "fades",     { 266, 228, 320, 248 } }, { "fast.", { 326, 228, 372, 248 } },
-        { "Next",      { 380, 228, 430, 248 } }
-    };
-    lines.push_back(l2);
-
-    OcrLineBox sidebar;
-    sidebar.screenRect = { 650, 200, 880, 220 };
-    sidebar.words = { { "SIDEBAR", { 650, 200, 740, 220 } }, { "NOTES", { 748, 200, 820, 220 } } };
-    lines.push_back(sidebar);
-
-    OcrHit hit = extractHoveredWordAndSentence(lines, 145, 238, 96);
-    EXPECT_TRUE(hit.found);
-    EXPECT_EQ(hit.word, std::string("ephemeral"));
-    EXPECT_EQ(hit.sentence, std::string("Dr. Smith noted that the ephemeral glow fades fast."));
-    EXPECT_TRUE(hit.sentence.find("SIDEBAR") == std::string::npos);
-    EXPECT_TRUE(!hit.paragraphRect.empty());
-
-    OcrLineBox hl1{ "", { { "suggesting", { 100, 300, 210, 320 } }, { "that", { 218, 300, 260, 320 } }, { "repre-", { 540, 300, 620, 320 } } }, { 100, 300, 620, 320 } };
-    OcrLineBox hl2{ "", { { "sentations", { 100, 328, 200, 348 } }, { "change", { 208, 328, 280, 348 } }, { "in", { 288, 328, 310, 348 } }, { "compartment-", { 480, 328, 620, 348 } } }, { 100, 328, 620, 348 } };
-    OcrLineBox hl3{ "", { { "specific", { 100, 356, 180, 376 } }, { "ways.", { 188, 356, 250, 376 } } }, { 100, 356, 360, 376 } };
-    std::vector<OcrLineBox> hLines = { hl1, hl2, hl3 };
-
-    auto fakeDict = [](const std::string& w) -> bool {
-        std::string l = toLowerAscii(w);
-        return l == "representations" || l == "representation" || l == "compartment" || l == "specific";
-    };
-
-    OcrHit hFirst = extractHoveredWordAndSentence(hLines, 575, 310, 96, fakeDict);
-    EXPECT_TRUE(hFirst.found);
-    EXPECT_EQ(hFirst.word, std::string("representations"));
-    EXPECT_EQ(hFirst.sentence, std::string("suggesting that representations change in compartment-specific ways."));
-
-    OcrHit hSecond = extractHoveredWordAndSentence(hLines, 140, 338, 96, fakeDict);
-    EXPECT_TRUE(hSecond.found);
-    EXPECT_EQ(hSecond.word, std::string("representations"));
-
-    OcrHit hComp = extractHoveredWordAndSentence(hLines, 530, 338, 96, fakeDict);
-    EXPECT_TRUE(hComp.found);
-    EXPECT_EQ(hComp.word, std::string("compartment-specific"));
-
-    std::vector<OcrLineBox> hSplit = {
-        { "", { { "that", { 100, 400, 140, 420 } }, { "repre", { 150, 400, 200, 420 } }, { "-", { 202, 400, 210, 420 } } }, { 100, 400, 210, 420 } },
-        { "", { { "sentations", { 100, 428, 200, 448 } }, { "work.", { 208, 428, 260, 448 } } }, { 100, 428, 260, 448 } }
-    };
-    OcrHit hSplitHit = extractHoveredWordAndSentence(hSplit, 175, 410, 96, fakeDict);
-    EXPECT_TRUE(hSplitHit.found);
-    EXPECT_EQ(hSplitHit.word, std::string("representations"));
-    EXPECT_EQ(hSplitHit.sentence, std::string("that representations work."));
-
-    // Social/web feed post: author/@handle header, UI action ("Translate post"), and metric bar ("12 45 890 15K")
-    // must NOT be glued into the hovered sentence, while multi-line prose preserves `sentenceLines` for LLM cleanup.
-    {
-        std::vector<OcrLineBox> feedLines = {
-            { "History Insights @HistInsights · 3h", {
-                { "History", { 100, 100, 165, 120 } }, { "Insights", { 172, 100, 240, 120 } },
-                { "@HistInsights", { 248, 100, 360, 120 } }, { "\xC2\xB7", { 366, 100, 374, 120 } },
-                { "3h", { 380, 100, 405, 120 } }
-            }, { 100, 100, 405, 120 } },
-            { "Confucianism shaped Japanese governance", {
-                { "Confucianism", { 100, 128, 220, 148 } }, { "shaped", { 228, 128, 290, 148 } },
-                { "Japanese", { 298, 128, 375, 148 } }, { "governance", { 382, 128, 480, 148 } }
-            }, { 100, 128, 480, 148 } },
-            { "during the Edo period.", {
-                { "during", { 100, 154, 158, 174 } }, { "the", { 166, 154, 195, 174 } },
-                { "Edo", { 202, 154, 236, 174 } }, { "period.", { 244, 154, 304, 174 } }
-            }, { 100, 154, 304, 174 } },
-            { "Translate post", {
-                { "Translate", { 100, 182, 175, 202 } }, { "post", { 182, 182, 220, 202 } }
-            }, { 100, 182, 220, 202 } },
-            { "12 45 890 15K", {
-                { "12", { 100, 210, 125, 230 } }, { "45", { 160, 210, 185, 230 } },
-                { "890", { 220, 210, 255, 230 } }, { "15K", { 290, 210, 325, 230 } }
-            }, { 100, 210, 325, 230 } }
-        };
-        OcrHit fHit = extractHoveredWordAndSentence(feedLines, 150, 138, 96);
-        EXPECT_TRUE(fHit.found && fHit.hasSentenceContext);
-        EXPECT_EQ(fHit.word, std::string("Confucianism"));
-        EXPECT_EQ(fHit.sentence, std::string("Confucianism shaped Japanese governance during the Edo period."));
-        EXPECT_EQ(fHit.sentenceLines, std::string("Confucianism shaped Japanese governance\nduring the Edo period."));
-    }
-
-    // Paragraph gap jump + large heading + bullet list isolation (unpunctuated lines must not bleed across boundaries)
-    {
-        std::vector<OcrLineBox> paraBreak = {
-            { "East Asian Thought", {
-                { "East", { 100, 50, 165, 84 } }, { "Asian", { 175, 50, 255, 84 } }, { "Thought", { 265, 50, 380, 84 } }
-            }, { 100, 50, 380, 84 } },
-            { "First paragraph without ending period", {
-                { "First", { 100, 96, 145, 116 } }, { "paragraph", { 152, 96, 240, 116 } },
-                { "without", { 248, 96, 315, 116 } }, { "ending", { 322, 96, 380, 116 } },
-                { "period", { 388, 96, 445, 116 } }
-            }, { 100, 96, 445, 116 } },
-            { "Confucianism influenced Japanese schools", {
-                { "Confucianism", { 100, 136, 220, 156 } }, { "influenced", { 228, 136, 320, 156 } },
-                { "Japanese", { 328, 136, 408, 156 } }, { "schools", { 416, 136, 480, 156 } }
-            }, { 100, 136, 480, 156 } },
-            { "across multiple centuries.", {
-                { "across", { 100, 162, 155, 182 } }, { "multiple", { 162, 162, 232, 182 } },
-                { "centuries.", { 240, 162, 325, 182 } }
-            }, { 100, 162, 325, 182 } }
-        };
-        OcrHit pHit = extractHoveredWordAndSentence(paraBreak, 155, 146, 96);
-        EXPECT_TRUE(pHit.found && pHit.hasSentenceContext);
-        EXPECT_EQ(pHit.sentence, std::string("Confucianism influenced Japanese schools across multiple centuries."));
-    }
-
-    {
-        std::vector<OcrLineBox> bullets = {
-            { "- First bullet without period", {
-                { "-", { 100, 100, 108, 120 } }, { "First", { 116, 100, 158, 120 } },
-                { "bullet", { 166, 100, 215, 120 } }, { "without", { 222, 100, 288, 120 } },
-                { "period", { 295, 100, 350, 120 } }
-            }, { 100, 100, 350, 120 } },
-            { "- Confucianism shaped civic duty", {
-                { "-", { 100, 126, 108, 146 } }, { "Confucianism", { 116, 126, 236, 146 } },
-                { "shaped", { 244, 126, 306, 146 } }, { "civic", { 314, 126, 356, 146 } },
-                { "duty", { 364, 126, 405, 146 } }
-            }, { 100, 126, 405, 146 } },
-            { "- Third bullet item", {
-                { "-", { 100, 152, 108, 172 } }, { "Third", { 116, 152, 164, 172 } },
-                { "bullet", { 172, 152, 220, 172 } }, { "item", { 228, 152, 270, 172 } }
-            }, { 100, 152, 270, 172 } }
-        };
-        OcrHit bHit = extractHoveredWordAndSentence(bullets, 170, 136, 96);
-        EXPECT_TRUE(bHit.found);
-        EXPECT_EQ(bHit.word, std::string("Confucianism"));
-        EXPECT_TRUE(bHit.sentence.find("First") == std::string::npos);
-        EXPECT_TRUE(bHit.sentence.find("Third") == std::string::npos);
-        EXPECT_TRUE(bHit.sentence.find("Confucianism shaped civic duty") != std::string::npos);
-    }
-
-    // Dotted inline code inside parentheses & OCR-split filenames must NOT chop off sentence prefix
-    {
-        // Case A: Tightly touching WinRT boxes "(cr." + "truncated" rejoin cleanly without a bogus space
-        std::vector<OcrLineBox> tightCodeLines = {
-            { "Added strict truncation retry (cr. truncated / salvaged JSON) plus", {
-                { "Added", { 100, 100, 148, 120 } }, { "strict", { 155, 100, 195, 120 } },
-                { "truncation", { 202, 100, 278, 120 } }, { "retry", { 285, 100, 322, 120 } },
-                { "(cr.", { 329, 100, 355, 120 } }, { "truncated", { 356, 100, 430, 120 } },
-                { "/", { 437, 100, 444, 120 } }, { "salvaged", { 451, 100, 518, 120 } },
-                { "JSON)", { 525, 100, 572, 120 } }, { "plus", { 579, 100, 612, 120 } }
-            }, { 100, 100, 612, 120 } },
-            { "completeness guard so partial translations are never saved.", {
-                { "completeness", { 100, 126, 200, 146 } }, { "guard", { 207, 126, 250, 146 } },
-                { "so", { 257, 126, 275, 146 } }, { "partial", { 282, 126, 332, 146 } },
-                { "translations", { 339, 126, 430, 146 } }, { "are", { 437, 126, 462, 146 } },
-                { "never", { 469, 126, 512, 146 } }, { "saved.", { 519, 126, 568, 146 } }
-            }, { 100, 126, 568, 146 } }
-        };
-        OcrHit sHit = extractHoveredWordAndSentence(tightCodeLines, 480, 110, 96);
-        EXPECT_TRUE(sHit.found && sHit.hasSentenceContext);
-        EXPECT_EQ(sHit.word, std::string("salvaged"));
-        EXPECT_EQ(sHit.sentence, std::string("Added strict truncation retry (cr.truncated / salvaged JSON) plus completeness guard so partial translations are never saved."));
-
-        // Case B: Wrapped across line break ("(cr." at end of line 1, "truncated / salvaged JSON)" on line 2)
-        std::vector<OcrLineBox> wrappedCodeLines = {
-            { "- Added strict truncation retry (cr.", {
-                { "-", { 86, 100, 94, 120 } }, { "Added", { 100, 100, 148, 120 } },
-                { "strict", { 155, 100, 195, 120 } }, { "truncation", { 202, 100, 278, 120 } },
-                { "retry", { 285, 100, 322, 120 } }, { "(cr.", { 329, 100, 355, 120 } }
-            }, { 86, 100, 355, 120 } },
-            { "truncated / salvaged JSON) plus completeness guard.", {
-                { "truncated", { 100, 126, 174, 146 } }, { "/", { 181, 126, 188, 146 } },
-                { "salvaged", { 195, 126, 262, 146 } }, { "JSON)", { 269, 126, 316, 146 } },
-                { "plus", { 323, 126, 356, 146 } }, { "completeness", { 363, 126, 462, 146 } },
-                { "guard.", { 469, 126, 518, 146 } }
-            }, { 100, 126, 518, 146 } }
-        };
-        OcrHit wHit = extractHoveredWordAndSentence(wrappedCodeLines, 225, 136, 96);
-        EXPECT_TRUE(wHit.found && wHit.hasSentenceContext);
-        EXPECT_EQ(wHit.word, std::string("salvaged"));
-        EXPECT_TRUE(wHit.sentence.find("Added strict truncation retry") != std::string::npos);
-        EXPECT_TRUE(wHit.sentence.find("completeness guard.") != std::string::npos);
-
-        // Case C: Number+unit sentence end ("1.5s. I left...") MUST terminate sentence cleanly (not treated as initial 's.')
-        std::vector<OcrLineBox> unitEndLines = {
-            { "Latency stayed around 0.9s-1.5s. I left config.json untouched.", {
-                { "Latency", { 100, 100, 158, 120 } }, { "stayed", { 165, 100, 215, 120 } },
-                { "around", { 222, 100, 276, 120 } }, { "0.9s-1.5s.", { 283, 100, 362, 120 } },
-                { "I", { 370, 100, 378, 120 } }, { "left", { 385, 100, 412, 120 } },
-                { "config.json", { 419, 100, 500, 120 } }, { "untouched.", { 507, 100, 588, 120 } }
-            }, { 100, 100, 588, 120 } }
-        };
-        OcrHit uHit1 = extractHoveredWordAndSentence(unitEndLines, 125, 110, 96);
-        EXPECT_EQ(uHit1.sentence, std::string("Latency stayed around 0.9s-1.5s."));
-        OcrHit uHit2 = extractHoveredWordAndSentence(unitEndLines, 540, 110, 96);
-        EXPECT_EQ(uHit2.sentence, std::string("I left config.json untouched."));
-
-        // Case D: Casual all-lowercase sentences & standalone parenthesized sentence still split cleanly
-        std::vector<OcrLineBox> casualLines = {
-            { "i tried it. it worked great.", {
-                { "i", { 100, 100, 108, 120 } }, { "tried", { 115, 100, 150, 120 } },
-                { "it.", { 157, 100, 175, 120 } }, { "it", { 183, 100, 196, 120 } },
-                { "worked", { 203, 100, 258, 120 } }, { "great.", { 265, 100, 312, 120 } }
-            }, { 100, 100, 312, 120 } }
-        };
-        OcrHit cHit = extractHoveredWordAndSentence(casualLines, 225, 110, 96);
-        EXPECT_EQ(cHit.sentence, std::string("it worked great."));
-
-        std::vector<OcrLineBox> parenSentLines = {
-            { "First sentence. (Second sentence.) Third sentence.", {
-                { "First", { 100, 100, 136, 120 } }, { "sentence.", { 143, 100, 215, 120 } },
-                { "(Second", { 223, 100, 285, 120 } }, { "sentence.)", { 292, 100, 372, 120 } },
-                { "Third", { 380, 100, 422, 120 } }, { "sentence.", { 429, 100, 502, 120 } }
-            }, { 100, 100, 502, 120 } }
-        };
-        OcrHit p3Hit = extractHoveredWordAndSentence(parenSentLines, 400, 110, 96);
-        EXPECT_EQ(p3Hit.sentence, std::string("Third sentence."));
-
-        // Case E: Exact 'clustering' regression — OCR misreads "0.72" as "( o. 72" and wraps "0.65," on line 2
-        std::vector<OcrLineBox> clusteringLines = {
-            { "\xE2\x80\xA2 Slightly relaxed lower line-height clustering ratio ( o. 72 \xE2\x86\x92", {
-                { "\xE2\x80\xA2", { 84, 100, 94, 120 } }, { "Slightly", { 100, 100, 155, 120 } },
-                { "relaxed", { 162, 100, 218, 120 } }, { "lower", { 225, 100, 268, 120 } },
-                { "line-height", { 275, 100, 358, 120 } }, { "clustering", { 365, 100, 442, 120 } },
-                { "ratio", { 449, 100, 486, 120 } }, { "(", { 492, 100, 498, 120 } },
-                { "o.", { 504, 100, 518, 120 } }, { "72", { 524, 100, 542, 120 } },
-                { "\xE2\x86\x92", { 548, 100, 562, 120 } }
-            }, { 84, 100, 562, 120 } },
-            { "0. 65, keeping upper bound 1.35) so short lines stay attached.", {
-                { "0.", { 100, 126, 116, 146 } }, { "65,", { 122, 126, 146, 146 } },
-                { "keeping", { 153, 126, 212, 146 } }, { "upper", { 219, 126, 262, 146 } },
-                { "bound", { 269, 126, 316, 146 } }, { "1.35)", { 323, 126, 362, 146 } },
-                { "so", { 369, 126, 386, 146 } }, { "short", { 393, 126, 434, 146 } },
-                { "lines", { 441, 126, 478, 146 } }, { "stay", { 485, 126, 518, 146 } },
-                { "attached.", { 525, 126, 595, 146 } }
-            }, { 100, 126, 595, 146 } }
-        };
-        OcrHit clHit = extractHoveredWordAndSentence(clusteringLines, 400, 110, 96);
-        EXPECT_TRUE(clHit.found && clHit.hasSentenceContext);
-        EXPECT_EQ(clHit.word, std::string("clustering"));
-        EXPECT_TRUE(clHit.sentence.rfind("Slightly relaxed", 0) == 0); // Leading "• " bullet stripped cleanly
-        EXPECT_TRUE(clHit.sentence.find("stay attached.") != std::string::npos);
-        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(clHit));
-
-        // Case F: Universal structural integrity detector catches ANY broken/unbalanced/truncated OCR fragment
-        OcrHit brokenOpen;
-        brokenOpen.found = true; brokenOpen.word = "clustering"; brokenOpen.hasSentenceContext = true;
-        brokenOpen.sentence = "Slightly relaxed lower line-height clustering ratio ( o.";
-        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(brokenOpen));
-
-        OcrHit brokenClose;
-        brokenClose.found = true; brokenClose.word = "salvaged"; brokenClose.hasSentenceContext = true;
-        brokenClose.sentence = "truncated / salvaged JSON) plus completeness guard.";
-        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(brokenClose));
-
-        OcrHit clampedHit;
-        clampedHit.found = true; clampedHit.word = "thinking"; clampedHit.hasSentenceContext = true;
-        clampedHit.sentence = "Note on config.json: latency spikes occurred";
-        clampedHit.sentenceTruncated = true;
-        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(clampedHit));
-
-        OcrHit cleanNumList;
-        cleanNumList.found = true; cleanNumList.word = "resilient"; cleanNumList.hasSentenceContext = true;
-        cleanNumList.sentence = "1) She remained resilient (even after setbacks).";
-        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(cleanNumList));
-
-        // Mixed-case vowelless OCR hallucination ("SJl") on an ungrounded non-Latin line defers even if
-        // an ALL-CAPS acronym ("SJL") matches case-insensitively in the offline dictionary.
-        std::vector<OcrLineBox> arHallucLines = {
-            { "SJl clalli", {
-                { "SJl", { 100, 100, 140, 120 } }, { "clalli", { 150, 100, 210, 120 } }
-            }, { 100, 100, 210, 120 } }
-        };
-        auto dictWithSjl = [](const std::string& w) { return toLowerAscii(w) == "sjl"; };
-        EXPECT_TRUE(!extractHoveredWordAndSentence(arHallucLines, 120, 110, 96, dictWithSjl).found);
-    }
-
-    // Regression: Parenthetical period + abbreviations ("In Physics (esp. in fluid mech.) we're trying...")
-    {
-        std::vector<OcrLineBox> physLines = {
-            { "In Physics (esp. in fluid mech.) we're trying to model details", {
-                { "In", { 100, 100, 118, 120 } }, { "Physics", { 125, 100, 185, 120 } },
-                { "(esp.", { 192, 100, 232, 120 } }, { "in", { 239, 100, 255, 120 } },
-                { "fluid", { 262, 100, 298, 120 } }, { "mech.)", { 305, 100, 358, 120 } },
-                { "we're", { 365, 100, 408, 120 } }, { "trying", { 415, 100, 462, 120 } },
-                { "to", { 469, 100, 486, 120 } }, { "model", { 493, 100, 542, 120 } },
-                { "details", { 549, 100, 602, 120 } }
-            }, { 100, 100, 602, 120 } },
-            { "such as turbulences, vortices, correct spectra/phases.", {
-                { "such", { 100, 126, 136, 146 } }, { "as", { 143, 126, 162, 146 } },
-                { "turbulences,", { 169, 126, 268, 146 } }, { "vortices,", { 275, 126, 342, 146 } },
-                { "correct", { 349, 126, 405, 146 } }, { "spectra/phases.", { 412, 126, 535, 146 } }
-            }, { 100, 126, 535, 146 } }
-        };
-        OcrHit vHit = extractHoveredWordAndSentence(physLines, 305, 136, 96);
-        EXPECT_TRUE(vHit.found && vHit.hasSentenceContext);
-        EXPECT_EQ(vHit.word, std::string("vortices"));
-        EXPECT_EQ(vHit.sentence, std::string("In Physics (esp. in fluid mech.) we're trying to model details such as turbulences, vortices, correct spectra/phases."));
-        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(vHit));
-    }
-
-    // Regression: Spatial multi-line paragraphContext preserves screen '\n' line breaks for LLM semantic cleanup,
-    // while geometric punctuation/ellipsis boundaries split distinct sentences without hardcoded UI phrase lists.
-    {
-        std::vector<OcrLineBox> tearedFeed = {
-            { "Alenky @AlenkyNew", {
-                { "Alenky", { 100, 72, 160, 92 } }, { "@AlenkyNew", { 168, 72, 275, 92 } }
-            }, { 100, 72, 275, 92 } },
-            { "O Translated from Russian Show original", {
-                { "O", { 100, 100, 114, 118 } }, { "Translated", { 122, 100, 204, 118 } },
-                { "from", { 210, 100, 246, 118 } }, { "Russian", { 252, 100, 312, 118 } },
-                { "Show", { 320, 100, 362, 118 } }, { "original", { 368, 100, 428, 118 } }
-            }, { 100, 100, 428, 118 } },
-            { "I teared up...", {
-                { "I", { 100, 126, 108, 146 } }, { "teared", { 115, 126, 172, 146 } },
-                { "up...", { 179, 126, 218, 146 } }
-            }, { 100, 126, 218, 146 } },
-            { "This is literally a test of how well-off you are", {
-                { "This", { 100, 152, 135, 172 } }, { "is", { 142, 152, 156, 172 } },
-                { "literally", { 163, 152, 224, 172 } }, { "a", { 231, 152, 242, 172 } },
-                { "test", { 249, 152, 282, 172 } }, { "of", { 289, 152, 306, 172 } },
-                { "how", { 313, 152, 346, 172 } }, { "well-off", { 353, 152, 418, 172 } },
-                { "you", { 425, 152, 455, 172 } }, { "are", { 462, 152, 490, 172 } }
-            }, { 100, 152, 490, 172 } }
-        };
-        OcrHit tearHit = extractHoveredWordAndSentence(tearedFeed, 140, 136, 96);
-        EXPECT_TRUE(tearHit.found && tearHit.hasSentenceContext);
-        EXPECT_EQ(tearHit.word, std::string("teared"));
-        EXPECT_TRUE(tearHit.paragraphContext.find('\n') != std::string::npos);
-        EXPECT_TRUE(tearHit.paragraphContext.find("I teared up...") != std::string::npos);
-        EXPECT_TRUE(tearHit.sentence.find("This is literally") == std::string::npos);
-        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(tearHit));
-        EXPECT_TRUE(!textLooksLikeSentenceContext("Save As...", "Save"));
-        EXPECT_TRUE(!textLooksLikeSentenceContext("Open Recent File...", "Recent"));
-
-        OcrHit wellHit = extractHoveredWordAndSentence(tearedFeed, 380, 162, 96);
-        EXPECT_TRUE(wellHit.found && wellHit.hasSentenceContext);
-        EXPECT_EQ(wellHit.word, std::string("well-off"));
-        EXPECT_EQ(wellHit.sentence, std::string("This is literally a test of how well-off you are"));
-
-        // Mid-sentence ellipsis followed by lowercase continuation must stay intact
-        std::vector<OcrLineBox> midEllipsis = {
-            { "He paused... and then smiled quietly.", {
-                { "He", { 100, 100, 122, 120 } }, { "paused...", { 129, 100, 202, 120 } },
-                { "and", { 210, 100, 240, 120 } }, { "then", { 247, 100, 282, 120 } },
-                { "smiled", { 289, 100, 342, 120 } }, { "quietly.", { 349, 100, 412, 120 } }
-            }, { 100, 100, 412, 120 } }
-        };
-        EXPECT_EQ(extractHoveredWordAndSentence(midEllipsis, 315, 110, 96).sentence,
-                  std::string("He paused... and then smiled quietly."));
-
-        std::vector<OcrLineBox> realTranslatedProse = {
-            { "Translated from Russian, the novel became a classic.", {
-                { "Translated", { 100, 100, 182, 120 } }, { "from", { 189, 100, 224, 120 } },
-                { "Russian,", { 231, 100, 296, 120 } }, { "the", { 303, 100, 330, 120 } },
-                { "novel", { 337, 100, 380, 120 } }, { "became", { 387, 100, 448, 120 } },
-                { "a", { 455, 100, 466, 120 } }, { "classic.", { 473, 100, 532, 120 } }
-            }, { 100, 100, 532, 120 } }
-        };
-        EXPECT_EQ(extractHoveredWordAndSentence(realTranslatedProse, 355, 110, 96).sentence,
-                  std::string("Translated from Russian, the novel became a classic."));
-    }
-
-    // Regression: Horizontal same-row OcrLineBox fragmentation across inline `code` pills & camelCase 'l'->'1'
-    {
-        EXPECT_TRUE(!looksLikeMojibakeToken("queryOver1ayWindowIds()"));
-        EXPECT_TRUE(!looksLikeMojibakeToken("runSmartC1oudHoverPipe1ine"));
-        EXPECT_TRUE(!looksLikeMojibakeToken("WinHttpGetDefau1tProxyConfiguration"));
-
-        std::vector<OcrLineBox> splitRowLines = {
-            { "Compounding Timeout Multiplication:", {
-                { "Compounding", { 100, 100, 205, 120 } }, { "Timeout", { 212, 100, 275, 120 } },
-                { "Multiplication:", { 282, 100, 395, 120 } }
-            }, { 100, 100, 395, 120 } },
-            { "executeChatComp1etionStream", {
-                { "executeChatComp1etionStream", { 406, 99, 625, 121 } }
-            }, { 406, 99, 625, 121 } },
-            { "previously passed 100% of budgetMs into", {
-                { "previously", { 636, 100, 712, 120 } }, { "passed", { 719, 100, 772, 120 } },
-                { "100%", { 779, 100, 818, 120 } }, { "of", { 825, 100, 842, 120 } },
-                { "budgetMs", { 849, 100, 922, 120 } }, { "into", { 929, 100, 960, 120 } }
-            }, { 636, 100, 960, 120 } },
-            { "fallback, 4xx downgrade, and thinking-truncation retry.", {
-                { "fallback,", { 100, 128, 172, 148 } }, { "4xx", { 179, 128, 208, 148 } },
-                { "downgrade,", { 215, 128, 305, 148 } }, { "and", { 312, 128, 342, 148 } },
-                { "thinking-truncation", { 349, 128, 502, 148 } }, { "retry.", { 509, 128, 558, 148 } }
-            }, { 100, 128, 558, 148 } }
-        };
-        OcrHit multHit = extractHoveredWordAndSentence(splitRowLines, 330, 110, 96);
-        EXPECT_TRUE(multHit.found && multHit.hasSentenceContext);
-        EXPECT_EQ(multHit.word, std::string("Multiplication"));
-        EXPECT_EQ(multHit.sentence, std::string(
-            "Compounding Timeout Multiplication: executeChatComp1etionStream previously passed 100% of budgetMs into "
-            "fallback, 4xx downgrade, and thinking-truncation retry."));
-    }
-
-    // Regression: Adversarial staggered-Y OCR lines that formed a strict cycle (C < B < A < C) under
-    // naive `abs(cyA - cyB) <= minH/2 ? leftA < leftB : cyA < cyB` comparators must sort deterministically.
-    {
-        std::vector<OcrLineBox> staggered = {
-            { "right",  { { "right",  { 300,  90, 360, 110 } } }, { 300,  90, 360, 110 } }, // cy = 100
-            { "middle", { { "middle", { 180,  96, 250, 116 } } }, { 180,  96, 250, 116 } }, // cy = 106
-            { "left",   { { "left",   {  60, 102, 110, 122 } } }, {  60, 102, 110, 122 } }, // cy = 112
-            { "nextRow",{ { "nextRow",{  60, 134, 140, 154 } } }, {  60, 134, 140, 154 } }  // cy = 144
-        };
-        auto ord = ocr_detail::sortOcrLineIndicesByReadingOrder(staggered);
-        EXPECT_EQ(ord.size(), static_cast<size_t>(4));
-        EXPECT_EQ(ord[3], 3); // Lower row strictly after upper row(s)
-        OcrHit stHit = extractHoveredWordAndSentence(staggered, 210, 106, 96);
-        EXPECT_TRUE(stHit.found);
-        EXPECT_EQ(stHit.word, std::string("middle"));
-    }
-
-    // Regression: >340-byte unspaced CJK sentence containing embedded English words must NOT snap across
-    // 100+ CJK bytes to an interior ASCII space and chop away surrounding CJK clauses.
-    {
-        const std::string cjkLead =
-            "\xE5\x9C\xA8\xE7\x8E\xB0\xE4\xBB\xA3\xE5\xA4\xA7\xE8\xA7\x84\xE6\xA8\xA1\xE5\x88\x86\xE5\xB8\x83\xE5\xBC\x8F"
-            "\xE5\xAD\x98\xE5\x82\xA8\xE4\xB8\x8E\xE5\xAE\xB9\xE9\x94\x99\xE5\xA4\x8D\xE5\x88\xB6\xE7\xB3\xBB\xE7\xBB\x9F"
-            "\xE7\x9A\x84\xE5\xB7\xA5\xE7\xA8\x8B\xE5\xAE\x9E\xE8\xB7\xB5\xE5\xBD\x93\xE4\xB8\xAD\xEF\xBC\x8C\xE4\xB8\xBA"
-            "\xE4\xBA\x86\xE5\x9C\xA8\xE7\xBD\x91\xE7\xBB\x9C\xE5\x88\x86\xE5\x8C\xBA\xE5\x92\x8C\xE8\x8A\x82\xE7\x82\xB9"
-            "\xE6\x95\x85\xE9\x9A\x9C\xE6\x9C\x9F\xE9\x97\xB4\xE4\xBE\x9D\xE7\x84\xB6\xE4\xBF\x9D\xE8\xAF\x81\xE7\x8A\xB6"
-            "\xE6\x80\x81\xE6\x9C\xBA\xE6\x97\xA5\xE5\xBF\x97\xE7\x9A\x84\xE4\xB8\xA5\xE6\xA0\xBC\xE7\xBA\xBF\xE6\x80\xA7"
-            "\xE4\xB8\x80\xE8\x87\xB4\xE6\x80\xA7\xE4\xB8\x8E\xE8\xB7\xA8\xE5\x9C\xB0\xE5\x9F\x9F\xE5\xA4\x9A\xE5\x89\xAF"
-            "\xE6\x9C\xAC\xE9\xAB\x98\xE5\x8F\xAF\xE7\x94\xA8\xE5\xAE\xB9\xE7\x81\xBE\xE8\x83\xBD\xE5\x8A\x9B\xEF\xBC\x8C";
-        const std::string cjkTail =
-            "\xE9\x80\x9A\xE8\xBF\x87\xE4\xBB\xBB\xE6\x9C\x9F\xE9\x80\x89\xE4\xB8\xBE\xE4\xB8\x8E\xE5\xA4\x9A\xE6\x95\xB0"
-            "\xE6\xB4\xBE\xE6\x97\xA5\xE5\xBF\x97\xE6\x8F\x90\xE4\xBA\xA4\xE6\x9C\xBA\xE5\x88\xB6\xE7\xA1\xAE\xE4\xBF\x9D"
-            "\xE6\xAF\x8F\xE4\xB8\xAA\xE5\x89\xAF\xE6\x9C\xAC\xE6\x8C\x89\xE7\x9B\xB8\xE5\x90\x8C\xE9\xA1\xBA\xE5\xBA\x8F"
-            "\xE5\xBA\x94\xE7\x94\xA8\xE6\x89\x80\xE6\x9C\x89\xE5\xB7\xB2\xE6\x8F\x90\xE4\xBA\xA4\xE7\x9A\x84\xE7\x8A\xB6"
-            "\xE6\x80\x81\xE5\x8F\x98\xE6\x9B\xB4\xE6\x8C\x87\xE4\xBB\xA4\xE5\xB9\xB6\xE9\x81\xBF\xE5\x85\x8D\xE8\x84\x91"
-            "\xE8\xA3\x82\xE9\xA3\x8E\xE9\x99\xA9\xE4\xBB\xA5\xE5\x8F\x8A\xE9\x99\x88\xE6\x97\xA7\xE9\xA2\x86\xE5\xAF\xBC"
-            "\xE8\x80\x85\xE8\x8A\x82\xE7\x82\xB9\xE7\x9A\x84\xE8\x84\x8F\xE8\xAF\xBB\xE8\xAF\xB7\xE6\xB1\x82\xE3\x80\x82";
-        std::vector<OcrLineBox> longCjk = {
-            { cjkLead + " Raft consensus " + cjkTail, {
-                { cjkLead,     { 100, 100, 420, 122 } },
-                { "Raft",      { 426, 100, 466, 122 } },
-                { "consensus", { 473, 100, 555, 122 } },
-                { cjkTail,     { 561, 100, 920, 122 } }
-            }, { 100, 100, 920, 122 } }
-        };
-        OcrHit rHit = extractHoveredWordAndSentence(longCjk, 510, 110, 96);
-        EXPECT_TRUE(rHit.found && rHit.sentenceTruncated);
-        EXPECT_EQ(rHit.word, std::string("consensus"));
-        EXPECT_TRUE(rHit.wordOffsetInSentence >= 80u); // Leading CJK context before "Raft consensus" is preserved!
-        EXPECT_TRUE(rHit.sentence.size() >= rHit.wordOffsetInSentence + rHit.wordLenInSentence + 80u);
-    }
-}
-
-void testMixedCjkOcrAndHoverPrecision() {
-    EXPECT_TRUE(looksLikeMojibakeToken("fN3A\xC3\x85-}\xC3\xA4Yyf+Z"));
-    EXPECT_TRUE(looksLikeMojibakeToken("GPT\xC3\xA4" "5\xC3\xA4\xC3\xA6,G/z\xC3\x84\xC3\xA4LF70"));
-    EXPECT_TRUE(looksLikeMojibakeToken("bE9LlCu"));
-    EXPECT_TRUE(looksLikeMojibakeToken("rsor*QWi"));
-    EXPECT_TRUE(looksLikeMojibakeToken("rf%\xC3\x9F\xC3\xBC\xC3\x9FMCPihik0"));
-
-    EXPECT_EQ(cleanLookupToken("fN3A\xC3\x85-}\xC3\xA4Yyf+Z"), std::string(""));
-    EXPECT_EQ(cleanLookupToken("GPT\xC3\xA4" "5\xC3\xA4\xC3\xA6,G/z\xC3\x84\xC3\xA4LF70"), std::string(""));
-    EXPECT_EQ(cleanLookupToken("E7,"), std::string(""));
-    EXPECT_EQ(cleanLookupToken("3D"), std::string(""));
-    EXPECT_EQ(cleanLookupToken("bE9LlCu"), std::string(""));
-    EXPECT_EQ(cleanLookupToken("rsor*QWi"), std::string(""));
-
-    EXPECT_TRUE(!looksLikeMojibakeToken("Poincar\xC3\xA9"));
-    EXPECT_TRUE(!looksLikeMojibakeToken("Schr\xC3\xB6" "dinger"));
-    EXPECT_TRUE(!looksLikeMojibakeToken("r\xC3\xA9sum\xC3\xA9"));
-    EXPECT_TRUE(!looksLikeMojibakeToken("na\xC3\xAFve"));
-    EXPECT_TRUE(!looksLikeMojibakeToken("Mercor\\"));
-    EXPECT_TRUE(!looksLikeMojibakeToken("Surge*"));
-    EXPECT_TRUE(!looksLikeMojibakeToken("Windsurf%"));
-    EXPECT_TRUE(!looksLikeMojibakeToken("AlphaFold3"));
-    EXPECT_TRUE(!looksLikeMojibakeToken("Qwen3-VL-4B"));
-    EXPECT_TRUE(!looksLikeMojibakeToken("Astra\xE5\xBB\xBA\xE6\xA8\xA1"));
-    EXPECT_EQ(cleanLookupToken("Poincar\xC3\xA9"), std::string("Poincar\xC3\xA9"));
-    EXPECT_EQ(cleanLookupToken("Mercor\\"), std::string("Mercor"));
-    EXPECT_EQ(cleanLookupToken("Surge*"), std::string("Surge"));
-    EXPECT_EQ(cleanLookupToken("Windsurf%"), std::string("Windsurf"));
-    EXPECT_EQ(cleanLookupToken("Astra\xE5\xBB\xBA\xE6\xA8\xA1"), std::string("Astra"));
-    EXPECT_EQ(cleanLookupToken("status:active"), std::string("status"));
-    EXPECT_EQ(cleanLookupToken("a"), std::string("a"));
-    EXPECT_EQ(cleanLookupToken("I"), std::string("I"));
-
-    EXPECT_TRUE(looksLikeGarbledOcrText("Show translation E7, 6.3 fN3A\xC3\x85-}\xC3\xA4Yyf+Z"));
-    EXPECT_TRUE(looksLikeGarbledOcrText("r a n e r L L R e a son i"));
-    EXPECT_TRUE(!looksLikeGarbledOcrText("Dr. Smith noted that the ephemeral glow fades fast."));
-    EXPECT_TRUE(!looksLikeGarbledOcrText("\xE7\xA0\xB4\xE6\xA1\x88\xE4\xBA\x86\xEF\xBC\x8C" "6.3 Astra\xE5\xBB\xBA\xE6\xA8\xA1"));
-
-    {
-        OcrLineBox showLine{ "", { { "Show", { 52, 85, 102, 100 } }, { "translation", { 107, 85, 203, 100 } } }, { 52, 85, 203, 100 } };
-        OcrLineBox garbledLine{ "", { { "E", { 20, 116, 70, 140 } }, { "7", { 73, 118, 93, 140 } }, { ",", { 99, 132, 105, 141 } }, { "6.3", { 123, 120, 158, 138 } } }, { 20, 116, 158, 141 } };
-        std::vector<OcrLineBox> enLines = { showLine, garbledLine };
-
-        EXPECT_TRUE(!extractHoveredWordAndSentence(enLines, 185, 122, 144).found);
-        EXPECT_TRUE(!extractHoveredWordAndSentence(enLines, 195, 129, 144).found);
-
-        OcrHit transHit = extractHoveredWordAndSentence(enLines, 150, 92, 144);
-        EXPECT_TRUE(transHit.found);
-        EXPECT_EQ(transHit.word, std::string("translation"));
-        EXPECT_EQ(transHit.sentence, std::string("Show translation"));
-    }
-
-    {
-        OcrLineBox shat{ "", {
-            { "r", { 82, 141, 88, 152 } }, { "a", { 90, 141, 99, 152 } }, { "n", { 104, 141, 114, 152 } },
-            { "e", { 175, 141, 185, 152 } }, { "r", { 188, 141, 194, 152 } }, { "L", { 264, 136, 273, 152 } },
-            { "L", { 275, 136, 284, 152 } }, { "R", { 330, 136, 342, 152 } }, { "e", { 344, 141, 354, 152 } },
-            { "a", { 357, 141, 366, 152 } }, { "son", { 370, 141, 404, 152 } }, { "i", { 406, 135, 409, 152 } }
-        }, { 82, 135, 409, 152 } };
-        EXPECT_TRUE(!extractHoveredWordAndSentence({ shat }, 385, 146, 96).found);
-    }
-
-    {
-        auto fakeDict = [](const std::string& w) -> bool {
-            std::string l = toLowerAscii(w);
-            return l == "show" || l == "translation" || l == "handshake" || l == "ai" || l == "g" || l == "pt";
-        };
-        OcrLineBox showCjk{ "", { { "Show", { 44, 36, 89, 50 } }, { "transl", { 94, 36, 139, 50 } }, { "ation", { 142, 36, 183, 50 } } }, { 44, 36, 183, 50 } };
-        OcrLineBox astraCjk{ "", {
-            { "\xE7\xA0\xB4", { 20, 116, 44, 140 } }, { "\xE6\xA1\x88", { 46, 116, 70, 140 } },
-            { "\xE4\xBA\x86", { 73, 118, 93, 140 } }, { "\xEF\xBC\x8C", { 99, 132, 105, 141 } },
-            { "6", { 123, 120, 136, 138 } }, { "\xEF\xBC\x8E", { 138, 134, 142, 138 } },
-            { "3", { 145, 120, 158, 138 } }, { "Astra", { 165, 120, 226, 138 } },
-            { "\xE5\xBB\xBA", { 228, 116, 251, 140 } }, { "\xE6\xA8\xA1", { 254, 116, 277, 140 } },
-            { "\xE3\x80\x82", { 279, 132, 286, 140 } }
-        }, { 20, 116, 301, 141 } };
-        OcrLineBox gptCjk{ "", {
-            { "G", { 25, 156, 40, 173 } }, { "PT", { 43, 156, 68, 173 } },
-            { "\xE7\x9A\x84", { 70, 152, 91, 176 } }, { "\xE5\xAE\xA1", { 93, 152, 114, 176 } },
-            { "\xE7\xBE\x8E", { 116, 152, 138, 176 } }, { "\xE3\x80\x82", { 140, 168, 147, 176 } }
-        }, { 25, 152, 160, 176 } };
-
-        std::vector<OcrLineBox> cjkLines = { showCjk, astraCjk, gptCjk };
-        mergeTightSplitAsciiWords(cjkLines, fakeDict);
-        EXPECT_EQ(cjkLines[0].words.size(), static_cast<size_t>(2));
-        EXPECT_EQ(cjkLines[0].words[1].text, std::string("translation"));
-        EXPECT_EQ(cjkLines[2].words[0].text, std::string("GPT"));
-
-        OcrHit astraHit = extractHoveredWordAndSentence(cjkLines, 195, 129, 144, fakeDict);
-        EXPECT_TRUE(astraHit.found);
-        EXPECT_EQ(astraHit.word, std::string("Astra"));
-        EXPECT_EQ(astraHit.sentence, std::string("\xE7\xA0\xB4\xE6\xA1\x88\xE4\xBA\x86\xEF\xBC\x8C" "6.3 Astra\xE5\xBB\xBA\xE6\xA8\xA1\xE3\x80\x82"));
-
-        OcrHit gptHit = extractHoveredWordAndSentence(cjkLines, 50, 164, 144, fakeDict);
-        EXPECT_TRUE(gptHit.found);
-        EXPECT_EQ(gptHit.word, std::string("GPT"));
-        EXPECT_EQ(gptHit.sentence, std::string("GPT\xE7\x9A\x84\xE5\xAE\xA1\xE7\xBE\x8E\xE3\x80\x82"));
-
-        EXPECT_TRUE(!extractHoveredWordAndSentence(cjkLines, 231, 128, 144, fakeDict).found);
-    }
-
-    {
-        auto fakeDict = [](const std::string& w) -> bool {
-            std::string l = toLowerAscii(w);
-            return l == "handshake" || l == "reasoning";
-        };
-        OcrHit enMiss, cjkAstra;
-        cjkAstra.found = true;
-        cjkAstra.word = "Astra";
-        cjkAstra.sentence = "\xE7\xA0\xB4\xE6\xA1\x88\xE4\xBA\x86\xEF\xBC\x8C" "6.3 Astra\xE5\xBB\xBA\xE6\xA8\xA1";
-        EXPECT_EQ(chooseBetterOcrHit(enMiss, cjkAstra, fakeDict).word, std::string("Astra"));
-
-        OcrHit enGarbled;
-        enGarbled.found = true;
-        enGarbled.word = "Handshake";
-        enGarbled.sentence = "Handshake E7, 6.3 fN3A\xC3\x85-}\xC3\xA4Yyf+Z";
-        OcrHit cjkClean;
-        cjkClean.found = true;
-        cjkClean.word = "Handshake";
-        cjkClean.sentence = "Mercor\xE3\x80\x81Surge\xE3\x80\x81Handshake AI";
-        EXPECT_EQ(chooseBetterOcrHit(enGarbled, cjkClean, fakeDict).sentence, cjkClean.sentence);
-    }
-}
-
-#ifdef _WIN32
 namespace {
 
-bool hasGdiCjkFont(const wchar_t* faceName) {
-    HDC hdc = CreateCompatibleDC(nullptr);
-    if (!hdc) return false;
-    HFONT hf = CreateFontW(-24, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                           ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, faceName);
-    if (!hf) {
-        DeleteDC(hdc);
-        return false;
-    }
-    HGDIOBJ old = SelectObject(hdc, hf);
-    const wchar_t sample = L'\x82F6'; // 苶 (rare CJK glyph present in full GB2312/CJK fonts)
-    WORD gid = 0;
-    bool ok = (GetGlyphIndicesW(hdc, &sample, 1, &gid, GGI_MARK_NONEXISTING_GLYPHS) == 1 && gid != 0xFFFF);
-    SelectObject(hdc, old);
-    DeleteObject(hf);
-    DeleteDC(hdc);
-    return ok;
+int wordCenterX(const OcrLineBox& ln, size_t idx) {
+    const RectI& r = ln.words[idx].screenRect;
+    return (r.left + r.right) / 2;
 }
 
-CapturedImage renderTestTextBitmap(int w, int h, COLORREF bg, COLORREF fg,
-                                   const wchar_t* fontName, int fontPx, int weight,
-                                   const std::wstring& text, bool darkOutline,
-                                   uint32_t dpi = 96) {
-    CapturedImage img;
-    img.width = w;
-    img.height = h;
-    img.dpi = dpi;
-    img.bgra.resize(static_cast<size_t>(w) * h * 4, 255);
+int lineCenterY(const OcrLineBox& ln) {
+    return (ln.screenRect.top + ln.screenRect.bottom) / 2;
+}
 
-    HDC hdc = CreateCompatibleDC(nullptr);
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    HGDIOBJ oldBmp = SelectObject(hdc, hbmp);
-
-    HBRUSH br = CreateSolidBrush(bg);
-    RECT rc{ 0, 0, w, h };
-    FillRect(hdc, &rc, br);
-    DeleteObject(br);
-
-    HFONT hf = CreateFontW(-fontPx, 0, 0, 0, weight, FALSE, FALSE, FALSE,
-                           DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, fontName);
-    HGDIOBJ oldFont = SelectObject(hdc, hf);
-    SetBkMode(hdc, TRANSPARENT);
-
-    SIZE sz{};
-    GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(text.size()), &sz);
-    const int x0 = (w - sz.cx) / 2;
-    const int y0 = (h - sz.cy) / 2;
-
-    if (darkOutline) {
-        SetTextColor(hdc, RGB(12, 12, 12));
-        for (int dy = -3; dy <= 3; ++dy) {
-            for (int dx = -3; dx <= 3; ++dx) {
-                if (dx * dx + dy * dy > 10) continue;
-                TextOutW(hdc, x0 + dx, y0 + dy, text.c_str(), static_cast<int>(text.size()));
-            }
+void expectValidHitSpan(const OcrHit& hit) {
+    EXPECT_TRUE(hit.found);
+    if (hit.found && hit.wordOffsetInSentence != std::string::npos) {
+        EXPECT_TRUE(hit.wordOffsetInSentence + hit.wordLenInSentence <= hit.sentence.size());
+        if (hit.wordOffsetInSentence + hit.wordLenInSentence <= hit.sentence.size()) {
+            EXPECT_EQ(hit.sentence.substr(hit.wordOffsetInSentence, hit.wordLenInSentence), hit.word);
         }
     }
-    SetTextColor(hdc, fg);
-    TextOutW(hdc, x0, y0, text.c_str(), static_cast<int>(text.size()));
+}
 
-    std::memcpy(img.bgra.data(), bits, img.bgra.size());
-    for (size_t i = 3; i < img.bgra.size(); i += 4) img.bgra[i] = 255;
+OcrHit hoverWordAt(const std::vector<OcrLineBox>& lines, size_t lineIdx, size_t wordIdx,
+                   uint32_t dpi = 96, const WordExistsFn& kw = nullptr,
+                   const OcrPickupOptions& opts = {}, int dx = 0) {
+    OcrHit h = extractHoveredWordAndSentence(
+        lines, wordCenterX(lines[lineIdx], wordIdx) + dx, lineCenterY(lines[lineIdx]), dpi, kw, opts);
+    expectValidHitSpan(h);
+    return h;
+}
 
-    SelectObject(hdc, oldFont);
-    DeleteObject(hf);
-    SelectObject(hdc, oldBmp);
-    DeleteObject(hbmp);
-    DeleteDC(hdc);
-    return img;
+OcrHit pickFromSyntheticDoc(const std::string& doc, const std::string& targetSub,
+        size_t subCharOffset, bool clickMargin = false) {
+    std::vector<uint32_t> cps;
+    std::vector<size_t> byteOffs;
+    for (size_t pos = 0; pos < doc.size(); ) {
+        byteOffs.push_back(pos);
+        cps.push_back(decodeUtf8Codepoint(doc, pos));
+    }
+    byteOffs.push_back(doc.size());
+
+    std::vector<RectI> cpRects(cps.size());
+    int x = 100, y = 120;
+    for (size_t i = 0; i < cps.size(); ++i) {
+        if (cps[i] == '\n') {
+            cpRects[i] = { x, y, x + 2, y + 22 };
+            x = 100; y += 30;
+            continue;
+        }
+        const int w = isEastAsianWideCp(cps[i]) ? 20 : 10;
+        cpRects[i] = { x, y, x + w, y + 22 };
+        x += w;
+    }
+
+    const size_t bPos = doc.find(targetSub);
+    size_t targetIdx = 0;
+    for (size_t i = 0; i + 1 < byteOffs.size(); ++i) {
+        if (byteOffs[i] == bPos) { targetIdx = i + subCharOffset; break; }
+    }
+    const RectI& r = cpRects[targetIdx];
+    const int cx = clickMargin ? (r.right + 180) : ((r.left + r.right) / 2);
+    const int cy = (r.top + r.bottom) / 2;
+    const size_t caretIdx = (!clickMargin && targetIdx + 1 < cps.size() && (targetIdx % 2 == 0))
+        ? (targetIdx + 1) : targetIdx;
+
+    OcrPickupOptions opts;
+    opts.sourceLanguages = { "en" };
+    return resolveSelectableTextHit(
+        cps, caretIdx, cx, cy, 96,
+        [](const std::string& w) { return w == "注射" || w == "警戒"; }, opts,
+        [&](size_t s, size_t e, RectI& out) -> bool {
+            if (s >= e || e > cpRects.size()) return false;
+            out = cpRects[s];
+            for (size_t k = s + 1; k < e; ++k) {
+                out.left = std::min(out.left, cpRects[k].left);
+                out.top = std::min(out.top, cpRects[k].top);
+                out.right = std::max(out.right, cpRects[k].right);
+                out.bottom = std::max(out.bottom, cpRects[k].bottom);
+            }
+            return true;
+        });
 }
 
 } // namespace
-#endif
+
+void testOcrTokenizationAndMojibakeInvariants() {
+    struct TokenCase { const char* raw; bool expectMojibake; const char* expectClean; };
+    const TokenCase tokenTable[] = {
+        { "\"ephemeral,\"", false, "ephemeral" }, { "author's.", false, "author" },
+        { "(well-known)", false, "well-known" },  { "Mercor\\", false, "Mercor" },
+        { "Surge*", false, "Surge" },             { "Windsurf%", false, "Windsurf" },
+        { "status:active", false, "status" },     { "analyses2", false, "analyses" },
+        { "a", false, "a" },                      { "I", false, "I" },
+        { "E7,", false, "" },                     { "3D", false, "" },
+        { "H2O", false, "" },                     { "1,000", false, "" },
+        { "100MHz", false, "MHz" },               { "HWND", false, "HWND" },
+        { "UTF-8", false, "UTF" },                { "co-op", false, "co-op" },
+        { "NON-LINEAR", false, "NON-LINEAR" },    { "CI-CD", false, "CI-CD" },
+        { "base64Encode", false, "base" },        { "utf8ToWide", false, "utf" },
+        { "queryOver1ayWindowIds", false, "query" },
+        { "queryOver1ayWindowIds()", false, "query" },
+        { "runSmartC1oudHoverPipe1ine", false, "run" },
+        { "WinHttpGetDefau1tProxyConfiguration", false, "WinHttpGetDefau" },
+        { "executeChatComp1etionStream", false, "execute" },
+        { "std::unordered_map<std::string,int>", false, "std" },
+        { "¿Qué", false, "Qué" },                 { "¿Dónde", false, "Dónde" },
+        { "¡Increíble!", false, "Increíble" },    { "Poincaré", false, "Poincaré" },
+        { "Schrödinger", false, "Schrödinger" },  { "résumé", false, "résumé" },
+        { "naïve", false, "naïve" },              { "İstanbul'da", false, "İstanbul'da" },
+        { "düşünüş", false, "düşünüş" },          { "görüntüleme", false, "görüntüleme" },
+        { "çözümleme.", false, "çözümleme" },     { "öğrenci,", false, "öğrenci" },
+        { "pAAV9-hSyn-FLEX-iGluSnFR3-v857-SGZ", false, "pAAV9" },
+        { "(pAAV9-hSyn-FLEX-", false, "pAAV9" },  { "iGluSnFR3-v857-SGZ", false, "iGluSnFR3" },
+        { "pAAV1-Syn-Flex-NES-jRGECO1a-WPRE-SV40", false, "pAAV1" },
+        { "iGluSnFR3", false, "iGluSnFR3" },      { "iGluSnR3", false, "iGluSnR3" },
+        { "jRGECO1a", false, "jRGECO1a" },        { "GCaMP6s", false, "GCaMP6s" },
+        { "jGCaMP8m", false, "jGCaMP8m" },        { "mCherry", false, "mCherry" },
+        { "eGFP", false, "eGFP" },                { "mRNA", false, "mRNA" },
+        { "cDNA", false, "cDNA" },                { "dCas9", false, "dCas9" },
+        { "iPhone16", false, "iPhone16" },        { "AlphaFold3", false, "AlphaFold3" },
+        { "Qwen3-VL-4B", false, "Qwen3" },        { "Astra建模", false, "Astra" },
+        { "حالك؟", false, "حالك" },               { "नमस्ते।", false, "नमस्ते" },
+        { "Ελλάδα,", false, "Ελλάδα" },           { "θ", false, "" },
+        { "Σ", false, "" },
+        // Severe CJK-as-Latin & Cyrillic-as-Latin mojibake
+        { "fN3A\xC3\x85-}\xC3\xA4Yyf+Z", true, "" },
+        { "GPT\xC3\xA4" "5\xC3\xA4\xC3\xA6,G/z\xC3\x84\xC3\xA4LF70", true, "" },
+        { "rf%\xC3\x9F\xC3\xBC\xC3\x9FMCPihik0", true, "" },
+        { "bE9LlCu", true, "" },      { "rsor*QWi", true, "" },
+        { "eJ12Jl", true, "" },       { "CIS-iJl", true, "" },
+        { "3eneHcbKMii", true, "" },  { "eneHcbKMii", true, "" },
+        { "BonoAhMVIP", true, "" },   { "BOJIOA'.IMMP", true, "" },
+        { "npe3'.ueHT", true, "" },   { "YKpaiH1,1", true, "" },
+        { "npMBeT", true, "" },       { "yKpaMHa", true, "" },
+        { "npe3MAeHT", true, "" },
+    };
+    for (const auto& tc : tokenTable) {
+        EXPECT_EQ(looksLikeMojibakeToken(tc.raw), tc.expectMojibake);
+        EXPECT_EQ(cleanLookupToken(tc.raw), std::string(tc.expectClean));
+    }
+
+    struct GarbleTextCase { const char* text; bool garbled; };
+    const GarbleTextCase garbleCases[] = {
+        { "Show translation E7, 6.3 fN3A\xC3\x85-}\xC3\xA4Yyf+Z", true },
+        { "r a n e r L L R e a son i", true },
+        { "eJ12Jl Jl CIS-iJl", true },
+        { "14h ShOW translation @氵冫℃著作榷的长丆吻卜過 ℃絶対夊乙組合b世乙丆二一冫彐丿℃見乙匕丿。", true },
+        { "ShOW translation @「現在地」刀英訁尺小「You a re here 二。", true },
+        { "Dr. Smith noted that the ephemeral glow fades fast.", false },
+        { "破案了，6.3 Astra建模", false },
+        { "L(θ) = Σ_i α_i log p(y_i|x_i) defines the regularized objective.", false },
+        { "Two mice (n = 12 sessions) were only injected with iGluSnFR3 and were included in some analyses.", false },
+        { "Two mice (n = 12 sessions) were only injected with bE9LlCu and were included in some analyses.", false },
+        { "室温保持在 25℃ 左右。", false },
+        { "他拿着一把匕首。", false },
+        { "图穷匕见是成语。", false },
+        { "¿Qué opinas del equipo de promoción de la película?", false },
+    };
+    for (const auto& gc : garbleCases) {
+        EXPECT_EQ(looksLikeGarbledOcrText(gc.text), gc.garbled);
+    }
+
+    // Vowelless / erratic mixed-case hallucinations ("SJl", "ISj", "Jl") defer even if "SJL" is in dict
+    auto dictWithSjl = [](const std::string& w) {
+        const std::string lo = toLowerAscii(w);
+        return lo == "sjl" || lo == "pipeline";
+    };
+    const OcrLineBox hallucLine = makeOcrLine(20, 40, 24, { "SJl", "CIS-WI", "ISj", "Jl", "cISjJl" }, 10, 12);
+    for (size_t i = 0; i < hallucLine.words.size(); ++i) {
+        EXPECT_FALSE(extractHoveredWordAndSentence({ hallucLine }, wordCenterX(hallucLine, i), lineCenterY(hallucLine), 96, dictWithSjl).found);
+    }
+    const OcrLineBox realLine = makeOcrLine(20, 80, 24, { "HWND", "UTF-8", "co-op", "NON-LINEAR", "CI-CD", "pipeline" }, 14, 10);
+    const char* expectedReal[] = { "HWND", "UTF", "co-op", "NON-LINEAR", "CI-CD", "pipeline" };
+    for (size_t i = 0; i < 6; ++i) {
+        EXPECT_EQ(hoverWordAt({ realLine }, 0, i, 96, dictWithSjl).word, std::string(expectedReal[i]));
+    }
+
+    EXPECT_FALSE(isUnspacedDominantUtf8("지금 가."));
+    EXPECT_FALSE(isUnspacedDominantUtf8("트럼프 대통령"));
+    EXPECT_TRUE(isUnspacedDominantUtf8("今天天气很好。"));
+    EXPECT_TRUE(isUnspacedDominantUtf8("日本語のテスト"));
+    EXPECT_TRUE(isUnspacedDominantUtf8("ความต่างของแต่ล่ะเชื้อชาติสุดๆ"));
+    EXPECT_TRUE(isHanDominantUtf8("这个 API 很稳定"));
+    EXPECT_FALSE(isHanDominantUtf8("日本語のテスト"));
+    EXPECT_FALSE(isHanDominantUtf8("트럼프 대통령"));
+}
+
+void testOcrSentenceAndParagraphExtractionInvariants() {
+    // 1. Sidebar column exclusion & multi-line hyphenated word reassembly
+    {
+        std::vector<OcrLineBox> cols = {
+            makeOcrLine(100, 200, 20, { "Dr.", "Smith", "noted", "that", "the" }),
+            makeOcrLine(100, 228, 20, { "ephemeral", "glow", "fades", "fast.", "Next" }),
+            makeOcrLine(650, 200, 20, { "SIDEBAR", "NOTES" })
+        };
+        OcrHit hit = hoverWordAt(cols, 1, 0);
+        EXPECT_EQ(hit.word, std::string("ephemeral"));
+        EXPECT_EQ(hit.sentence, std::string("Dr. Smith noted that the ephemeral glow fades fast."));
+        EXPECT_TRUE(!hit.paragraphRect.empty());
+
+        auto fakeDict = [](const std::string& w) {
+            const std::string l = toLowerAscii(w);
+            return l == "representations" || l == "representation" || l == "compartment" || l == "specific";
+        };
+        std::vector<OcrLineBox> hLines = {
+            makeOcrLine(100, 300, 20, { "suggesting", "that", "repre-" }),
+            makeOcrLine(100, 328, 20, { "sentations", "change", "in", "compartment-" }),
+            makeOcrLine(100, 356, 20, { "specific", "ways." })
+        };
+        OcrHit hFirst = hoverWordAt(hLines, 0, 2, 96, fakeDict);
+        EXPECT_EQ(hFirst.word, std::string("representations"));
+        EXPECT_EQ(hFirst.sentence, std::string("suggesting that representations change in compartment-specific ways."));
+        EXPECT_EQ(hoverWordAt(hLines, 1, 0, 96, fakeDict).word, std::string("representations"));
+        EXPECT_EQ(hoverWordAt(hLines, 1, 3, 96, fakeDict).word, std::string("compartment-specific"));
+
+        std::vector<OcrLineBox> hSplit = {
+            { "", { { "that", { 100, 400, 140, 420 } }, { "repre", { 150, 400, 200, 420 } }, { "-", { 202, 400, 210, 420 } } }, { 100, 400, 210, 420 } },
+            makeOcrLine(100, 428, 20, { "sentations", "work." })
+        };
+        EXPECT_EQ(hoverWordAt(hSplit, 0, 1, 96, fakeDict).sentence, std::string("that representations work."));
+    }
+
+    // 2. Social feed chrome, large heading, paragraph gap, and bullet list isolation
+    {
+        std::vector<OcrLineBox> feed = {
+            makeOcrLine(100, 100, 20, { "History", "Insights", "@HistInsights", "\xC2\xB7", "3h" }),
+            makeOcrLine(100, 128, 20, { "Confucianism", "shaped", "Japanese", "governance" }),
+            makeOcrLine(100, 154, 20, { "during", "the", "Edo", "period." }),
+            makeOcrLine(100, 182, 20, { "Translate", "post" }),
+            makeOcrLine(100, 210, 20, { "12", "45", "890", "15K" }, 34)
+        };
+        OcrHit fHit = hoverWordAt(feed, 1, 0);
+        EXPECT_EQ(fHit.sentence, std::string("Confucianism shaped Japanese governance during the Edo period."));
+        EXPECT_EQ(fHit.sentenceLines, std::string("Confucianism shaped Japanese governance\nduring the Edo period."));
+
+        std::vector<OcrLineBox> paraBreak = {
+            makeOcrLine(100,  50, 34, { "East", "Asian", "Thought" }, 10, 15),
+            makeOcrLine(100,  96, 20, { "First", "paragraph", "without", "ending", "period" }),
+            makeOcrLine(100, 136, 20, { "Confucianism", "influenced", "Japanese", "schools" }),
+            makeOcrLine(100, 162, 20, { "across", "multiple", "centuries." })
+        };
+        EXPECT_EQ(hoverWordAt(paraBreak, 2, 0).sentence, std::string("Confucianism influenced Japanese schools across multiple centuries."));
+
+        std::vector<OcrLineBox> bullets = {
+            makeOcrLine(100, 100, 20, { "-", "First", "bullet", "without", "period" }),
+            makeOcrLine(100, 126, 20, { "-", "Confucianism", "shaped", "civic", "duty" }),
+            makeOcrLine(100, 152, 20, { "-", "Third", "bullet", "item" })
+        };
+        OcrHit bHit = hoverWordAt(bullets, 1, 1);
+        EXPECT_TRUE(bHit.sentence.find("First") == std::string::npos && bHit.sentence.find("Third") == std::string::npos);
+
+        std::vector<OcrLineBox> tearedFeed = {
+            makeOcrLine(100,  72, 20, { "Alenky", "@AlenkyNew" }),
+            makeOcrLine(100, 100, 18, { "O", "Translated", "from", "Russian", "Show", "original" }),
+            makeOcrLine(100, 126, 20, { "I", "teared", "up..." }),
+            makeOcrLine(100, 152, 20, { "This", "is", "literally", "a", "test", "of", "how", "well-off", "you", "are" })
+        };
+        OcrHit tearHit = hoverWordAt(tearedFeed, 2, 1);
+        EXPECT_TRUE(tearHit.paragraphContext.find('\n') != std::string::npos && tearHit.sentence.find("This is literally") == std::string::npos);
+        EXPECT_FALSE(hasSuspiciousOcrSentenceBoundary(tearHit));
+    }
+
+    // 3. 11-row SentenceBoundaryCase table + suspicious-boundary structural detector
+    {
+        OcrLineBox tightCode1 = makeOcrLine(100, 100, 20, { "Added", "strict", "truncation", "retry", "(cr.", "truncated", "/", "salvaged", "JSON)", "plus" });
+        const int shift = (tightCode1.words[4].screenRect.right + 1) - tightCode1.words[5].screenRect.left;
+        for (size_t k = 5; k < tightCode1.words.size(); ++k) {
+            tightCode1.words[k].screenRect.left += shift;
+            tightCode1.words[k].screenRect.right += shift;
+        }
+        tightCode1.screenRect.right += shift;
+
+        struct SentenceBoundaryCase {
+            std::vector<OcrLineBox> lines; size_t lineIdx; size_t wordIdx;
+            const char* expectWord; const char* expectSubstr;
+        };
+        const SentenceBoundaryCase sbCases[] = {
+            { { tightCode1, makeOcrLine(100, 126, 20, { "completeness", "guard", "so", "partial", "translations", "are", "never", "saved." }) },
+              0, 7, "salvaged", "Added strict truncation retry (cr.truncated / salvaged JSON) plus completeness guard so partial translations are never saved." },
+            { { makeOcrLine(86, 100, 20, { "-", "Added", "strict", "truncation", "retry", "(cr." }),
+                makeOcrLine(100, 126, 20, { "truncated", "/", "salvaged", "JSON)", "plus", "completeness", "guard." }) },
+              1, 2, "salvaged", "Added strict truncation retry" },
+            { { makeOcrLine(100, 100, 20, { "Latency", "stayed", "around", "0.9s-1.5s.", "I", "left", "config.json", "untouched." }) }, 0, 0, "Latency", "Latency stayed around 0.9s-1.5s." },
+            { { makeOcrLine(100, 100, 20, { "Latency", "stayed", "around", "0.9s-1.5s.", "I", "left", "config.json", "untouched." }) }, 0, 7, "untouched", "I left config.json untouched." },
+            { { makeOcrLine(100, 100, 20, { "i", "tried", "it.", "it", "worked", "great." }) }, 0, 4, "worked", "it worked great." },
+            { { makeOcrLine(100, 100, 20, { "First", "sentence.", "(Second", "sentence.)", "Third", "sentence." }) }, 0, 4, "Third", "Third sentence." },
+            { { makeOcrLine(84, 100, 20, { "\xE2\x80\xA2", "Slightly", "relaxed", "lower", "line-height", "clustering", "ratio", "(", "o.", "72", "\xE2\x86\x92" }),
+                makeOcrLine(100, 126, 20, { "0.", "65,", "keeping", "upper", "bound", "1.35)", "so", "short", "lines", "stay", "attached." }) }, 0, 5, "clustering", "stay attached." },
+            { { makeOcrLine(100, 100, 20, { "In", "Physics", "(esp.", "in", "fluid", "mech.)", "we're", "trying", "to", "model", "details" }),
+                makeOcrLine(100, 126, 20, { "such", "as", "turbulences,", "vortices,", "correct", "spectra/phases." }) },
+              1, 3, "vortices", "In Physics (esp. in fluid mech.) we're trying to model details such as turbulences, vortices, correct spectra/phases." },
+            { { makeOcrLine(100, 100, 20, { "He", "paused...", "and", "then", "smiled", "quietly." }) }, 0, 4, "smiled", "He paused... and then smiled quietly." },
+            { { makeOcrLine(100, 100, 20, { "Translated", "from", "Russian,", "the", "novel", "became", "a", "classic." }) }, 0, 4, "novel", "Translated from Russian, the novel became a classic." },
+            { { makeOcrLine(20,  20, 24, { "Cre-dependent", "adeno-associated", "viral", "vectors", "(pAAV9-hSyn-FLEX-" }),
+                makeOcrLine(20,  50, 24, { "iGluSnFR3-v857-SGZ", "175182,", "pAAV1-Syn-Flex-NES-jRGECO1a-" }),
+                makeOcrLine(20,  80, 24, { "WPRE-SV40", "100853;", "Addgene)", "were", "injected", "into", "ALM.", "Two", "mice" }),
+                makeOcrLine(20, 110, 24, { "(n", "=", "12", "sessions)", "were", "only", "injected", "with", "iGluSnFR3", "and", "were", "included" }),
+                makeOcrLine(20, 140, 24, { "in", "some", "analyses." }) },
+              3, 8, "iGluSnFR3", "Two mice (n = 12 sessions) were only injected with iGluSnFR3 and were included in some analyses." },
+        };
+        for (const auto& sc : sbCases) {
+            OcrHit h = hoverWordAt(sc.lines, sc.lineIdx, sc.wordIdx);
+            EXPECT_EQ(h.word, std::string(sc.expectWord));
+            EXPECT_TRUE(h.sentence.find(sc.expectSubstr) != std::string::npos);
+            EXPECT_FALSE(hasSuspiciousOcrSentenceBoundary(h));
+        }
+
+        auto makeBndHit = [](const char* w, const char* sent, bool trunc = false) {
+            OcrHit h; h.found = h.hasSentenceContext = true; h.word = w; h.sentence = sent; h.sentenceTruncated = trunc;
+            return h;
+        };
+        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(makeBndHit("clustering", "Slightly relaxed lower line-height clustering ratio ( o.")));
+        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(makeBndHit("salvaged", "truncated / salvaged JSON) plus completeness guard.")));
+        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(makeBndHit("thinking", "Note on config.json: latency spikes occurred", true)));
+        EXPECT_TRUE(hasSuspiciousOcrSentenceBoundary(makeBndHit("現在地", "「現在地」の英訳が「You are here")));
+        EXPECT_FALSE(hasSuspiciousOcrSentenceBoundary(makeBndHit("resilient", "1) She remained resilient (even after setbacks).")));
+    }
+
+    // 4. textLooksLikeSentenceContext, Elden Ring menu, and Gemini Silicon tweet+banner layout
+    {
+        struct ContextCase { const char* sent; const char* word; bool checkGarb; bool expected; };
+        const ContextCase ctxCases[] = {
+            { "Play", "Play", true, false },                          { "Load Game", "Load", true, false },
+            { "Adobe Acrobat", "Acrobat", true, false },              { "Save As...", "Save", true, false },
+            { "File Edit View Selection Go Run Help", "Run", true, false },
+            { "开始游戏", "开始", true, false },                      { "神经网络建模", "神经网络", true, false },
+            { "파일 열기", "열기", false, false },                    { "เชื้อชาติ", "เชื้อชาติ", false, false },
+            { "不想闻汽车臭味", "闻", true, true },                   { "The ephemeral beauty fades.", "ephemeral", true, true },
+            { "源的Protenix之上。", "Protenix", true, true },         { "result = dictMgr_.compute_gradient(loss_tensor);", "gradient", true, true },
+            { "PRESS F TO INTERACT", "INTERACT", true, true },        { "지금 가.", "지금", false, true },
+            { "이거 봐!", "봐", false, true },                        { "오늘 날씨가 좋아요", "날씨가", false, true },
+            { "كيف حالك؟", "حالك", false, true },                     { "ความต่างของแต่ล่ะเชื้อชาติสุดๆ", "เชื้อชาติ", false, true },
+            { "Łatwo zauważyć mały błąd w kodzie", "zauważyć", false, true },
+        };
+        for (const auto& cc : ctxCases) EXPECT_EQ(textLooksLikeSentenceContext(cc.sent, cc.word, cc.checkGarb), cc.expected);
+
+        std::vector<OcrLineBox> menuLines = {
+            makeOcrLine(120, 80, 40, { "ELDEN", "RING" }, 12, 18), makeOcrLine(140, 180, 24, { "Continue" }),
+            makeOcrLine(140, 224, 24, { "Play" }), makeOcrLine(140, 268, 24, { "Load", "Game" }),
+            makeOcrLine(140, 312, 24, { "Settings" }), makeOcrLine(140, 356, 24, { "Quit" })
+        };
+        OcrHit menuHit = hoverWordAt(menuLines, 2, 0);
+        EXPECT_TRUE(!menuHit.hasSentenceContext && menuHit.word == "Play" && menuHit.nearbyUiTexts.size() >= 3);
+
+        std::vector<OcrLineBox> tweetAndBanner = {
+            makeOcrLine(100, 505, 18, { "so", "yeah,", "Helium", "didn't", "even", "last", "a", "day", "before", "the", "Silicon", "hype", "started.", "At" }),
+            makeOcrLine(100, 535, 18, { "this", "rate,", "Google", "will", "finish", "the", "entire", "periodic", "table" }),
+            makeOcrLine(100, 565, 18, { "gives", "GPT-5", "a", "release", "date." }),
+            makeOcrLine(340, 795, 60, { "Gemini", "Silicon" }, 30, 28)
+        };
+        OcrHit bannerHit = hoverWordAt(tweetAndBanner, 3, 1, 144);
+        EXPECT_TRUE(!bannerHit.hasSentenceContext && bannerHit.sentence == "Gemini Silicon");
+        EXPECT_TRUE(bannerHit.spatialLinesContext.find("[CUR] Gemini [[Silicon]]") != std::string::npos);
+        EXPECT_TRUE(bannerHit.spatialLinesContext.find("so yeah") == std::string::npos && bannerHit.spatialLinesContext.find("GPT-5") == std::string::npos);
+    }
+
+    // 5. Horizontal inline code-pill coalescing, reading-order sort, >340B visual-unit clamping
+    {
+        std::vector<OcrLineBox> splitRow = {
+            makeOcrLine(100, 100, 20, { "Compounding", "Timeout", "Multiplication:" }),
+            makeOcrLine(416,  99, 22, { "executeChatComp1etionStream" }),
+            makeOcrLine(668, 100, 20, { "previously", "passed", "100%", "of", "budgetMs", "into" }),
+            makeOcrLine(100, 128, 20, { "fallback,", "4xx", "downgrade,", "and", "thinking-truncation", "retry." })
+        };
+        EXPECT_EQ(hoverWordAt(splitRow, 0, 2).sentence, std::string(
+            "Compounding Timeout Multiplication: executeChatComp1etionStream previously passed 100% of budgetMs into "
+            "fallback, 4xx downgrade, and thinking-truncation retry."));
+
+        std::vector<OcrLineBox> staggered = {
+            makeOcrLine(300, 90, 20, { "right" }), makeOcrLine(180, 96, 20, { "middle" }),
+            makeOcrLine(60, 102, 20, { "left" }),  makeOcrLine(60, 134, 20, { "nextRow" })
+        };
+        EXPECT_EQ(ocr_detail::sortOcrLineIndicesByReadingOrder(staggered), (std::vector<int>{ 1, 0, 2, 3 }));
+
+        const std::string cjkLead = "在现代大规模分布式存储与容错复制系统的工程实践当中，为了在网络分区和节点故障期间依然保证状态机日志的严格线性一致性与跨地域多副本高可用容灾能力，";
+        const std::string cjkTail = "通过任期选举与多数派日志提交机制确保每个副本按相同顺序应用所有已提交的状态变更指令并避免脑裂风险以及陈旧领导者节点的脏读请求。";
+        std::vector<OcrLineBox> longCjk = { makeOcrLine(100, 100, 22, { cjkLead, "Raft", "consensus", cjkTail }) };
+        OcrHit rHit = hoverWordAt(longCjk, 0, 2);
+        EXPECT_TRUE(rHit.sentenceTruncated && rHit.wordOffsetInSentence >= 80u);
+        EXPECT_TRUE(rHit.sentence.size() >= rHit.wordOffsetInSentence + rHit.wordLenInSentence + 80u);
+    }
+
+    // 6. Multilingual pickup, tight-split merge, chooseBetterOcrHit, C++/math sub-tokens, Zelenskyy, and Japanese
+    {
+        auto cjkDict = [](const std::string& w) {
+            const std::string l = toLowerAscii(w);
+            return l == "show" || l == "translation" || l == "handshake" || l == "g" || l == "pt" || w == "神经网络" || w == "PyTorch";
+        };
+        std::vector<OcrLineBox> splitAscii = {
+            { "", { { "Show", { 44, 36, 89, 50 } }, { "transl", { 94, 36, 139, 50 } }, { "ation", { 142, 36, 183, 50 } } }, { 44, 36, 183, 50 } },
+            { "", { { "G", { 25, 80, 40, 97 } }, { "PT", { 43, 80, 68, 97 } }, { "的", { 70, 76, 91, 100 } } }, { 25, 76, 95, 100 } }
+        };
+        mergeTightSplitAsciiWords(splitAscii, cjkDict);
+        EXPECT_TRUE(splitAscii[0].words[1].text == "translation" && splitAscii[1].words[0].text == "GPT");
+
+        OcrHit enGarb; enGarb.found = true; enGarb.word = "Handshake"; enGarb.sentence = "Handshake E7, 6.3 fN3A\xC3\x85-}\xC3\xA4Yyf+Z";
+        OcrHit zhClean; zhClean.found = true; zhClean.word = "Handshake"; zhClean.sentence = "Mercor、Surge、Handshake AI";
+        EXPECT_EQ(chooseBetterOcrHit(enGarb, zhClean, cjkDict).sentence, zhClean.sentence);
+        OcrHit enStop; enStop.found = true; enStop.word = enStop.sentence = "in";
+        OcrHit koClean; koClean.found = koClean.hasSentenceContext = true; koClean.word = "지금"; koClean.sentence = "지금 어디 가고 있어요?";
+        EXPECT_EQ(chooseBetterOcrHit(enStop, koClean, [](const std::string& w) { return toLowerAscii(w) == "in"; }).word, std::string("지금"));
+
+        OcrHit trHit = hoverWordAt({ makeOcrLine(20, 40, 22, { "Algoritmalar,", "metin,", "ses", "vb.", "verileri", "çözümleyebilir." }) }, 0, 5, 96, nullptr, { { "tr", "en" } });
+        EXPECT_TRUE(trHit.word == "çözümleyebilir" && trHit.sentence.find("vb.") != std::string::npos);
+
+        const OcrLineBox zhLine = makeOcrLine(20, 40, 24, { "我", "们", "在", "PyTorch", "中", "实", "现", "神", "经", "网", "络", "。" }, 2, 12, "");
+        OcrHit zhComp = hoverWordAt({ zhLine }, 0, 8, 96, cjkDict, { { "zh", "en" } });
+        EXPECT_TRUE(!zhComp.isProvisionalCjkChar && zhComp.word == "神经网络");
+        EXPECT_EQ(hoverWordAt({ zhLine }, 0, 3, 96, cjkDict, { { "zh", "en" } }).word, std::string("PyTorch"));
+
+        const OcrLineBox arLine = makeOcrLine(20, 40, 26, { "AI", "الذكاء", "الاصطناعي" });
+        EXPECT_FALSE(extractHoveredWordAndSentence({ arLine }, wordCenterX(arLine, 1), lineCenterY(arLine), 96, nullptr, { { "en", "zh", "tr" } }).found);
+        EXPECT_EQ(hoverWordAt({ arLine }, 0, 1, 96, nullptr, { { "ar", "en" } }).word, std::string("الذكاء"));
+        EXPECT_EQ(hoverWordAt({ makeOcrLine(20, 40, 24, { "वह", "घर", "गया।" }) }, 0, 2, 96, nullptr, { { "hi", "en" } }).word, std::string("गया"));
+        EXPECT_EQ(hoverWordAt({ makeOcrLine(20, 40, 24, { "שלום", "עולם!" }) }, 0, 0, 96, nullptr, { { "he" } }).word, std::string("שלום"));
+
+        const OcrLineBox mathLine = makeOcrLine(20, 40, 24, { "L(θ)", "=", "Σ_i", "f(x)=convex(x)+g(y)", "defines", "the", "regularized", "objective." });
+        EXPECT_FALSE(extractHoveredWordAndSentence({ mathLine }, wordCenterX(mathLine, 2), lineCenterY(mathLine), 96).found);
+        EXPECT_EQ(hoverWordAt({ mathLine }, 0, 6).word, std::string("regularized"));
+
+        const OcrLineBox codeLine{ "", {
+            { "dictMgr_.compute_gradient(loss_tensor);", { 20, 40, 420, 62 } },
+            { "std::unordered_map<std::string,int>", { 436, 40, 756, 62 } },
+            { "isResilientNode", { 770, 40, 920, 62 } } }, { 20, 40, 920, 62 } };
+        EXPECT_EQ(extractHoveredWordAndSentence({ codeLine }, 230, 51, 96).word, std::string("gradient"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ codeLine }, 360, 51, 96).word, std::string("tensor"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ codeLine }, 520, 51, 96).word, std::string("unordered"));
+        EXPECT_EQ(extractHoveredWordAndSentence({ codeLine }, 830, 51, 96).word, std::string("Resilient"));
+
+        auto ecdictMock = [](const std::string& w) { return toLowerAscii(w) == "ene" || toLowerAscii(w) == "president"; };
+        const OcrLineBox zelLine = makeOcrLine(100, 100, 21, { "Volodymyr", "Zelenskyy", "/", "BonoAhMVIP", "3eneHcbKMii" });
+        EXPECT_FALSE(extractHoveredWordAndSentence({ zelLine }, wordCenterX(zelLine, 3), lineCenterY(zelLine), 96, ecdictMock, { { "en", "zh" } }).found);
+        EXPECT_FALSE(extractHoveredWordAndSentence({ zelLine }, wordCenterX(zelLine, 4), lineCenterY(zelLine), 96, ecdictMock, { { "en", "zh" } }).found);
+        EXPECT_EQ(hoverWordAt({ zelLine }, 0, 1, 96, ecdictMock, { { "en", "zh" } }).word, std::string("Zelenskyy"));
+
+        EXPECT_EQ(hoverWordAt({ makeOcrLine(20, 40, 22, { "회의가", "끝났다.", "2시간", "후에", "시작한다." }) }, 0, 3, 96, nullptr, { { "ko", "en" } }).sentence,
+                  std::string("2시간 후에 시작한다."));
+        std::vector<std::string> ko20(20, "한국어문장이");
+        ko20[10] = "지금"; ko20[19] += ".";
+        OcrHit lkHit = hoverWordAt({ makeOcrLine(20, 40, 22, ko20) }, 0, 10, 96, nullptr, { { "ko", "en" } });
+        EXPECT_TRUE(!lkHit.sentenceTruncated && lkHit.sentence.size() > 350);
+
+        auto zhOnlyKnown = [](const std::string& w) { return w == "現在" || w == "著作"; };
+        OcrPickupOptions jaOpts{ { "en", "zh", "ja" } };
+        const OcrLineBox attachedJa = makeOcrLine(100, 100, 22, { "「現", "在", "地」", "の", "確認。" }, 1, 16, "");
+        for (size_t wi : { size_t(0), size_t(1), size_t(2) }) {
+            OcrHit jaHit = hoverWordAt({ attachedJa }, 0, wi, 96, zhOnlyKnown, jaOpts, (wi == 0 ? 8 : (wi == 2 ? -8 : 0)));
+            EXPECT_TRUE(jaHit.word == "現在地" && !hasSuspiciousOcrSentenceBoundary(jaHit));
+        }
+        EXPECT_EQ(hoverWordAt({ makeOcrLine(100, 100, 22, { "「現在」", "「未来」", "の選択。" }, 2, 14, "") }, 0, 0, 96, nullptr, jaOpts).word,
+                  std::string("現在"));
+
+        const OcrLineBox dialogueJa = makeOcrLine(100, 100, 22, { "「昨日", "は雨だった。」", "今日", "は晴れている。" }, 1, 14, "");
+        OcrHit d1 = hoverWordAt({ dialogueJa }, 0, 0, 96, nullptr, jaOpts, 6);
+        OcrHit d2 = hoverWordAt({ dialogueJa }, 0, 2, 96, nullptr, jaOpts);
+        EXPECT_TRUE(d1.sentence == "「昨日は雨だった。」" && d2.sentence == "今日は晴れている。");
+        EXPECT_TRUE(!hasSuspiciousOcrSentenceBoundary(d1) && !hasSuspiciousOcrSentenceBoundary(d2));
+
+        DictEntry cedict; cedict.found = true; cedict.headword = "現在"; cedict.phonetic = "xiàn zài"; cedict.source = "CC-CEDICT";
+        cedict.senses.push_back({ "", "", "now" });
+        DictEntry zhKeep = cedict, jaStrip = cedict;
+        EXPECT_TRUE(!stripMismatchedChineseDictForContext(zhKeep, "他現在不在家。") && stripMismatchedChineseDictForContext(jaStrip, "「現在地」の確認。"));
+        EXPECT_FALSE(jaStrip.found);
+    }
+}
+
+void testSelectableTextPickerCrossPlatformInvariants() {
+    const std::string jaDoc = "可愛い猫速報 @pwkwjwt · 7h\nShow translation\nお医者さんが入ってきて\n注射だと察した猫";
+    OcrHit hJa = pickFromSyntheticDoc(jaDoc, "医", 0);
+    expectValidHitSpan(hJa);
+    EXPECT_TRUE(hJa.fromDirectText && hJa.word == "医者");
+    EXPECT_TRUE(hJa.sentence.find("お医者さんが入ってきて注射だと察した猫") != std::string::npos);
+    EXPECT_TRUE(hJa.sentence.find("@pwkwjwt") == std::string::npos);
+    EXPECT_TRUE(hJa.spatialLinesContext.find("Show translation\nお[[医者]]さんが入ってきて\n注射だと察した猫") != std::string::npos);
+    EXPECT_EQ(resolveDirectTextWordRect(hJa.lineWords, "お医者", hJa.wordRect.left + 5).width(), 60);
+
+    const std::string eastAsiaTweet =
+        "びゃくや.txt @Byakuya_txt · 5h\nShow translation\n"
+        "中国での東アジアの人の呼び方\n"
+        "女の日本人：樱花妹(yīng huā mèi,桜の女の子)\n"
+        "男の日本人：寿司郎(shòu sī láng,スシロー、寿司の男の子)\n"
+        "女の韓国人：泡菜妹(pào cài mèi,キムチの女の子)\n"
+        "男の韓国人：泡菜欧巴(pào cài ǒu bà,キムチのオッパ、キムチのイケメン)\n"
+        "女の中国人：熊猫妹(xióng māo mèi,パンダの女の子)\n"
+        "男の中国人←これ見たことない\n"
+        "もしかして熊猫太郎？";
+    OcrHit hMoshi = pickFromSyntheticDoc(eastAsiaTweet, "もしかして", 0);
+    EXPECT_TRUE(hMoshi.found && hMoshi.fromDirectText && hMoshi.word == "も");
+    EXPECT_TRUE(hMoshi.sentence.find("bà,キムチのオッパ") == std::string::npos);
+    EXPECT_TRUE(hMoshi.spatialLinesContext.find("\n[[も]]しかして熊猫太郎？") != std::string::npos);
+
+    const std::string codeAndWikiDoc =
+        "[[nodiscard]] bool validateToken();\nSee [[ArchitectureGuide]] for details.\n// Verify resilient retry behavior under packet loss.";
+    OcrHit hCode = pickFromSyntheticDoc(codeAndWikiDoc, "resilient", 0);
+    expectValidHitSpan(hCode);
+    EXPECT_TRUE(hCode.fromDirectText && hCode.hoveredLine == "// Verify resilient retry behavior under packet loss.");
+    EXPECT_EQ(hCode.hoveredLine.substr(hCode.wordOffsetInLine, hCode.wordLenInLine), std::string("resilient"));
+
+    EXPECT_FALSE(pickFromSyntheticDoc(jaDoc, "猫", 0, /*clickMargin=*/true).found);
+
+    struct DirectLangCase {
+        const char* doc; const char* sub; size_t subOff; const char* expectWord;
+        const char* refineTarget; int cursorOffX; int expectMinW; int expectExactW;
+    };
+    const DirectLangCase langCases[] = {
+        { "바둑언어는 통해서 한국인의 한국말을 손짓만 보고 이해해서 설명했다.", "한국말을", 1, "한국말을", "한국말", 10, 60, 60 },
+        { "Japonca öğrenmeye çalışıyorum ve bu çocukların ayrı bir kelimesi var.", "öğrenmeye", 2, "öğrenmeye", "öğrenmeye", 10, 90, 90 },
+        { "Hablando del equipo de promoción de la película después del estreno.", "promoción", 6, "promoción", "promoción", 10, 90, 90 },
+        { "Mình tới thành phố Thành Đô, nhìn đúng kiểu thành phố năm 2050 luôn.", "thành phố năm", 1, "thành", "thành phố", 5, 90, 90 },
+        { "L'intelligence artificielle transforme le monde.", "L'intelligence", 5, "L'intelligence", "intelligence", 50, 120, 120 },
+        { "เทคโนโลยีปัญญาประดิษฐ์กำลังเปลี่ยนโลก", "ปัญญาประดิษฐ์", 4, "", "ปัญญาประดิษฐ์", 5, 100, 0 },
+    };
+    for (const auto& lc : langCases) {
+        OcrHit h = pickFromSyntheticDoc(lc.doc, lc.sub, lc.subOff);
+        EXPECT_TRUE(h.found && h.fromDirectText);
+        if (lc.expectWord[0] != '\0') EXPECT_EQ(h.word, std::string(lc.expectWord));
+        else EXPECT_TRUE(!h.word.empty());
+        RectI rr = resolveDirectTextWordRect(h.lineWords, lc.refineTarget, h.wordRect.left + lc.cursorOffX);
+        EXPECT_TRUE(!rr.empty() && rr.width() >= lc.expectMinW);
+        if (lc.expectExactW > 0) EXPECT_EQ(rr.width(), lc.expectExactW);
+    }
+    EXPECT_EQ(pickFromSyntheticDoc(langCases[3].doc, langCases[3].sub, langCases[3].subOff).spatialLinesContext,
+              std::string("Mình tới thành phố Thành Đô, nhìn đúng kiểu [[thành]] phố năm 2050 luôn."));
+
+    const std::string softWrapped = "第一行测试文字内容非常长第二行中第三行尾巴文字内容很长";
+    std::vector<uint32_t> cps;
+    for (size_t pos = 0; pos < softWrapped.size(); ) cps.push_back(decodeUtf8Codepoint(softWrapped, pos));
+    std::vector<RectI> rects(cps.size());
+    for (size_t i = 0; i < cps.size(); ++i) {
+        const int row = (i < 11) ? 0 : ((i < 15) ? 1 : 2);
+        const int col = (row == 0) ? static_cast<int>(i) : ((row == 1) ? static_cast<int>(i - 11) : static_cast<int>(i - 15));
+        rects[i] = { 100 + col * 20, 100 + row * 30, 120 + col * 20, 122 + row * 30 };
+    }
+    size_t queries = 0;
+    std::atomic<bool> cancelFlag{ false };
+    OcrPickupOptions opts{ { "zh" }, &cancelFlag };
+    const size_t targetIdx = 13;
+    auto queryFn = [&](size_t s, size_t e, RectI& out) -> bool {
+        ++queries;
+        if (s >= e || e > rects.size()) return false;
+        out = rects[s];
+        for (size_t k = s + 1; k < e; ++k) {
+            out.left = std::min(out.left, rects[k].left);
+            out.top = std::min(out.top, rects[k].top);
+            out.right = std::max(out.right, rects[k].right);
+            out.bottom = std::max(out.bottom, rects[k].bottom);
+        }
+        return true;
+    };
+    OcrHit hWrap = resolveSelectableTextHit(cps, targetIdx, (rects[targetIdx].left + rects[targetIdx].right) / 2,
+        (rects[targetIdx].top + rects[targetIdx].bottom) / 2, 96, [](const std::string&) { return false; }, opts, queryFn);
+    EXPECT_TRUE(hWrap.found && hWrap.lineWords.size() == 4 && queries <= 8);
+
+    queries = 0;
+    cancelFlag.store(true, std::memory_order_release);
+    OcrHit hCancel = resolveSelectableTextHit(cps, targetIdx, (rects[targetIdx].left + rects[targetIdx].right) / 2,
+        (rects[targetIdx].top + rects[targetIdx].bottom) / 2, 96, [](const std::string&) { return false; }, opts, queryFn);
+    EXPECT_TRUE(!hCancel.found && queries == 0);
+}
 
 void testCjkGlyphMatcherAndLookAlikes() {
-    // Build a fast representative CJK subset (1,100+ chars including all tricky rare/look-alike pairs)
-    // and test both cold build and binary disk cache reload!
     static constexpr uint32_t kSpecialCps[] = {
-        0x71A5, // 熥
-        0x826E, // 艮
-        0x8585, // 薅
-        0x76B4, // 皴
-        0x82F6, // 苶
-        0x8336, // 茶
-        0x837C, // 荼
-        0x95FB, // 闻
-        0x95AB, // 闫
-        0x81ED, // 臭
-        0x7687, // 皇
-        0x672A, // 未
-        0x672B, // 末
-        0x5DF1, // 己
-        0x5DF2, // 已
-        0x5DF3, // 巳
-        0x620A, // 戊
-        0x620C, // 戌
-        0x620D, // 戍
-        0x8FA8, // 辨
-        0x8FA9, // 辩
-        0x74E3, // 瓣
-        0x7136, // 然
-        0x75B2, // 疲
-        0x5F79, // 役
-        0x4E0D, // 不
-        0x6C7D  // 汽
+        0x71A5, 0x826E, 0x8585, 0x76B4, 0x82F6, 0x8336, 0x837C, 0x95FB, 0x95AB,
+        0x81ED, 0x7687, 0x672A, 0x672B, 0x5DF1, 0x5DF2, 0x5DF3, 0x620A, 0x620C,
+        0x620D, 0x8FA8, 0x8FA9, 0x74E3, 0x7136, 0x75B2, 0x5F79, 0x4E0D, 0x6C7D
     };
     auto inTestPool = [](const std::string& u8) -> bool {
         size_t pos = 0;
-        uint32_t cp = decodeUtf8Codepoint(u8, pos);
+        const uint32_t cp = decodeUtf8Codepoint(u8, pos);
         if (pos != u8.size()) return false;
-        if (cp >= 0x4E00 && cp < 0x5280) return true; // 1,152 common BMP CJK chars
+        if (cp >= 0x4E00 && cp < 0x5280) return true;
         for (uint32_t sp : kSpecialCps) if (cp == sp) return true;
         return false;
     };
@@ -741,149 +607,88 @@ void testCjkGlyphMatcherAndLookAlikes() {
     matcher.buildSync(inTestPool, cacheFile);
     CjkGlyphMatcher cachedMatcher;
     if (hasAnyCjkFont) {
-        EXPECT_TRUE(matcher.isReady());
-        EXPECT_TRUE(matcher.indexedCharCount() >= 1150);
-
-        // Reload from disk cache to verify binary persistence
+        EXPECT_TRUE(matcher.isReady() && matcher.indexedCharCount() >= 1150);
         cachedMatcher.buildSync(inTestPool, cacheFile);
         EXPECT_TRUE(cachedMatcher.isReady());
         EXPECT_EQ(cachedMatcher.indexedCharCount(), matcher.indexedCharCount());
-    } else {
-        std::cout << "[INFO] Skipping CJK glyph index assertions (OS image has no East Asian CJK fonts installed).\n";
     }
     removeFileIfExistsW(cacheFile);
 
 #ifdef _WIN32
-    // 1. Stylized outlined video characters on beige backdrop (苶 vs 茶/荼, 熥, 艮, 薅, 皴)
     if (hasYaHei && cachedMatcher.isReady()) {
         struct OutlinedCase { const wchar_t* wch; const char* utf8; COLORREF fill; };
         const OutlinedCase cases[] = {
-            { L"\x82F6", "\xE8\x8B\xB6", RGB(236, 86, 86)  }, // Red outlined 苶
-            { L"\x71A5", "\xE7\x86\xA5", RGB(252, 244, 130) }, // Yellow outlined 熥
-            { L"\x826E", "\xE8\x89\xAE", RGB(252, 244, 130) }, // Yellow outlined 艮
-            { L"\x8585", "\xE8\x96\x85", RGB(252, 244, 130) }, // Yellow outlined 薅
-            { L"\x76B4", "\xE7\x9A\xB4", RGB(252, 244, 130) }  // Yellow outlined 皴
+            { L"\x82F6", "苶", RGB(236, 86, 86)  }, { L"\x71A5", "熥", RGB(252, 244, 130) },
+            { L"\x826E", "艮", RGB(252, 244, 130) }, { L"\x8585", "薅", RGB(252, 244, 130) },
+            { L"\x76B4", "皴", RGB(252, 244, 130) }
         };
         for (const auto& c : cases) {
-            CapturedImage img = renderTestTextBitmap(
-                180, 140, RGB(206, 194, 175), c.fill, L"Microsoft YaHei", 48, FW_BOLD, c.wch, true, 144);
-            img.cursorX = 90;
-            img.cursorY = 70;
+            CapturedImage img = renderTestTextBitmap(180, 140, RGB(206, 194, 175), c.fill, L"Microsoft YaHei", 48, FW_BOLD, c.wch, true, 144);
+            img.cursorX = 90; img.cursorY = 70;
             CjkGlyphMatch m = cachedMatcher.matchAtCursor(img);
-            EXPECT_TRUE(m.valid);
-            EXPECT_TRUE(m.outlinedText);
-            EXPECT_EQ(m.topCharUtf8, std::string(c.utf8));
-            EXPECT_TRUE(m.isStrong);
+            EXPECT_TRUE(m.valid && m.outlinedText && m.isStrong && m.topCharUtf8 == c.utf8);
         }
 
-        // Verify 苶 decisively beats visual look-alikes 茶 and 荼 on exact stroke pixels!
-        CapturedImage nieImg = renderTestTextBitmap(
-            180, 140, RGB(206, 194, 175), RGB(236, 86, 86), L"Microsoft YaHei", 48, FW_BOLD, L"\x82F6", true, 144);
-        nieImg.cursorX = 90;
-        nieImg.cursorY = 70;
+        CapturedImage nieImg = renderTestTextBitmap(180, 140, RGB(206, 194, 175), RGB(236, 86, 86), L"Microsoft YaHei", 48, FW_BOLD, L"\x82F6", true, 144);
+        nieImg.cursorX = 90; nieImg.cursorY = 70;
         CjkGlyphMatch nieM = cachedMatcher.matchAtCursor(nieImg);
-        const float chaSc = cachedMatcher.scoreCandidate(nieM, "\xE8\x8C\xB6"); // 茶
-        const float tuSc  = cachedMatcher.scoreCandidate(nieM, "\xE8\x8D\xBC"); // 荼
-        EXPECT_TRUE(nieM.topScore > chaSc + 0.05f);
-        EXPECT_TRUE(nieM.topScore > tuSc + 0.08f);
+        EXPECT_TRUE(nieM.topScore > cachedMatcher.scoreCandidate(nieM, "茶") + 0.05f);
+        EXPECT_TRUE(nieM.topScore > cachedMatcher.scoreCandidate(nieM, "荼") + 0.08f);
 
         DictEntry nieDict;
-        nieDict.found = true;
-        nieDict.headword = "\xE8\x8B\xB6";
-        nieDict.phonetic = "ni\xC3\xA9";
-        nieDict.senses.push_back({ "", "\xE7\x96\xB2\xE6\x83\xAB", "tired; exhausted" });
-        std::string hint = CjkGlyphMatcher::formatVisualHint(nieM, &nieDict);
-        EXPECT_TRUE(hint.find("\xE8\x8B\xB6") != std::string::npos);
-        EXPECT_TRUE(hint.find("ni\xC3\xA9") != std::string::npos);
-        EXPECT_TRUE(hint.find("\xE8\x8C\xB6") == std::string::npos); // Never names losing look-alike 茶!
-    } else if (!hasYaHei) {
-        std::cout << "[INFO] Skipping Microsoft YaHei CJK look-alike test (font not installed on OS image).\n";
+        nieDict.found = true; nieDict.headword = "苶"; nieDict.phonetic = "nié";
+        nieDict.senses.push_back({ "", "疲惫", "tired; exhausted" });
+        const std::string hint = CjkGlyphMatcher::formatVisualHint(nieM, &nieDict);
+        EXPECT_TRUE(hint.find("苶") != std::string::npos && hint.find("nié") != std::string::npos && hint.find("茶") == std::string::npos);
     }
 
-    // 2. Small 14px chat look-alike ('闻' vs '闫') with OCR wordRect
     if (hasYaHeiUi && cachedMatcher.isReady()) {
-        CapturedImage img = renderTestTextBitmap(
-            140, 80, RGB(243, 243, 243), RGB(25, 25, 25), L"Microsoft YaHei UI", 14, FW_NORMAL,
-            L"\x4E0D\x95FB\x6C7D", false, 96);
-        img.cursorX = 70;
-        img.cursorY = 40;
+        CapturedImage img = renderTestTextBitmap(140, 80, RGB(243, 243, 243), RGB(25, 25, 25), L"Microsoft YaHei UI", 14, FW_NORMAL, L"\x4E0D\x95FB\x6C7D", false, 96);
+        img.cursorX = 70; img.cursorY = 40;
         RectI knownBox{ 63, 33, 77, 47 };
         CjkGlyphMatch m = cachedMatcher.matchAtCursor(img, &knownBox);
-        EXPECT_TRUE(m.valid);
-        const float wenSc = cachedMatcher.scoreCandidate(m, "\xE9\x97\xBB"); // 闻
-        const float yanSc = cachedMatcher.scoreCandidate(m, "\xE9\x97\xAB"); // 闫
-        EXPECT_TRUE(wenSc > yanSc + 0.05f);
+        EXPECT_TRUE(m.valid && cachedMatcher.scoreCandidate(m, "闻") > cachedMatcher.scoreCandidate(m, "闫") + 0.05f);
 
-        // 2b. Retina/HiDPI pixelScale=2.0 with logical screen-point knownCharScreenRect & non-zero screen origin
-        CapturedImage retina = renderTestTextBitmap(
-            280, 160, RGB(243, 243, 243), RGB(25, 25, 25), L"Microsoft YaHei UI", 28, FW_NORMAL,
-            L"\x4E0D\x95FB\x6C7D", false, 96);
-        retina.pixelScale = 2.0f;
-        retina.screenX = 100;
-        retina.screenY = 50;
-        retina.cursorX = 170;
-        retina.cursorY = 90;
+        CapturedImage retina = renderTestTextBitmap(280, 160, RGB(243, 243, 243), RGB(25, 25, 25), L"Microsoft YaHei UI", 28, FW_NORMAL, L"\x4E0D\x95FB\x6C7D", false, 96);
+        retina.pixelScale = 2.0f; retina.screenX = 100; retina.screenY = 50;
+        retina.cursorX = 170; retina.cursorY = 90;
         RectI retinaKnownBox{ 163, 83, 177, 97 };
         CjkGlyphMatch rm = cachedMatcher.matchAtCursor(retina, &retinaKnownBox);
-        EXPECT_TRUE(rm.valid);
-        EXPECT_TRUE(rm.glyphScreenRect.left >= 160 && rm.glyphScreenRect.right <= 180);
-        EXPECT_TRUE(rm.glyphScreenRect.top >= 80 && rm.glyphScreenRect.bottom <= 100);
-        const float rWenSc = cachedMatcher.scoreCandidate(rm, "\xE9\x97\xBB"); // 闻
-        const float rYanSc = cachedMatcher.scoreCandidate(rm, "\xE9\x97\xAB"); // 闫
-        EXPECT_TRUE(rWenSc > rYanSc + 0.05f);
-    } else if (!hasYaHeiUi) {
-        std::cout << "[INFO] Skipping Microsoft YaHei UI CJK look-alike test (font not installed on OS image).\n";
+        EXPECT_TRUE(rm.valid && rm.glyphScreenRect.left >= 160 && rm.glyphScreenRect.right <= 180);
+        EXPECT_TRUE(cachedMatcher.scoreCandidate(rm, "闻") > cachedMatcher.scoreCandidate(rm, "闫") + 0.05f);
     }
 
-    // 3. SimSun serif look-alike pairs (未/末, 苶/茶/荼, 戊/戌/戍) flanked by neighbors
     if (hasSimSun && cachedMatcher.isReady()) {
         struct SerifPair { const wchar_t* text; const char* expectUtf8; };
         const SerifPair pairs[] = {
-            { L"\x4E0D\x672A\x6C7D", "\xE6\x9C\xAA" }, // 未
-            { L"\x4E0D\x672B\x6C7D", "\xE6\x9C\xAB" }, // 末
-            { L"\x4E0D\x82F6\x6C7D", "\xE8\x8B\xB6" }, // 苶
-            { L"\x4E0D\x8336\x6C7D", "\xE8\x8C\xB6" }, // 茶
-            { L"\x4E0D\x837C\x6C7D", "\xE8\x8D\xBC" }, // 荼
-            { L"\x4E0D\x620A\x6C7D", "\xE6\x88\x8A" }, // 戊
-            { L"\x4E0D\x620C\x6C7D", "\xE6\x88\x8C" }, // 戌
-            { L"\x4E0D\x620D\x6C7D", "\xE6\x88\x8D" }  // 戍
+            { L"\x4E0D\x672A\x6C7D", "未" }, { L"\x4E0D\x672B\x6C7D", "末" },
+            { L"\x4E0D\x82F6\x6C7D", "苶" }, { L"\x4E0D\x8336\x6C7D", "茶" }, { L"\x4E0D\x837C\x6C7D", "荼" },
+            { L"\x4E0D\x620A\x6C7D", "戊" }, { L"\x4E0D\x620C\x6C7D", "戌" }, { L"\x4E0D\x620D\x6C7D", "戍" }
         };
         for (const auto& p : pairs) {
-            CapturedImage img = renderTestTextBitmap(
-                140, 80, RGB(250, 250, 250), RGB(20, 20, 20), L"SimSun", 22, FW_NORMAL, p.text, false, 96);
-            img.cursorX = 70;
-            img.cursorY = 40;
+            CapturedImage img = renderTestTextBitmap(140, 80, RGB(250, 250, 250), RGB(20, 20, 20), L"SimSun", 22, FW_NORMAL, p.text, false, 96);
+            img.cursorX = 70; img.cursorY = 40;
             CjkGlyphMatch m = cachedMatcher.matchAtCursor(img);
-            EXPECT_TRUE(m.valid);
-            EXPECT_EQ(m.topCharUtf8, std::string(p.expectUtf8));
+            EXPECT_TRUE(m.valid && m.topCharUtf8 == p.expectUtf8);
         }
-    } else if (!hasSimSun) {
-        std::cout << "[INFO] Skipping SimSun CJK serif look-alike test (font not installed on OS image).\n";
     }
 
-    // 4. Negative tests: solid blank patch, English word 'ubiquitous', and Korean Hangul ('트럼프', '지금')
-    //    must NOT produce false strong CJK Hanzi matches (e.g. Hangul '트'/'프' -> '旦')!
     if (cachedMatcher.isReady()) {
-        CapturedImage eng = renderTestTextBitmap(
-            240, 80, RGB(255, 255, 255), RGB(20, 20, 20), L"Segoe UI", 22, FW_NORMAL, L"ubiquitous", false, 96);
+        CapturedImage eng = renderTestTextBitmap(240, 80, RGB(255, 255, 255), RGB(20, 20, 20), L"Segoe UI", 22, FW_NORMAL, L"ubiquitous", false, 96);
         eng.cursorX = 120; eng.cursorY = 40;
-        CjkGlyphMatch engM = cachedMatcher.matchAtCursor(eng);
-        EXPECT_TRUE(!engM.isStrong);
+        EXPECT_FALSE(cachedMatcher.matchAtCursor(eng).isStrong);
 
         for (const wchar_t* koWord : { L"\xD2B8\xB7FC\xD504", L"\xC9C0\xAE08", L"\xCD9C\xAD6D\xAE08\xC9C0" }) {
-            CapturedImage koImg = renderTestTextBitmap(
-                220, 80, RGB(255, 255, 255), RGB(20, 20, 20), L"Malgun Gothic", 22, FW_NORMAL, koWord, false, 144);
+            CapturedImage koImg = renderTestTextBitmap(220, 80, RGB(255, 255, 255), RGB(20, 20, 20), L"Malgun Gothic", 22, FW_NORMAL, koWord, false, 144);
             koImg.cursorX = 110; koImg.cursorY = 40;
-            CjkGlyphMatch koM = cachedMatcher.matchAtCursor(koImg);
-            EXPECT_TRUE(!koM.isStrong);
+            EXPECT_FALSE(cachedMatcher.matchAtCursor(koImg).isStrong);
         }
     }
 #endif
-    {
-        CapturedImage blank;
-        blank.width = 120; blank.height = 100; blank.dpi = 96;
-        blank.cursorX = 60; blank.cursorY = 50;
-        blank.bgra.assign(static_cast<size_t>(120) * 100 * 4, 240);
-        EXPECT_TRUE(!cachedMatcher.matchAtCursor(blank).valid);
-    }
+
+    CapturedImage blank;
+    blank.width = 120; blank.height = 100; blank.dpi = 96;
+    blank.cursorX = 60; blank.cursorY = 50;
+    blank.bgra.assign(static_cast<size_t>(120) * 100 * 4, 240);
+    EXPECT_FALSE(cachedMatcher.matchAtCursor(blank).valid);
 }

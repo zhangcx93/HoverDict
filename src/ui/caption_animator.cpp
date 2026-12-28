@@ -11,11 +11,8 @@ namespace ui {
 namespace {
 
 bool isGraphemeExtensionCp(uint32_t cp) {
-    if (cp < 0x0300u) return false;
-    return isUnicodeCombiningMarkCp(cp) ||
-           cp == 0x200Du ||
-           (cp >= 0x302Au && cp <= 0x302Fu) ||
-           (cp >= 0x1F3FBu && cp <= 0x1F3FFu);
+    return cp >= 0x0300u && (isUnicodeCombiningMarkCp(cp) || cp == 0x200Du ||
+                             (cp >= 0x302Au && cp <= 0x302Fu) || (cp >= 0x1F3FBu && cp <= 0x1F3FFu));
 }
 
 size_t advanceOneGraphemeCluster(const std::string& s, size_t pos) {
@@ -24,12 +21,8 @@ size_t advanceOneGraphemeCluster(const std::string& s, size_t pos) {
     while (pos < s.size()) {
         size_t probe = pos;
         const uint32_t nextCp = decodeUtf8Codepoint(s, probe);
-        if (prevCp == 0x200Du || isGraphemeExtensionCp(nextCp)) {
-            pos = probe;
-            prevCp = nextCp;
-        } else {
-            break;
-        }
+        if (prevCp == 0x200Du || isGraphemeExtensionCp(nextCp)) { pos = probe; prevCp = nextCp; }
+        else break;
     }
     return pos;
 }
@@ -114,41 +107,29 @@ bool isCaptionSpaceCp(uint32_t cp) {
     return cp <= 0x20u || cp == 0x00A0u || cp == 0x3000u;
 }
 
-// Advances by one atomic reveal unit at `startByte`:
-// - For unspaced scripts (Han/Kana/Thai/etc.), advances one grapheme cluster.
-// - For spaced scripts (Latin/Cyrillic/Arabic/Hangul/etc.), advances one complete word token
-//   (leading spaces + word + attached punctuation) so a partially revealed word at the right
-//   margin never wraps mid-word onto the next line and bounces.
+// Advances by one atomic reveal unit: one grapheme cluster on unspaced scripts, or one complete
+// word token on spaced scripts so a word at the right margin never wraps mid-word and bounces.
 size_t advanceOneRevealUnit(const std::string& s, size_t startByte, size_t& outClusters) {
     outClusters = 0;
     if (startByte >= s.size()) return s.size();
     size_t pos = startByte;
     while (pos < s.size()) {
         size_t probe = pos;
-        const uint32_t cp = decodeUtf8Codepoint(s, probe);
-        if (!isCaptionSpaceCp(cp)) break;
+        if (!isCaptionSpaceCp(decodeUtf8Codepoint(s, probe))) break;
         pos = advanceOneGraphemeCluster(s, pos);
         ++outClusters;
     }
     if (pos >= s.size()) return pos;
-
     size_t firstProbe = pos;
-    const uint32_t firstCp = decodeUtf8Codepoint(s, firstProbe);
-    if (isUnspacedScriptCp(firstCp)) {
-        const size_t next = advanceOneGraphemeCluster(s, pos);
+    if (isUnspacedScriptCp(decodeUtf8Codepoint(s, firstProbe))) {
         ++outClusters;
-        return next;
+        return advanceOneGraphemeCluster(s, pos);
     }
-
-    constexpr size_t kMaxAtomicWordClusters = 24u;
-    size_t wordClusters = 0;
-    while (pos < s.size() && wordClusters < kMaxAtomicWordClusters) {
+    for (size_t wordClusters = 0; pos < s.size() && wordClusters < 24u; ++wordClusters, ++outClusters) {
         size_t probe = pos;
         const uint32_t cp = decodeUtf8Codepoint(s, probe);
         if (isCaptionSpaceCp(cp) || isUnspacedScriptCp(cp)) break;
         pos = advanceOneGraphemeCluster(s, pos);
-        ++wordClusters;
-        ++outClusters;
     }
     return pos;
 }
@@ -238,9 +219,7 @@ size_t snapToSpacedWordEnd(const std::string& s, size_t pos) {
 
 size_t matchSubstantialCarriedBytes(const std::string& carried, const std::string& candidate) {
     const auto m = matchNormalizedPrefix(carried, candidate);
-    if (m.matchedCps > 0 && m.matchedCps == m.totalCarriedCps) {
-        return m.candidateMatchedBytes;
-    }
+    if (m.matchedCps > 0 && m.matchedCps == m.totalCarriedCps) return m.candidateMatchedBytes;
     if (m.matchedCps >= 4u && m.matchedCps * 3u >= m.totalCarriedCps * 2u) {
         return snapToSpacedWordEnd(candidate, m.candidateMatchedBytes);
     }
@@ -250,8 +229,7 @@ size_t matchSubstantialCarriedBytes(const std::string& carried, const std::strin
 size_t extractPeeledSplitStart(const std::string& prevShown, const std::string& newParentText) {
     const auto pm = matchNormalizedPrefix(newParentText, prevShown);
     const size_t cut = (pm.matchedCps > 0 && pm.matchedCps == pm.totalCarriedCps)
-        ? pm.candidateMatchedBytes
-        : longestCommonCpPrefixBytes(prevShown, newParentText);
+        ? pm.candidateMatchedBytes : longestCommonCpPrefixBytes(prevShown, newParentText);
     return skipSplitSeparatorsUtf8(prevShown, cut);
 }
 
@@ -268,12 +246,10 @@ size_t consumePeeledForChild(std::string& peeled, const std::string& childText) 
         peeled = (nextStart < peeled.size()) ? trimAscii(peeled.substr(nextStart)) : std::string{};
         return childText.size();
     }
-    const size_t direct = matchSubstantialCarriedBytes(peeled, childText);
-    if (direct > 0) {
+    if (const size_t direct = matchSubstantialCarriedBytes(peeled, childText)) {
         peeled.clear();
         return direct;
     }
-    // Tolerate a small edited parent tail at the front of `peeled` by scanning up to 24 clusters forward.
     size_t scan = 0;
     for (size_t step = 0; step < 24u && scan < peeled.size(); ++step) {
         size_t uClusters = 0;
@@ -286,8 +262,7 @@ size_t consumePeeledForChild(std::string& peeled, const std::string& childText) 
             peeled = (nextStart < sub.size()) ? trimAscii(sub.substr(nextStart)) : std::string{};
             return childText.size();
         }
-        const size_t subMatch = matchSubstantialCarriedBytes(sub, childText);
-        if (subMatch > 0) {
+        if (const size_t subMatch = matchSubstantialCarriedBytes(sub, childText)) {
             peeled.clear();
             return subMatch;
         }
@@ -296,8 +271,7 @@ size_t consumePeeledForChild(std::string& peeled, const std::string& childText) 
 }
 
 void snapLineState(CaptionTextAnimator::LineState& line, const std::string& text) {
-    line.shown = text;
-    line.target = text;
+    line.shown = line.target = text;
     line.budget = 0.0;
 }
 
@@ -419,16 +393,11 @@ bool CaptionTextAnimator::advanceLine(LineState& st, float dtSec, bool isTransla
     }
 
     const bool unspaced = isUnspacedDominantUtf8(st.target);
-    double baseCps = 0.0, slope = 0.0, maxCps = 0.0;
-    if (unspaced) {
-        baseCps = isTranslation ? (st.targetDone ? 78.0 : 62.0) : (st.targetDone ? 96.0 : 78.0);
-        slope   = 12.0;
-        maxCps  = 360.0;
-    } else {
-        baseCps = isTranslation ? (st.targetDone ? 140.0 : 110.0) : (st.targetDone ? 180.0 : 140.0);
-        slope   = 18.0;
-        maxCps  = 600.0;
-    }
+    const double baseCps = unspaced
+        ? (isTranslation ? (st.targetDone ? 78.0 : 62.0) : (st.targetDone ? 96.0 : 78.0))
+        : (isTranslation ? (st.targetDone ? 140.0 : 110.0) : (st.targetDone ? 180.0 : 140.0));
+    const double slope = unspaced ? 12.0 : 18.0;
+    const double maxCps = unspaced ? 360.0 : 600.0;
 
     const double cpsPerSec = std::clamp(baseCps + static_cast<double>(remClusters) * slope, baseCps, maxCps);
     st.budget += cpsPerSec * static_cast<double>(dtSec);
@@ -473,14 +442,19 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
     const FocusCursorState prevOrigCur = origCursor_;
     const FocusCursorState prevTransCur = transCursor_;
     const uint64_t prevLatestTailSegId = latestTailSegId_;
+    const uint64_t prevLatestOrigSegId = latestOrigSegId_;
     bool immediateVisualChanged = false;
+
+    auto isOrigVisibleInMode = [&](const CaptionSegment& s) {
+        return (displayMode != CaptionDisplayMode::TranslationOnly) ||
+               ((s.sameLanguage || !s.streaming) && s.translation.empty());
+    };
 
     latestTailSegId_ = segments.back().id;
     latestTailStreaming_ = segments.back().streaming;
     latestOrigSegId_ = latestTransSegId_ = 0;
     for (const auto& s : segments) {
-        const bool origVisible = (displayMode != CaptionDisplayMode::TranslationOnly) ||
-                                 (s.sameLanguage && s.translation.empty());
+        const bool origVisible = isOrigVisibleInMode(s);
         const bool transVisible = (displayMode != CaptionDisplayMode::OriginalOnly);
         if (origVisible && !s.original.empty()) latestOrigSegId_ = s.id;
         if (transVisible && !s.translation.empty()) latestTransSegId_ = s.id;
@@ -491,24 +465,16 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
     keepIds.reserve(segments.size() - firstIdx);
     for (size_t i = firstIdx; i < segments.size(); ++i) keepIds.insert(segments[i].id);
 
-    // Collect evicted segments' already-shown text (strictly segments removed from `segments`,
-    // not merely scrolled past the 10-row tracking tail) so `merge_prev` folds carry visible
-    // words straight onto the merged parent without re-typing from char 0.
-    struct EvictedTrack {
-        uint64_t mergeParentId = 0;
-        std::string shown;
-    };
-    std::vector<EvictedTrack> evictedOrigShown;
-    std::vector<EvictedTrack> evictedTransShown;
+    // Collect removed segments' shown text so `merge_prev` folds carry visible words without re-typing.
+    struct EvictedTrack { uint64_t mergeParentId = 0; std::string shown; };
+    std::vector<EvictedTrack> evictedOrigShown, evictedTransShown;
     if (!snapImmediate) {
         std::unordered_set<uint64_t> allSegIds;
         allSegIds.reserve(segments.size());
         for (const auto& s : segments) allSegIds.insert(s.id);
         auto findMergeParent = [&](uint64_t deadId) -> uint64_t {
             uint64_t best = 0;
-            for (const auto& s : segments) {
-                if (s.id < deadId && s.id > best) best = s.id;
-            }
+            for (const auto& s : segments) if (s.id < deadId && s.id > best) best = s.id;
             return best;
         };
         for (const auto& kv : anims_) {
@@ -572,8 +538,7 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                 }
                 if (carriedOrigBytes == 0 && carriedTransBytes == 0) continue;
 
-                const bool animOrig = (displayMode != CaptionDisplayMode::TranslationOnly) ||
-                                      (childSeg.sameLanguage && childSeg.translation.empty());
+                const bool animOrig = isOrigVisibleInMode(childSeg);
                 const bool animTrans = (displayMode != CaptionDisplayMode::OriginalOnly);
 
                 auto existingChild = anims_.find(childSeg.id);
@@ -715,8 +680,7 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
     for (size_t i = firstIdx; i < segments.size(); ++i) {
         const CaptionSegment& seg = segments[i];
         const bool isTail = (i + 1 == segments.size());
-        const bool animOrig = (displayMode != CaptionDisplayMode::TranslationOnly) ||
-                              (seg.sameLanguage && seg.translation.empty());
+        const bool animOrig = isOrigVisibleInMode(seg);
         const bool animTrans = (displayMode != CaptionDisplayMode::OriginalOnly);
 
         auto it = anims_.find(seg.id);
@@ -735,26 +699,35 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                     immediateVisualChanged = true;
                 }
             } else {
-                if (!animOrig) {
-                    sa.orig.shown = seg.original;
-                } else if (!sa.orig.target.empty() && advanceLine(sa.orig, 0.0f, false)) {
-                    anyOrigChanged = true;
-                    immediateVisualChanged = true;
+                if (!animOrig) sa.orig.shown = seg.original;
+                else if (!sa.orig.target.empty() && advanceLine(sa.orig, 0.0f, false)) {
+                    anyOrigChanged = immediateVisualChanged = true;
                 }
-                if (!animTrans) {
-                    sa.trans.shown = seg.translation;
-                } else if (!sa.trans.target.empty() && advanceLine(sa.trans, 0.0f, true)) {
-                    anyTransChanged = true;
-                    immediateVisualChanged = true;
+                if (!animTrans) sa.trans.shown = seg.translation;
+                else if (!sa.trans.target.empty() && advanceLine(sa.trans, 0.0f, true)) {
+                    anyTransChanged = immediateVisualChanged = true;
                 }
             }
             anims_.emplace(seg.id, std::move(sa));
         } else {
             auto& sa = it->second;
             sa.isTail = isTail;
+            const std::string heldMidTurnTrans =
+                (!snapImmediate && displayMode == CaptionDisplayMode::TranslationOnly &&
+                 seg.streaming && !seg.sameLanguage && seg.translation.empty())
+                    ? (!sa.trans.shown.empty() ? sa.trans.shown
+                                               : (prevLatestOrigSegId == seg.id ? sa.orig.shown : std::string{}))
+                    : std::string{};
             updateTarget(seg.id, sa.orig, seg.original, animOrig, anyOrigChanged, evictedOrigShown);
             sa.orig.targetDone = !seg.streaming;
-            updateTarget(seg.id, sa.trans, seg.translation, animTrans, anyTransChanged, evictedTransShown);
+            if (!heldMidTurnTrans.empty()) {
+                if (sa.trans.shown != heldMidTurnTrans || sa.trans.target != heldMidTurnTrans) {
+                    snapLineState(sa.trans, heldMidTurnTrans);
+                    immediateVisualChanged = true;
+                }
+            } else {
+                updateTarget(seg.id, sa.trans, seg.translation, animTrans, anyTransChanged, evictedTransShown);
+            }
             sa.trans.targetDone = !seg.streaming;
             if (snapImmediate) {
                 if ((animOrig && sa.orig.shown != sa.orig.target) ||
@@ -790,19 +763,12 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
     }
 
     for (auto it = anims_.begin(); it != anims_.end(); ) {
-        if (keepIds.find(it->first) == keepIds.end()) {
-            it = anims_.erase(it);
-            immediateVisualChanged = true;
-        } else {
-            ++it;
-        }
+        if (keepIds.find(it->first) == keepIds.end()) { it = anims_.erase(it); immediateVisualChanged = true; }
+        else ++it;
     }
     for (auto it = transfers_.begin(); it != transfers_.end(); ) {
-        if (snapImmediate || keepIds.find(it->toSegId) == keepIds.end()) {
-            it = transfers_.erase(it);
-        } else {
-            ++it;
-        }
+        if (snapImmediate || keepIds.find(it->toSegId) == keepIds.end()) it = transfers_.erase(it);
+        else ++it;
     }
 
     refreshCursorAnchors();
@@ -815,19 +781,13 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
         };
         snapCur(origCursor_, origTrackLive());
         snapCur(transCursor_, transTrackLive());
-        if (origCursor_.alpha != prevOrigCur.alpha || transCursor_.alpha != prevTransCur.alpha) {
-            immediateVisualChanged = true;
-        }
+        if (origCursor_.alpha != prevOrigCur.alpha || transCursor_.alpha != prevTransCur.alpha) immediateVisualChanged = true;
     } else {
         if (anyOrigChanged) origCursor_.holdTimerSec = 1.85f;
         if (anyTransChanged) transCursor_.holdTimerSec = 1.85f;
         if (prevLatestTailSegId != 0 && latestTailSegId_ > prevLatestTailSegId) {
-            if (origCursor_.segId != 0 && origCursor_.segId < latestTailSegId_ && !origCursor_.activelyStreaming) {
-                origCursor_.holdTimerSec = 0.0f;
-            }
-            if (transCursor_.segId != 0 && transCursor_.segId < latestTailSegId_ && !transCursor_.activelyStreaming) {
-                transCursor_.holdTimerSec = 0.0f;
-            }
+            if (origCursor_.segId != 0 && origCursor_.segId < latestTailSegId_ && !origCursor_.activelyStreaming) origCursor_.holdTimerSec = 0.0f;
+            if (transCursor_.segId != 0 && transCursor_.segId < latestTailSegId_ && !transCursor_.activelyStreaming) transCursor_.holdTimerSec = 0.0f;
         }
         if ((origCursor_.alpha > 0.01f && origCursor_.segId != prevOrigCur.segId) ||
             (transCursor_.alpha > 0.01f && transCursor_.segId != prevTransCur.segId)) {
@@ -838,10 +798,7 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
 }
 
 bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outVisualDirty, bool focusDimEnabled) {
-    bool anyTextChanged = false;
-    bool visualChanged = false;
-    bool origRevised = false;
-    bool transRevised = false;
+    bool anyTextChanged = false, visualChanged = false, origRevised = false, transRevised = false;
     for (auto& kv : anims_) {
         auto& sa = kv.second;
         bool lineOrigRev = false, lineTransRev = false;
@@ -864,7 +821,6 @@ bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outV
         }
     }
     if (anyTextChanged) visualChanged = true;
-
     if (!transfers_.empty()) {
         visualChanged = true;
         for (auto it = transfers_.begin(); it != transfers_.end(); ) {
@@ -873,7 +829,6 @@ bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outV
             else ++it;
         }
     }
-
     if (origRevised) origCursor_.correctPulse = 1.0f;
     if (transRevised) transCursor_.correctPulse = 1.0f;
 
@@ -911,33 +866,20 @@ bool CaptionTextAnimator::tick(float dtSec, bool sessionLiveUnpaused, bool* outV
             cur.correctPulse = 0.0f;
         } else if (cur.hasTargetPos) {
             if (!cur.hasVisualPos || cur.alpha <= 0.015f) {
-                cur.visualX = cur.targetX;
-                cur.visualFeedY = cur.targetFeedY;
-                cur.visualH = cur.targetH;
+                cur.visualX = cur.targetX; cur.visualFeedY = cur.targetFeedY; cur.visualH = cur.targetH;
                 cur.hasVisualPos = true;
             } else {
-                const float prevX = cur.visualX;
-                const float prevY = cur.visualFeedY;
+                const float prevX = cur.visualX, prevY = cur.visualFeedY;
                 const float effDt = std::min(dtSec, 0.024f);
                 const float k = 1.0f - std::exp(-20.0f * effDt);
-                float stepX = (cur.targetX - cur.visualX) * k;
-                float stepY = (cur.targetFeedY - cur.visualFeedY) * k;
-                const float stepLen = std::hypot(stepX, stepY);
-                const float maxStep = std::max(18.0f, 4200.0f * effDt);
-                if (stepLen > maxStep && stepLen > 1e-4f) {
-                    const float scale = maxStep / stepLen;
-                    stepX *= scale;
-                    stepY *= scale;
-                }
-                cur.visualX += stepX;
-                cur.visualFeedY += stepY;
-                cur.visualH += (cur.targetH - cur.visualH) * k;
+                float stepX = (cur.targetX - cur.visualX) * k, stepY = (cur.targetFeedY - cur.visualFeedY) * k;
+                const float stepLen = std::hypot(stepX, stepY), maxStep = std::max(18.0f, 4200.0f * effDt);
+                if (stepLen > maxStep && stepLen > 1e-4f) { stepX *= maxStep / stepLen; stepY *= maxStep / stepLen; }
+                cur.visualX += stepX; cur.visualFeedY += stepY; cur.visualH += (cur.targetH - cur.visualH) * k;
                 if (std::fabs(cur.targetX - cur.visualX) <= 0.25f) cur.visualX = cur.targetX;
                 if (std::fabs(cur.targetFeedY - cur.visualFeedY) <= 0.25f) cur.visualFeedY = cur.targetFeedY;
                 if (std::fabs(cur.targetH - cur.visualH) <= 0.12f) cur.visualH = cur.targetH;
-                if (std::fabs(cur.visualX - prevX) >= 0.05f || std::fabs(cur.visualFeedY - prevY) >= 0.05f) {
-                    visualChanged = true;
-                }
+                if (std::fabs(cur.visualX - prevX) >= 0.05f || std::fabs(cur.visualFeedY - prevY) >= 0.05f) visualChanged = true;
             }
         }
 
@@ -1010,8 +952,7 @@ void CaptionTextAnimator::expireCursorHolds() {
 }
 
 bool CaptionTextAnimator::hasActiveMotion(bool sessionLiveUnpaused, bool focusDimEnabled) const {
-    if (needsContinuousVSync(sessionLiveUnpaused, focusDimEnabled)) return true;
-    return hasPendingCursorHold(sessionLiveUnpaused);
+    return needsContinuousVSync(sessionLiveUnpaused, focusDimEnabled) || hasPendingCursorHold(sessionLiveUnpaused);
 }
 
 const std::string& CaptionTextAnimator::displayedOriginal(const CaptionSegment& seg) const {
@@ -1034,10 +975,9 @@ bool CaptionTextAnimator::isLineAnimating(uint64_t segId, bool isTranslation) co
     auto it = anims_.find(segId);
     if (it == anims_.end()) return false;
     if (isTranslation) {
-        if (it->second.trans.isAnimating()) return true;
-        return (displayMode_ == CaptionDisplayMode::TranslationOnly) &&
-               it->second.trans.target.empty() &&
-               it->second.orig.isAnimating();
+        return it->second.trans.isAnimating() ||
+               (displayMode_ == CaptionDisplayMode::TranslationOnly &&
+                it->second.trans.target.empty() && it->second.orig.isAnimating());
     }
     return it->second.orig.isAnimating();
 }

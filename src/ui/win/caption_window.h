@@ -175,6 +175,7 @@ private:
         uint64_t segmentId = 0;
         uint64_t layoutVersion = 0;
         bool isTranslation = false;
+        bool singlePrimary = false;
         size_t leadingTrimBytes = 0;
         float feedTopDip = 0.0f;
         std::shared_ptr<const LineTextBlob> text;
@@ -188,6 +189,7 @@ private:
         int fontPt = 0;
         UiLang uiLang = UiLang::En;
         bool singlePrimary = false;
+        bool cjkDominant = false;
         uint64_t layoutVersion = 0;
         uint64_t usedGen = 0;
         std::shared_ptr<const LineTextBlob> text;
@@ -203,6 +205,7 @@ private:
         float dpiScale = 0.0f;
         uint64_t key = 0;
         uint64_t layoutVersion = 0;
+        uint64_t lastUsedGen = 0;
         uint32_t styleKey = 0;
         float widthDip = 0.0f;
         float heightDip = 0.0f;
@@ -220,7 +223,7 @@ private:
             parentRt = nullptr;
             capWPx = capHPx = 0;
             dpiScale = 0.0f;
-            key = layoutVersion = 0;
+            key = layoutVersion = lastUsedGen = 0;
             styleKey = 0;
             widthDip = heightDip = padDip = 0.0f;
         }
@@ -313,6 +316,7 @@ private:
     AppIconHandles appIcons_;
     bool visible_ = false;
     bool minimized_ = false;
+    bool pausedByMinimize_ = false;
     bool dark_ = true;
     UiLang uiLang_ = UiLang::En;
     int fontSizePt_ = ui::kCaptionDefaultFontSizePt;
@@ -377,7 +381,8 @@ private:
     float scratchMaskScale_ = 0.0f;
     Microsoft::WRL::ComPtr<ID2D1BitmapRenderTarget> scratchMaskRt_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scratchMaskBr_;
-    std::array<ActiveLineSurface, 2> activeLineSurfs_{};
+    std::array<ActiveLineSurface, 4> activeLineSurfs_{};
+    uint64_t activeSurfUseSeq_ = 0;
     Microsoft::WRL::ComPtr<IDWriteRenderingParams> textRenderParams_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtOrigLatin_, fmtOrigCjk_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtTransLatin_, fmtTransCjk_;

@@ -54,29 +54,33 @@ struct StreamingResampler16k {
                         std::vector<int16_t>& appendOutMono16k);
 };
 
-// Wall-clock-accurate 1.0x real-time idle silence pacer for loopback/stream pauses.
+// Sample-duration-aware 1.0x real-time idle silence pacer for loopback/stream pauses.
 struct IdleSilencePacer16k {
-    uint64_t lastSampleClockMs = 0;
+    uint64_t coveredUntilMs = 0;
 
-    void reset(uint64_t nowMs = 0) { lastSampleClockMs = nowMs; }
-    void onRealSamples(uint64_t nowMs) { lastSampleClockMs = nowMs; }
+    void reset(uint64_t nowMs = 0) { coveredUntilMs = nowMs; }
+    void onRealSamples(uint64_t nowMs, size_t sampleCount = 0);
     size_t pollSilenceSamples(uint64_t nowMs, uint64_t idleThresholdMs = 28ULL);
 };
 
 // Stateful dual-stream 16 kHz mono FIFO mixer for AudioCaptureSource::Both (System + Microphone):
-// aligns independent endpoint packet sizes/cadences without mid-speech zero holes or 2x time-stretching,
-// zero-pads whichever stream pauses >32ms (e.g. silent WASAPI loopback while mic speaks), and bounds clock drift.
+// aligns independent endpoint packet sizes/cadences (including 100 ms macOS AVAudioEngine / Bluetooth HFP buffers)
+// without mid-speech zero holes or FIFO speech truncation, zero-pads whichever stream genuinely pauses, and bounds drift.
 struct DualStreamAudioMixer16k {
     std::vector<int16_t> sysFifo;
     std::vector<int16_t> micFifo;
     uint64_t lastSysPushMs = 0;
     uint64_t lastMicPushMs = 0;
+    uint64_t sysCoveredUntilMs = 0;
+    uint64_t micCoveredUntilMs = 0;
 
     void reset() {
         sysFifo.clear();
         micFifo.clear();
         lastSysPushMs = 0;
         lastMicPushMs = 0;
+        sysCoveredUntilMs = 0;
+        micCoveredUntilMs = 0;
     }
 
     void pushSystem(const int16_t* samples, size_t count, uint64_t nowMs);
@@ -86,6 +90,9 @@ struct DualStreamAudioMixer16k {
 
 // Computes normalized [0.0, 1.0] perceptual audio meter level from 16-bit PCM mono samples.
 float computePcm16MeterLevel(const int16_t* samples, size_t count);
+
+// Packet-duration-invariant exponential meter smoother so 10 ms Win32 and 50-100 ms macOS callbacks decay identically.
+float smoothPcm16MeterLevel(float prevLevel, const int16_t* samples, size_t count);
 
 // Computes linear RMS amplitude in [0.0, 1.0] from 16-bit PCM mono samples.
 float computePcm16Rms(const int16_t* samples, size_t count);
@@ -122,11 +129,11 @@ struct AdaptiveSpeechFrameStats {
     float appliedGain = 1.0f; // Final linear gain at end of buffer
 };
 
-// Transparent boost-only voice-band speech leveler + lookahead peak limiter:
-// - Passes normal & loud audio (>= -35 dBFS, e.g. pre-volume system audio) at 100% bit-exact 1.0x raw PCM
+// Transparent, monotonic boost-only voice-band speech leveler + lookahead peak limiter:
+// - Passes normal & loud audio (>= -27.5 dBFS, e.g. pre-volume system audio) at 100% bit-exact 1.0x raw PCM
 //   with zero downward compression and zero pause-to-pause pumping.
-// - Smoothly lifts genuinely sustained ultra-quiet speech (< -35 dBFS, e.g. distant mic or 10% in-app player
-//   slider) up to ~-25 dBFS capped by the measured background floor, dropping to 1.0x before loud bursts clip.
+// - Smoothly lifts sustained quiet speech monotonically up toward ~-27.5 dBFS capped by the measured
+//   background floor, advancing statistics strictly once per 20 ms (320 samples) regardless of OS packet size.
 struct AdaptiveSpeechLeveler16k {
     static constexpr size_t kMinBuckets = 12; // 12 x 160ms = 1.92s minimum-statistics window
 
@@ -136,11 +143,18 @@ struct AdaptiveSpeechLeveler16k {
     float minBuckets[kMinBuckets]{};
     uint32_t curBucket = 0;
     uint32_t bucketFrames = 0;
+    uint32_t subSampleProgress = 0;
+    uint32_t winZc = 0;
+    int32_t winRawPeak = 0;
+    double winRawSq = 0.0;
+    double winBandSq = 0.0;
     float noiseFloorBandRms = 0.0008f;
     float quietSpeechRms = 0.0f;
     float currentGain = 1.0f;
+    float latchedTargetGain = 1.0f;
     uint32_t voiceHoldFrames = 0;
     uint32_t quietVoiceFrames = 0;
+    bool lastFrameIsVoice = false;
 
     AdaptiveSpeechLeveler16k() { reset(); }
 
@@ -148,10 +162,17 @@ struct AdaptiveSpeechLeveler16k {
         hpPrevIn = hpPrevOut = lpPrevOut = 0.0f;
         for (size_t b = 0; b < kMinBuckets; ++b) minBuckets[b] = 0.0008f;
         curBucket = bucketFrames = 0;
+        subSampleProgress = 0;
+        winZc = 0;
+        winRawPeak = 0;
+        winRawSq = 0.0;
+        winBandSq = 0.0;
         noiseFloorBandRms = 0.0008f;
         quietSpeechRms = 0.0f;
         currentGain = 1.0f;
+        latchedTargetGain = 1.0f;
         voiceHoldFrames = quietVoiceFrames = 0;
+        lastFrameIsVoice = false;
     }
 
     AdaptiveSpeechFrameStats processInPlace(int16_t* samples, size_t count);

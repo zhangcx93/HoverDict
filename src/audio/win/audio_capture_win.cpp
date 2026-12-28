@@ -453,10 +453,8 @@ struct AudioCaptureEngine::Impl {
 
     void emitSamples(const int16_t* pcm, size_t count) {
         if (!pcm || count == 0) return;
-        const float rawLvl = computePcm16MeterLevel(pcm, count);
         const float prev = meterLevel.load(std::memory_order_relaxed);
-        const float smoothed = (rawLvl >= prev) ? (prev * 0.35f + rawLvl * 0.65f)
-                                                : (prev * 0.78f + rawLvl * 0.22f);
+        const float smoothed = smoothPcm16MeterLevel(prev, pcm, count);
         meterLevel.store(smoothed, std::memory_order_release);
 
         SamplesCallback cb;
@@ -579,16 +577,16 @@ struct AudioCaptureEngine::Impl {
                 mixer.drainReady(postDrainTick, true, true, mixBuf);
                 if (!mixBuf.empty()) {
                     emitSamples(mixBuf.data(), mixBuf.size());
-                    silencePacer.onRealSamples(postDrainTick);
+                    silencePacer.onRealSamples(postDrainTick, mixBuf.size());
                 } else if (size_t silN = silencePacer.pollSilenceSamples(postDrainTick); silN > 0) {
                     emitSamples(silenceBlock.data(), std::min(silN, silenceBlock.size()));
                 }
             } else if (!sysBuf.empty()) {
                 emitSamples(sysBuf.data(), sysBuf.size());
-                silencePacer.onRealSamples(postDrainTick);
+                silencePacer.onRealSamples(postDrainTick, sysBuf.size());
             } else if (!micBuf.empty()) {
                 emitSamples(micBuf.data(), micBuf.size());
-                silencePacer.onRealSamples(postDrainTick);
+                silencePacer.onRealSamples(postDrainTick, micBuf.size());
             } else if (sysStream.active || micStream.active) {
                 if (size_t silN = silencePacer.pollSilenceSamples(postDrainTick); silN > 0) {
                     // WASAPI Loopback stops delivering packets when system audio output is paused/idle.
