@@ -146,9 +146,10 @@ struct CaptionErrorState {
     bool asrUnconfigured = false;
     std::string translationError;
     std::string suppressedKey;
+    uint32_t transientSpecTimeouts = 0;
 
     bool recordAsr(const std::string& err, bool isUnconfigured = false);
-    bool recordTranslation(const std::string& err);
+    bool recordTranslation(const std::string& err, bool isFinalJob = true);
     bool clearAsr();
     bool clearTranslation();
     void clearAll();

@@ -259,13 +259,17 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
 
         const std::string wantModel = resolveEffectiveModelLocked(job.target.endpoint, job.target.model);
 
-        // Zero-waste in-flight promotion: only promote when the in-flight request has identical
-        // semantics (`!isGeminiDelta` because Gemini delta wire bodies differ between live vs final,
-        // AND matching `prevMergeSegId` so `<prev>` merge eligibility is never silently dropped!).
+        // Zero-waste in-flight promotion: promote when the in-flight request has identical content &
+        // semantics (exact trimmed text on structured segmenters so newly added FINAL punctuation isn't skipped,
+        // `!heldMulti` so held LA-2 multi-line splits release cleanly, and matching `prevMergeSegId`).
         if (job.isFinal && !normKey.empty()) {
+            const auto cit = completedBySeg_.find(job.segId);
+            const bool heldMulti = (cit != completedBySeg_.end() && cit->second.fromHeldMultiLine);
+            const std::string trimmedOrig = trimAscii(job.originalText);
             for (auto& slot : inFlight_) {
-                if (slot.segId == job.segId && slot.cancel && !slot.cancel->load(std::memory_order_acquire) &&
-                    !slot.isGeminiDelta &&
+                if (!heldMulti && slot.segId == job.segId && slot.cancel &&
+                    !slot.cancel->load(std::memory_order_acquire) &&
+                    (!slot.isStructuredSegmenter || slot.origRawText == trimmedOrig) &&
                     slot.prevMergeSegId == job.prevMergeSegId &&
                     slot.origNormKey == normKey && slot.targetLang == effTargetLang && slot.model == wantModel) {
                     slot.isFinal = true;
@@ -407,12 +411,13 @@ bool CaptionTranslationPool::popNextJob(QueuedEntry& outEntry,
             const std::string effLang = outEntry.job.target.targetLanguage.empty()
                 ? "Simplified Chinese" : outEntry.job.target.targetLanguage;
             const std::string slotModel = resolveEffectiveModelLocked(outEntry.job.target.endpoint, outEntry.job.target.model);
-            const bool isGemDelta = (ai_detail::detectCloudConnector(outEntry.job.target.endpoint) ==
-                                     ai_detail::CloudConnectorKind::GeminiNative) &&
-                                    !outEntry.job.target.isDedicatedMt;
+            const bool isStructSeg = !outEntry.job.target.isDedicatedMt &&
+                (outEntry.job.target.useLocalLinesSchema ||
+                 ai_detail::detectCloudConnector(outEntry.job.target.endpoint) == ai_detail::CloudConnectorKind::GeminiNative);
             inFlight_.push_back(InFlightSlot{
-                outEntry.job.segId, outEntry.revision, outEntry.job.isFinal, isGemDelta,
-                outEntry.job.prevMergeSegId, normalizeCaptionCompareKey(outEntry.job.originalText),
+                outEntry.job.segId, outEntry.revision, outEntry.job.isFinal, isStructSeg,
+                outEntry.job.prevMergeSegId, trimAscii(outEntry.job.originalText),
+                normalizeCaptionCompareKey(outEntry.job.originalText),
                 effLang, slotModel, outCancel, outPromotedFinal
             });
             if (outEntry.job.target.isLocalServer || ai_detail::isLocalEndpointUrl(outEntry.job.target.endpoint)) ++activeLocalCount_;
@@ -465,7 +470,9 @@ void CaptionTranslationPool::workerMain() {
                 const bool prevMergeChanged = (entry.job.prevMergeSegId != 0 &&
                                                cit->second.prevMergeSegId != entry.job.prevMergeSegId);
                 needFinalSplit = entry.job.isFinal && cit->second.fromHeldMultiLine;
-                if (cit->second.origNormKey == normKey && !prevMergeChanged && !needFinalSplit) {
+                const bool exactSegMatch = !(isGeminiDelta || isLocalLines) ||
+                                           trimAscii(cit->second.origText) == trimAscii(entry.job.originalText);
+                if (cit->second.origNormKey == normKey && exactSegMatch && !prevMergeChanged && !needFinalSplit) {
                     hasCompletedMatch = true;
                     cachedTrans = cit->second.translation;
                 } else if (!entry.job.existingTranslationDraft.empty() &&
@@ -506,9 +513,8 @@ void CaptionTranslationPool::workerMain() {
             return checkCurrentLocked(entry.job.isFinal || promotedFinal->load(std::memory_order_acquire));
         };
 
-        // Releases the `inFlight_` slot and invokes `emitFn(effFinal)` strictly serialized under `cbEmitMu_`
-        // after re-verifying monotonic currency so OS preemption can NEVER apply stale callbacks out of order!
-        auto releaseAndEmit = [&](bool cacheableOk, const std::string& cacheTrans, auto&& emitFn) {
+        // Releases `inFlight_` and invokes `emitFn(effFinal)` serialized under `cbEmitMu_` after currency verification.
+        auto releaseAndEmit = [&](bool jobOk, bool cacheableOk, const std::string& cacheTrans, auto&& emitFn) {
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 for (auto it = inFlight_.begin(); it != inFlight_.end(); ++it) {
@@ -519,13 +525,16 @@ void CaptionTranslationPool::workerMain() {
             cv_.notify_all();
 
             ScopedPoolCallbackEmit emitScope(this, cbEmitMu_, entry.revision);
-            bool stillCurrent = false;
-            bool effFinal = false;
+            bool stillCurrent = false, effFinal = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 effFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
                 stillCurrent = checkCurrentLocked(effFinal);
-                if (stillCurrent) {
+                if (stillCurrent && !jobOk && !effFinal) {
+                    auto lit = latestRevBySeg_.find(entry.job.segId);
+                    if (lit != latestRevBySeg_.end() && lit->second > entry.revision) stillCurrent = false;
+                }
+                if (stillCurrent && jobOk) {
                     auto& applied = latestAppliedRevBySeg_[entry.job.segId];
                     if (entry.revision > applied) applied = entry.revision;
                     consecutiveSpecCancelsBySeg_.erase(entry.job.segId);
@@ -541,12 +550,10 @@ void CaptionTranslationPool::workerMain() {
         };
 
         if (hasCompletedMatch) {
-            releaseAndEmit(false, {}, [&](bool effFinal) {
+            releaseAndEmit(true, false, {}, [&](bool effFinal) {
                 logInfo("LiveCaption [Translate dedup] seg=" + std::to_string(entry.job.segId) +
                         (effFinal ? " (final)" : " (live)") + " reused cached translation (0 tokens)");
-                if (cbs.onFinished) {
-                    cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, cachedTrans, effFinal, {});
-                }
+                if (cbs.onFinished) cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, cachedTrans, effFinal, {});
             });
             continue;
         }
@@ -555,24 +562,21 @@ void CaptionTranslationPool::workerMain() {
         if (entry.job.target.isBuiltinLocal && cbs.prepareLocalLlm) {
             std::string wakeErr;
             if (!cbs.prepareLocalLlm(cfg, cancel.get(), localGuard, wakeErr)) {
-                releaseAndEmit(false, {}, [&](bool effFinal) {
-                    if (cbs.onFinished) {
-                        cbs.onFinished(entry.job.sessionGen, entry.job.segId, false, {}, effFinal, wakeErr);
-                    }
+                releaseAndEmit(false, false, {}, [&](bool effFinal) {
+                    if (cbs.onFinished) cbs.onFinished(entry.job.sessionGen, entry.job.segId, false, {}, effFinal, wakeErr);
                 });
                 continue;
             }
         }
 
         if (entry.job.prevMergeSegId == 0 && captionTextAlreadyPureTargetLang(entry.job.originalText, targetLang)) {
-            releaseAndEmit(false, {}, [&](bool effFinal) {
+            releaseAndEmit(true, false, {}, [&](bool effFinal) {
                 if (cbs.onFinished) cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, {}, effFinal, {});
             });
             continue;
         }
         const std::string destLang = targetLang;
-        // On local plain-text endpoints, keep `allowSameSentinel` constant (`true`) so system prompt stays
-        // 100% immutable across utterances (preserving llama-server KV prompt cache!).
+        // Keep `allowSameSentinel` constant (`true`) on local plain-text endpoints so llama-server KV prompt cache is preserved.
         const bool allowSameSentinel = !isGeminiDelta && !isLocalLines &&
                                        (isLocal || captionTextCanPlausiblyBeTargetLang(entry.job.originalText, destLang));
 
@@ -581,11 +585,10 @@ void CaptionTranslationPool::workerMain() {
         req.model = activeModel;
         req.apiKey = entry.job.target.apiKey;
         req.maxTokens = (isGeminiDelta || isLocalLines) ? 512 : 320;
-        req.timeoutMs = isLocal ? 9000 : (entry.job.isFinal ? 7500 : 5500);
+        req.timeoutMs = isLocal ? 9000 : (entry.job.isFinal ? 7500 : 6500);
         req.cancelFlag = cancel.get();
         req.allowLocalTransientRetry = isLocal;
-        // Reserve TTFB hedging strictly for FINAL turns (speculative drafts are already superseded every ~1s!).
-        req.allowHedge = !isLocal && entry.job.isFinal;
+        req.allowHedge = !isLocal;
 
         bool sentDraftInReq = false;
         auto configureRequestBody = [&](bool includeDraft, bool permitSame) {
@@ -599,7 +602,6 @@ void CaptionTranslationPool::workerMain() {
                 ? (isHelium ? ai_detail::AiJsonSchemaKind::None : ai_detail::AiJsonSchemaKind::CaptionLiveDelta)
                 : (isLocalLines ? ai_detail::AiJsonSchemaKind::CaptionLocalLines : ai_detail::AiJsonSchemaKind::None);
 
-            const bool effIsFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
             sentDraftInReq = false;
             if (isGeminiDelta) {
                 req.systemPrompt = isHelium
@@ -611,20 +613,14 @@ void CaptionTranslationPool::workerMain() {
                 if (!entry.job.prevMergeOriginal.empty()) {
                     req.userText += "<prev>\n" + neutralizeCaptionPromptTags(entry.job.prevMergeOriginal) + "\n</prev>\n";
                 }
-                if (!effIsFinal && includeDraft && !prevTransForDelta.empty()) {
+                if (includeDraft && !needFinalSplit && !prevTransForDelta.empty()) {
                     if (!prevOrigForDelta.empty()) {
                         req.userText += "Previous speech: " + neutralizeCaptionPromptTags(prevOrigForDelta) + "\n";
                     }
                     req.userText += "Already on screen: " + neutralizeCaptionPromptTags(prevTransForDelta) + "\n";
                     sentDraftInReq = true;
-                } else if (effIsFinal && includeDraft && !needFinalSplit &&
-                           !prevTransForDelta.empty() && entry.job.prevMergeOriginal.empty()) {
-                    // Single compact anchor line on non-split FINAL prevents end-of-sentence wording flashes!
-                    req.userText += "Already on screen: " + neutralizeCaptionPromptTags(prevTransForDelta) + "\n";
-                    sentDraftInReq = true;
                 }
-                req.userText += std::string("Current speech (") + (effIsFinal ? "final" : "live") + "): " +
-                                neutralizeCaptionPromptTags(entry.job.originalText);
+                req.userText += "Current speech: " + neutralizeCaptionPromptTags(entry.job.originalText);
             } else if (isLocalLines) {
                 req.systemPrompt = buildLocalCaptionLinesSystemPrompt(destLang, entry.job.sceneContextBlock);
                 if (!entry.job.priorDialoguePairs.empty()) {
@@ -664,15 +660,14 @@ void CaptionTranslationPool::workerMain() {
                     }
                 }
                 const bool hasRefCtx = !req.userText.empty();
-                const char* spanKind = (!barePromptOnly && !effIsFinal) ? "unfinished live spoken fragment" : "spoken subtitle";
-                const std::string fragNote = (!barePromptOnly && !effIsFinal)
-                    ? "; do NOT invent endings or add a trailing period unless present" : "";
+                const std::string fragNote = !barePromptOnly
+                    ? "; omit a trailing period if the sentence is unfinished" : "";
                 req.userText += permitSame
-                    ? (std::string("Translate ONLY the following ") + spanKind + " into natural " + destLang +
+                    ? (std::string("Translate ONLY the following spoken subtitle into natural ") + destLang +
                        (hasRefCtx ? " (use <scene>/<ctx> for terminology and pronouns only; never repeat them; " : " (") +
                        "if already completely in " + destLang + ", output [SAME]; keep any " + destLang +
                        " words as-is" + fragNote + "):\n" + entry.job.originalText)
-                    : (std::string("Translate ONLY the following ") + spanKind + " into natural " + destLang +
+                    : (std::string("Translate ONLY the following spoken subtitle into natural ") + destLang +
                        (hasRefCtx ? (" (use <scene>/<ctx> for terminology and pronouns only; never repeat them" + fragNote + ")")
                                   : (fragNote.empty() ? "" : (" (" + fragNote.substr(2) + ")"))) +
                        ":\n" + entry.job.originalText);
@@ -690,8 +685,7 @@ void CaptionTranslationPool::workerMain() {
                     req.userText += "<draft>" + neutralizeCaptionPromptTags(entry.job.existingTranslationDraft) + "</draft>\n";
                     sentDraftInReq = true;
                 }
-                req.userText += std::string(effIsFinal ? "<text status=\"final\">" : "<text status=\"live\">") +
-                                neutralizeCaptionPromptTags(entry.job.originalText) + "</text>";
+                req.userText += "<text>" + neutralizeCaptionPromptTags(entry.job.originalText) + "</text>";
             }
         };
         configureRequestBody(/*includeDraft=*/true, /*permitSame=*/allowSameSentinel);
@@ -972,7 +966,7 @@ void CaptionTranslationPool::workerMain() {
 
         if (!committedSplit.empty()) {
             const uint64_t elapsedMs = platform::monotonicMs() - t0;
-            releaseAndEmit(false, {}, [&](bool effFinal) {
+            releaseAndEmit(true, false, {}, [&](bool effFinal) {
                 logInfo("LiveCaption [Translate " + activeModel + "] seg=" + std::to_string(entry.job.segId) +
                         (didMergePrev ? (" merge_prev=" + std::to_string(entry.job.prevMergeSegId)) : "") +
                         " committed=" + std::to_string(committedSplit.size()) +
@@ -1007,7 +1001,7 @@ void CaptionTranslationPool::workerMain() {
 
         if (isHoldNoop) {
             const uint64_t elapsedMs = platform::monotonicMs() - t0;
-            releaseAndEmit(false, {}, [&](bool effFinal) {
+            releaseAndEmit(true, false, {}, [&](bool effFinal) {
                 logInfo("LiveCaption [Translate " + activeModel + "] seg=" + std::to_string(entry.job.segId) +
                         (effFinal ? " (final-hold)" : " (live-hold)") +
                         " latency=" + std::to_string(elapsedMs) + "ms" +
@@ -1021,7 +1015,7 @@ void CaptionTranslationPool::workerMain() {
 
         const bool okDone = resp.ok && (isSameLang || suppressedEcho || !finalTrans.empty());
         const uint64_t elapsedMs = platform::monotonicMs() - t0;
-        releaseAndEmit(okDone && !suppressedEcho, finalTrans, [&](bool effFinal) {
+        releaseAndEmit(okDone, okDone && !suppressedEcho, finalTrans, [&](bool effFinal) {
             if (okDone) {
                 logInfo("LiveCaption [Translate " + activeModel + "] seg=" + std::to_string(entry.job.segId) +
                         (effFinal ? " (final)" : " (live)") +

@@ -278,7 +278,7 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
                 changed = true;
             } else {
                 if (isFinalJob) { reconciler_.markSegmentTranslationDone(segId); changed = true; }
-                if (!err.empty() && err != "Cancelled" && errorState_.recordTranslation(err)) changed = true;
+                if (!err.empty() && err != "Cancelled" && errorState_.recordTranslation(err, isFinalJob)) changed = true;
             }
         }
         if (isFinalJob) contextAccumulator_.notifyFinalizedSegment(sessGen);
@@ -383,7 +383,8 @@ void CaptionOrchestrator::handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate
             if (!glossary.empty() && !probe.empty()) probe = applyGlossaryAsrTrapRepairs(probe, glossary);
             if (!probe.empty()) {
                 turnSameLang = evaluateCaptionTurnSameLanguage(
-                    update.detectedLanguageCode, cfg.targetLanguage, probe, update.isFinal, streamSameLang_);
+                    update.detectedLanguageCode, cfg.targetLanguage,
+                    reconciler_.withActiveMergedTurnPrefix(update.turnId, probe), update.isFinal, streamSameLang_);
             }
             if (update.hasNativeTranslation && !trimAscii(update.nativeTranslation).empty()) {
                 turnSameLang = streamSameLang_ = false;

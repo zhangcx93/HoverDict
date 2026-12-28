@@ -3,6 +3,12 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.6.4 (2026-12-28)
+
+- Added retrospective, content-driven Live Caption line splitting for fast and jump-cut edited speech: Stage-2 LLMs now judge sentence and clause breakpoints purely from grammar and meaning (independent of live/final ASR event state), monotonically peeling off completed leading thoughts into concise subtitle rows as soon as subsequent words confirm the boundary
+- Improved upstream Gemini Live audio-boundary and VAD accuracy without text-overlap workarounds: used server ACTIVITY_END audio offsets for rollover handover with post-pause consonant-onset rescue, replaced 1 ms RX timestamp polling with monotonic sequence counters, kept normal/loud system audio at bit-exact 1.0x raw PCM via boost-only leveling, and stabilized dot/underscore tech identifiers (e.g. imageres.dll) during language detection
+- Eliminated false-alarm connection-timeout banners on transient speculative Stage-2 delays: enabled adaptive token-bucket TTFB hedging on cloud live translation drafts, suppressed failure callbacks from already-superseded speculative revisions, and avoided flashing the network timeout banner on single isolated speculative delays while surfacing real server errors and persistent timeouts immediately
+
 ## v1.6.3 (2026-12-27)
 
 - Fixed Live Caption collapsing previously split subtitle rows into one giant line when pausing a video or ending a long continuous turn: replaced the brittle leading-8-character check with full-turn script-adaptive n-gram survival and proportional truncation bounds so normal ASR final revisions never trigger false turn rollbacks

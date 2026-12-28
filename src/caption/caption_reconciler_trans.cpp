@@ -38,8 +38,11 @@ bool CaptionReconciler::updateSegmentTranslation(uint64_t segId,
 
     const bool openUnfinalized = isOpenTurnUnfinalizedSegment(segId);
 
-    // A late speculative (!isFinalTranslation) update must never reopen or overwrite a finalized turn!
-    if (!isFinalTranslation && (seg->sameLanguage || !openUnfinalized)) {
+    // A late speculative (!isFinalTranslation) update must never reopen a finalized turn or overwrite
+    // a turn whose latest ASR frame was OriginalOnly / confirmed same-language. When a Stage-2-confirmed
+    // `sameLanguage` interim is held visually bold while Stage-2 re-evaluates extended text,
+    // `openTurnHadNonExpectOrConfirmedSame_` is false so a real translation can atomically land.
+    if (!isFinalTranslation && (!openUnfinalized || (seg->sameLanguage && openTurnHadNonExpectOrConfirmedSame_))) {
         return false;
     }
 

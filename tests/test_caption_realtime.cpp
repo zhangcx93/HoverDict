@@ -522,7 +522,11 @@ void testRealtimeStreamingCaptionPipeline() {
         EXPECT_TRUE(!gSetup.get("setup").get("inputAudioTranscription").has("mode"));
         EXPECT_TRUE(gSetup.get("setup").get("inputAudioTranscription").get("languageCodes").isArray());
         EXPECT_EQ(gSetup.get("setup").get("inputAudioTranscription").get("customVocabulary").asArray().size(), static_cast<size_t>(2));
-        EXPECT_TRUE(!gSetup.get("setup").has("realtimeInputConfig"));
+        EXPECT_EQ(gSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").get("startOfSpeechSensitivity").asString(),
+                  std::string("START_SENSITIVITY_HIGH"));
+        EXPECT_TRUE(!gSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").has("endOfSpeechSensitivity"));
+        EXPECT_TRUE(!gSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").has("prefixPaddingMs"));
+        EXPECT_TRUE(!gSetup.get("setup").get("realtimeInputConfig").get("automaticActivityDetection").has("silenceDurationMs"));
         EXPECT_TRUE(!gSetup.get("setup").has("sessionResumption"));
         EXPECT_TRUE(!gSetup.get("setup").has("contextWindowCompression"));
 
@@ -2079,7 +2083,11 @@ void testRealtimeStreamingCaptionPipeline() {
             EXPECT_EQ(vocab[2].asString(), std::string("Cellular Automata"));
         }
         EXPECT_TRUE(!sDed.get("inputAudioTranscription").has("mode"));
-        EXPECT_TRUE(!sDed.has("realtimeInputConfig"));
+        EXPECT_EQ(sDed.get("realtimeInputConfig").get("automaticActivityDetection").get("startOfSpeechSensitivity").asString(),
+                  std::string("START_SENSITIVITY_HIGH"));
+        EXPECT_TRUE(!sDed.get("realtimeInputConfig").get("automaticActivityDetection").has("endOfSpeechSensitivity"));
+        EXPECT_TRUE(!sDed.get("realtimeInputConfig").get("automaticActivityDetection").has("prefixPaddingMs"));
+        EXPECT_TRUE(!sDed.get("realtimeInputConfig").get("automaticActivityDetection").has("silenceDurationMs"));
         EXPECT_TRUE(!sDed.has("sessionResumption"));
         EXPECT_TRUE(!sDed.has("contextWindowCompression"));
         EXPECT_TRUE(!sDed.has("systemInstruction"));
@@ -3526,8 +3534,10 @@ void testRealtimeStreamingCaptionPipeline() {
             }
             EXPECT_EQ(rawHttpBodies.size(), static_cast<size_t>(2));
             if (rawHttpBodies.size() == 2) {
-                EXPECT_TRUE(rawHttpBodies[0].find("status=\\\"live\\\"") != std::string::npos);
-                EXPECT_TRUE(rawHttpBodies[1].find("status=\\\"final\\\"") != std::string::npos);
+                EXPECT_TRUE(rawHttpBodies[0].find("status=") == std::string::npos);
+                EXPECT_TRUE(rawHttpBodies[1].find("status=") == std::string::npos);
+                EXPECT_TRUE(rawHttpBodies[0].find("<text>When we tested the rolling</text>") != std::string::npos);
+                EXPECT_TRUE(rawHttpBodies[1].find("<text>When we tested the rolling window.</text>") != std::string::npos);
                 EXPECT_TRUE(rawHttpBodies[0].find("trailing period") != std::string::npos);
             }
         }
@@ -4731,7 +4741,10 @@ void testRealtimeStreamingCaptionPipeline() {
             "gemini-transcribe-live-1", /*isDedicatedTranscribe=*/true, /*minimalSetup=*/false,
             {}, "Sergniaz, Abyss", {});
         EXPECT_TRUE(trSetup.find("\"mode\"") == std::string::npos);
-        EXPECT_TRUE(trSetup.find("realtimeInputConfig") == std::string::npos);
+        EXPECT_TRUE(trSetup.find("\"startOfSpeechSensitivity\":\"START_SENSITIVITY_HIGH\"") != std::string::npos);
+        EXPECT_TRUE(trSetup.find("endOfSpeechSensitivity") == std::string::npos);
+        EXPECT_TRUE(trSetup.find("prefixPaddingMs") == std::string::npos);
+        EXPECT_TRUE(trSetup.find("silenceDurationMs") == std::string::npos);
 
         const std::string ltSetup = buildGeminiLiveTranslateSetupJson(
             "gemini-4-live-translate", "zh-Hans", /*minimalSetup=*/false,
@@ -5905,6 +5918,11 @@ void testRealtimeStreamingCaptionPipeline() {
                 const std::string hSys = buildGeminiHeliumDeltaSystemPrompt("Simplified Chinese", {});
                 EXPECT_TRUE(hSys.find("Output ONLY tagged lines") != std::string::npos);
                 EXPECT_TRUE(hSys.find("A:<") != std::string::npos && hSys.find("T:<") != std::string::npos);
+                EXPECT_TRUE(hSys.find("status=") == std::string::npos);
+                EXPECT_TRUE(hSys.find("Retrospective split") != std::string::npos);
+                const std::string gSys = buildGeminiLiveDeltaSystemPrompt("Simplified Chinese", {});
+                EXPECT_TRUE(gSys.find("status=") == std::string::npos);
+                EXPECT_TRUE(gSys.find("Retrospective split") != std::string::npos);
 
                 // 2. Helium `A:` preserves intentional leading space for spaced scripts, trims before CJK/punct
                 CaptionLiveDeltaParsed dAEn, dACjk, dTFin, dMulti, dPMerge, dSame, dKeep;
@@ -7908,6 +7926,785 @@ void testRealtimeStreamingCaptionPipeline() {
                                     { "I just do not think it is going to make philosophy redundant.", "T4" },
                                     { "And if AI really does make philosophy obsolete, philosophers will spend the next fifty years debating whether that actually happened.", "T5" }
                                 }));
+                                // 6) Regression: voiceActivity.audioOffset parsing, lossless post-audioOffset rollover replay,
+                                //    and zero double-TX_POKE on ACTIVITY_START!
+                                {
+                                    GeminiLiveServerEvent offEv1, offEv2, offBad;
+                                    EXPECT_TRUE(parseGeminiLiveServerMessage(
+                                        "{\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"95.080s\"}}", offEv1));
+                                    EXPECT_TRUE(offEv1.voiceActivityEnd && offEv1.hasVoiceActivityOffset);
+                                    EXPECT_EQ(offEv1.voiceActivityOffsetMs, 95080ULL);
+                                    EXPECT_TRUE(parseGeminiLiveServerMessage(
+                                        "{\"voiceActivity\":{\"type\":\"ACTIVITY_START\",\"audioOffset\":\"12s\"}}", offEv2));
+                                    EXPECT_TRUE(offEv2.voiceActivityStart && offEv2.hasVoiceActivityOffset);
+                                    EXPECT_EQ(offEv2.voiceActivityOffsetMs, 12000ULL);
+                                    EXPECT_TRUE(parseGeminiLiveServerMessage(
+                                        "{\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"-1.0s\"}}", offBad));
+                                    EXPECT_TRUE(!offBad.hasVoiceActivityOffset);
+
+                                    // (a) Rollover replay (strict non-overlapping partition + guaranteed 500ms zero primer):
+                                    //     Conn 1 sends primer 500ms + 500ms Turn 1 ([500..1000ms], ~5k peak) + 0ms gap
+                                    //     + 400ms Turn 2 ([1000..1400ms], ~18k peak) = 1400ms total.
+                                    //     Server ends Turn 1 at audioOffset="1.000s" (>= soft token rollover):
+                                    //     Conn 2 MUST receive a 500ms zero primer (8000 samples, pk==0), ZERO pre-1.000s
+                                    //     Turn 1 overlap chunks, and all 4 post-1.000s Turn 2 chunks!
+                                    std::atomic<int> rrConnIdx{ 0 };
+                                    std::atomic<size_t> rrConn2LeadingZeroSamples{ 0 };
+                                    std::atomic<int> rrConn2Turn1OverlapChunks{ 0 };
+                                    std::atomic<int> rrConn2AudibleChunks{ 0 };
+                                    std::atomic<int> rrConn2MatchedMarkerChunks{ 0 };
+                                    std::mutex rrMu;
+                                    std::condition_variable rrCv;
+                                    std::vector<std::string> rrFinals;
+                                    LoopbackMockWsServer rrSrv;
+                                    EXPECT_TRUE(rrSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                                        const int cid = ++rrConnIdx;
+                                        uint8_t op = 0; std::string msg;
+                                        if (!cc.recvMsg(op, msg)) return;
+                                        cc.sendText("{\"setupComplete\":{}}");
+                                        int audioN = 0;
+                                        while (cc.recvMsg(op, msg)) {
+                                            if (op == 0x8) break;
+                                            JsonValue j;
+                                            if (!JsonValue::parse(msg, j)) continue;
+                                            const auto& audioObj = j.get("realtimeInput").get("audio");
+                                            if (!audioObj.isObject()) continue;
+                                            ++audioN;
+                                            const std::string b64 = audioObj.get("data").asString();
+                                            std::vector<uint8_t> raw;
+                                            raw.reserve((b64.size() * 3u) / 4u);
+                                            uint32_t acc = 0; int bits = 0;
+                                            for (unsigned char ch : b64) {
+                                                int v = (ch >= 'A' && ch <= 'Z') ? (ch - 'A')
+                                                      : (ch >= 'a' && ch <= 'z') ? (ch - 'a' + 26)
+                                                      : (ch >= '0' && ch <= '9') ? (ch - '0' + 52)
+                                                      : (ch == '+') ? 62 : (ch == '/') ? 63 : -1;
+                                                if (v < 0) continue;
+                                                acc = (acc << 6) | static_cast<uint32_t>(v);
+                                                bits += 6;
+                                                if (bits >= 8) { bits -= 8; raw.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu)); }
+                                            }
+                                            int32_t pk = 0;
+                                            for (size_t bi = 0; bi + 1u < raw.size(); bi += 2u) {
+                                                const int16_t s = static_cast<int16_t>(
+                                                    static_cast<uint16_t>(raw[bi]) | (static_cast<uint16_t>(raw[bi + 1u]) << 8));
+                                                pk = std::max(pk, std::abs(static_cast<int32_t>(s)));
+                                            }
+                                            if (cid == 1 && audioN == 10) { // 1 primer (500ms) + 9x100ms audio = 1400ms socket time
+                                                cc.sendText(
+                                                    "{\"serverContent\":{\"inputTranscription\":{\"text\":\"Turn one.\",\"languageCode\":\"zh\"}},"
+                                                    "\"usageMetadata\":{\"promptTokenCount\":220,\"responseTokenCount\":20,\"totalTokenCount\":240}}");
+                                                cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"1.000s\"}}");
+                                            } else if (cid == 2) {
+                                                if (pk == 0 && rrConn2AudibleChunks.load() == 0) {
+                                                    rrConn2LeadingZeroSamples.fetch_add(raw.size() / 2u);
+                                                } else if (pk > 500) {
+                                                    ++rrConn2AudibleChunks;
+                                                    if (pk < 10000) ++rrConn2Turn1OverlapChunks;
+                                                    if (pk >= 14000 && ++rrConn2MatchedMarkerChunks == 4) {
+                                                        cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Replayed opening ok.\",\"languageCode\":\"zh\"}}}");
+                                                        rrCv.notify_all();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }));
+                                    RealtimeCaptionSession rrRt;
+                                    RealtimeSessionConfig rrCfg;
+                                    rrCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                                    rrCfg.endpoint = "http://127.0.0.1:" + std::to_string(rrSrv.port()) + "/v1beta";
+                                    rrCfg.apiKey = "test-key";
+                                    rrCfg.freshRolloverSoftTokens = 200;
+                                    rrCfg.freshRolloverHardTokens = 300;
+                                    RealtimeCaptionCallbacks rrCbs;
+                                    rrCbs.onFinalTranscript = [&](const std::string& t) {
+                                        std::lock_guard<std::mutex> lk(rrMu);
+                                        rrFinals.push_back(t);
+                                        rrCv.notify_all();
+                                    };
+                                    rrRt.start(rrCfg, std::move(rrCbs));
+                                    for (int i = 0; i < 80 && !rrRt.isConnected(); ++i) platform::sleepMs(15);
+                                    auto makeAmpSpeech = [](int ms, float amp) {
+                                        const size_t n = static_cast<size_t>((kCaptionSampleRate * ms) / 1000);
+                                        std::vector<int16_t> out(n);
+                                        for (size_t i = 0; i < n; ++i) {
+                                            out[i] = static_cast<int16_t>(amp * 32767.0 * std::sin(2.0 * 3.14159265 * 440.0 * static_cast<double>(i) / 16000.0));
+                                        }
+                                        return out;
+                                    };
+                                    auto rrPart1 = makeAmpSpeech(500, 0.15f);
+                                    auto rrPart2 = makeAmpSpeech(400, 0.55f);
+                                    rrRt.pushPcm16(rrPart1.data(), rrPart1.size());
+                                    rrRt.pushPcm16(rrPart2.data(), rrPart2.size());
+                                    {
+                                        std::unique_lock<std::mutex> lk(rrMu);
+                                        rrCv.wait_for(lk, std::chrono::seconds(4), [&]() { return rrFinals.size() >= 2; });
+                                    }
+                                    rrRt.stop();
+                                    rrSrv.stop();
+                                    EXPECT_EQ(rrConnIdx.load(), 2);
+                                    EXPECT_TRUE(rrConn2LeadingZeroSamples.load() >= 8000u);
+                                    EXPECT_EQ(rrConn2Turn1OverlapChunks.load(), 0);
+                                    EXPECT_EQ(rrConn2AudibleChunks.load(), 4);
+                                    EXPECT_EQ(rrConn2MatchedMarkerChunks.load(), 4);
+                                    EXPECT_EQ(rrFinals.size(), static_cast<size_t>(2));
+
+                                    // (b) No double-TX_POKE on ACTIVITY_START: server stays quiet past poke threshold (1 poke),
+                                    //     then opens a turn via ACTIVITY_START -> client MUST NOT send a second audioStreamEnd!
+                                    std::atomic<int> pkPokeCount{ 0 };
+                                    std::atomic<bool> pkSawActStart{ false };
+                                    std::mutex pkMu;
+                                    std::condition_variable pkCv;
+                                    std::vector<std::string> pkFinals;
+                                    LoopbackMockWsServer pkSrv;
+                                    EXPECT_TRUE(pkSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                                        uint8_t op = 0; std::string msg;
+                                        if (!cc.recvMsg(op, msg)) return;
+                                        cc.sendText("{\"setupComplete\":{}}");
+                                        while (cc.recvMsg(op, msg)) {
+                                            if (op == 0x8) break;
+                                            JsonValue j;
+                                            if (!JsonValue::parse(msg, j)) continue;
+                                            if (j.get("realtimeInput").get("audioStreamEnd").asBool(false)) {
+                                                const int n = ++pkPokeCount;
+                                                if (n == 1 && !pkSawActStart.exchange(true, std::memory_order_acq_rel)) {
+                                                    // Server opens active speech right after first poke; wait 220ms before FINAL!
+                                                    cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\",\"audioOffset\":\"0.600s\"}}");
+                                                    platform::sleepMs(220);
+                                                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Intact after start.\",\"languageCode\":\"zh\"}}}");
+                                                    cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"0.900s\"}}");
+                                                    pkCv.notify_all();
+                                                }
+                                            }
+                                        }
+                                    }));
+                                    RealtimeCaptionSession pkRt;
+                                    RealtimeSessionConfig pkCfg;
+                                    pkCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                                    pkCfg.endpoint = "http://127.0.0.1:" + std::to_string(pkSrv.port()) + "/v1beta";
+                                    pkCfg.apiKey = "test-key";
+                                    pkCfg.stallWatchdogMs = 600; // Poke = 400ms
+                                    RealtimeCaptionCallbacks pkCbs;
+                                    pkCbs.onFinalTranscript = [&](const std::string& t) {
+                                        std::lock_guard<std::mutex> lk(pkMu);
+                                        pkFinals.push_back(t);
+                                        pkCv.notify_all();
+                                    };
+                                    pkRt.start(pkCfg, std::move(pkCbs));
+                                    for (int i = 0; i < 80 && !pkRt.isConnected(); ++i) platform::sleepMs(15);
+                                    auto pkSp = makeTestSpeechPcm16(500);
+                                    pkRt.pushPcm16(pkSp.data(), pkSp.size());
+                                    {
+                                        std::unique_lock<std::mutex> lk(pkMu);
+                                        pkCv.wait_for(lk, std::chrono::seconds(3), [&]() { return pkFinals.size() >= 1; });
+                                    }
+                                    pkRt.stop();
+                                    pkSrv.stop();
+                                    EXPECT_EQ(pkPokeCount.load(), 1); // Strictly ONE poke — ZERO second poke on ACTIVITY_START!
+                                    EXPECT_EQ(pkFinals.size(), static_cast<size_t>(1));
+
+                                    // (b2) Post-pause onset rescue at ACTIVITY_END + single-poke across split interim/VAD timestamps:
+                                    //      Conn 1 sends primer(500ms) + Turn1(300ms, ~5k) + BGM pause(200ms, low flat DC/50Hz `!hasVoice`)
+                                    //      + Turn2 onset(100ms ending right at ACTIVITY_END="1.100s", ~18k) + Turn2 body(300ms, ~18k).
+                                    //      Conn 2 MUST rescue all 4 Turn2 chunks (including the 1.100s post-pause onset!) with 0 Turn1 overlap!
+                                    std::atomic<int> poConnIdx{ 0 }, poTurn1Overlap{ 0 }, poTurn2Chunks{ 0 };
+                                    std::mutex poMu; std::condition_variable poCv;
+                                    std::vector<std::string> poFinals;
+                                    LoopbackMockWsServer poSrv;
+                                    EXPECT_TRUE(poSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                                        const int cid = ++poConnIdx;
+                                        uint8_t op = 0; std::string msg;
+                                        if (!cc.recvMsg(op, msg)) return;
+                                        cc.sendText("{\"setupComplete\":{}}");
+                                        int audioN = 0;
+                                        while (cc.recvMsg(op, msg)) {
+                                            if (op == 0x8) break;
+                                            JsonValue j;
+                                            if (!JsonValue::parse(msg, j)) continue;
+                                            const auto& audioObj = j.get("realtimeInput").get("audio");
+                                            if (!audioObj.isObject()) continue;
+                                            ++audioN;
+                                            const std::string b64 = audioObj.get("data").asString();
+                                            std::vector<uint8_t> raw;
+                                            uint32_t acc = 0; int bits = 0;
+                                            for (unsigned char ch : b64) {
+                                                int v = (ch >= 'A' && ch <= 'Z') ? (ch - 'A')
+                                                      : (ch >= 'a' && ch <= 'z') ? (ch - 'a' + 26)
+                                                      : (ch >= '0' && ch <= '9') ? (ch - '0' + 52)
+                                                      : (ch == '+') ? 62 : (ch == '/') ? 63 : -1;
+                                                if (v < 0) continue;
+                                                acc = (acc << 6) | static_cast<uint32_t>(v);
+                                                bits += 6;
+                                                if (bits >= 8) { bits -= 8; raw.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu)); }
+                                            }
+                                            int32_t pk = 0;
+                                            for (size_t bi = 0; bi + 1u < raw.size(); bi += 2u) {
+                                                const int16_t s = static_cast<int16_t>(
+                                                    static_cast<uint16_t>(raw[bi]) | (static_cast<uint16_t>(raw[bi + 1u]) << 8));
+                                                pk = std::max(pk, std::abs(static_cast<int32_t>(s)));
+                                            }
+                                            if (cid == 1 && audioN == 10) { // primer(500) + 300 Turn1 + 200 pause + 100 onset(1.100s) + 300 body = 1400ms
+                                                cc.sendText(
+                                                    "{\"serverContent\":{\"inputTranscription\":{\"text\":\"Turn one.\",\"languageCode\":\"zh\"}},"
+                                                    "\"usageMetadata\":{\"promptTokenCount\":220,\"responseTokenCount\":20,\"totalTokenCount\":240}}");
+                                                cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"1.100s\"}}");
+                                            } else if (cid == 2 && pk > 1500) {
+                                                if (pk < 10000) ++poTurn1Overlap;
+                                                if (pk >= 14000 && ++poTurn2Chunks == 4) {
+                                                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Onset rescued.\",\"languageCode\":\"zh\"}}}");
+                                                    poCv.notify_all();
+                                                }
+                                            }
+                                        }
+                                    }));
+                                    RealtimeCaptionSession poRt;
+                                    RealtimeSessionConfig poCfg;
+                                    poCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                                    poCfg.endpoint = "http://127.0.0.1:" + std::to_string(poSrv.port()) + "/v1beta";
+                                    poCfg.apiKey = "test-key";
+                                    poCfg.freshRolloverSoftTokens = 200;
+                                    poCfg.freshRolloverHardTokens = 300;
+                                    RealtimeCaptionCallbacks poCbs;
+                                    poCbs.onFinalTranscript = [&](const std::string& t) {
+                                        std::lock_guard<std::mutex> lk(poMu);
+                                        poFinals.push_back(t);
+                                        poCv.notify_all();
+                                    };
+                                    poRt.start(poCfg, std::move(poCbs));
+                                    for (int i = 0; i < 80 && !poRt.isConnected(); ++i) platform::sleepMs(15);
+                                    auto poT1 = makeAmpSpeech(300, 0.15f);
+                                    std::vector<int16_t> poPause((kCaptionSampleRate * 200) / 1000);
+                                    for (size_t i = 0; i < poPause.size(); ++i) {
+                                        poPause[i] = static_cast<int16_t>(700.0 * std::sin(2.0 * 3.14159265 * 50.0 * static_cast<double>(i) / 16000.0));
+                                    }
+                                    auto poT2 = makeAmpSpeech(400, 0.55f); // 1st 100ms chunk ends right at 1.100s!
+                                    poRt.pushPcm16(poT1.data(), poT1.size());
+                                    poRt.pushPcm16(poPause.data(), poPause.size());
+                                    poRt.pushPcm16(poT2.data(), poT2.size());
+                                    {
+                                        std::unique_lock<std::mutex> lk(poMu);
+                                        poCv.wait_for(lk, std::chrono::seconds(4), [&]() { return poFinals.size() >= 2; });
+                                    }
+                                    poRt.stop();
+                                    poSrv.stop();
+                                    EXPECT_EQ(poTurn1Overlap.load(), 0);
+                                    EXPECT_EQ(poTurn2Chunks.load(), 4);
+                                    EXPECT_EQ(poFinals.size(), static_cast<size_t>(2));
+
+                                    // (b3) Staggered interim + ACTIVITY_END before continuous BGM stall:
+                                    //      1) Emits strictly ONE TX_POKE (zero 100ms-apart double audioStreamEnd),
+                                    //      2) Replaces pre-warmed Auto-VAD rollover standby with [manual-vad] failover,
+                                    //      3) Resets activeChunksSinceCommit_ so [manual-vad] never fires a 100ms pureBgm activityEnd!
+                                    std::atomic<int> mfConnIdx{ 0 }, mfPokes{ 0 }, mfPrematureManualEnds{ 0 };
+                                    std::atomic<int> mfCid1Audio{ 0 }, mfManualAudio{ 0 }, mfRxTurns{ 0 };
+                                    std::atomic<bool> mfSawManualConn{ false }, mfSawTrailing{ false }, mfSawPaused{ false };
+                                    std::mutex mfMu; std::condition_variable mfCv;
+                                    LoopbackMockWsServer mfSrv;
+                                    EXPECT_TRUE(mfSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                                        const int cid = ++mfConnIdx;
+                                        uint8_t op = 0; std::string msg;
+                                        if (!cc.recvMsg(op, msg)) return;
+                                        const bool isMan = (msg.find("\"disabled\":true") != std::string::npos);
+                                        cc.sendText("{\"setupComplete\":{}}");
+                                        if (isMan) mfSawManualConn.store(true, std::memory_order_release);
+                                        int audioN = 0;
+                                        while (cc.recvMsg(op, msg)) {
+                                            if (op == 0x8) break;
+                                            JsonValue j;
+                                            if (!JsonValue::parse(msg, j)) continue;
+                                            if (j.get("realtimeInput").get("audioStreamEnd").asBool(false)) {
+                                                ++mfPokes;
+                                            } else if (isMan && j.get("realtimeInput").get("activityEnd").isObject()) {
+                                                if (mfManualAudio.load(std::memory_order_acquire) < 16) ++mfPrematureManualEnds;
+                                            } else if (j.get("realtimeInput").get("audio").isObject()) {
+                                                ++audioN;
+                                                if (cid == 1) {
+                                                    mfCid1Audio.store(audioN, std::memory_order_release);
+                                                    if (audioN >= 2 && audioN < 71 && ((audioN - 1) % 2) == 0) {
+                                                        cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"singing " +
+                                                                    std::to_string(audioN) + "\"}}}");
+                                                    } else if (audioN == 71) {
+                                                        // 1 primer + 70x100ms audio => activeChunksSinceCommit_ == 70 (>= 65 pureBgm threshold!)
+                                                        cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Before music.\",\"languageCode\":\"zh\"}},"
+                                                                    "\"usageMetadata\":{\"promptTokenCount\":210,\"responseTokenCount\":20,\"totalTokenCount\":230}}");
+                                                        cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"trailing\"}}}");
+                                                    } else if (audioN == 72) {
+                                                        cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"7.600s\"}}");
+                                                    }
+                                                    std::lock_guard<std::mutex> lk(mfMu);
+                                                    mfCv.notify_all();
+                                                } else if (isMan) {
+                                                    ++mfManualAudio;
+                                                    std::lock_guard<std::mutex> lk(mfMu);
+                                                    mfCv.notify_all();
+                                                }
+                                            }
+                                        }
+                                    }));
+                                    RealtimeCaptionSession mfRt;
+                                    RealtimeSessionConfig mfCfg;
+                                    mfCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                                    mfCfg.endpoint = "http://127.0.0.1:" + std::to_string(mfSrv.port()) + "/v1beta";
+                                    mfCfg.apiKey = "test-key";
+                                    mfCfg.freshRolloverSoftTokens = 200;
+                                    mfCfg.freshRolloverHardTokens = 9000;
+                                    mfCfg.stallWatchdogMs = 600; // effPoke=400, effStall=600, postVadPoke=800, postVadStall=1200
+                                    RealtimeCaptionCallbacks mfCbs;
+                                    mfCbs.onTurnUpdate = [&](const CaptionTurnUpdate& u) {
+                                        std::lock_guard<std::mutex> lk(mfMu);
+                                        ++mfRxTurns;
+                                        if (!u.isFinal && u.fullText == "trailing" && !u.speakerPaused) mfSawTrailing.store(true, std::memory_order_release);
+                                        if (u.speakerPaused) mfSawPaused.store(true, std::memory_order_release);
+                                        mfCv.notify_all();
+                                    };
+                                    mfRt.start(mfCfg, std::move(mfCbs));
+                                    for (int i = 0; i < 80 && !mfRt.isConnected(); ++i) platform::sleepMs(15);
+                                    auto mfPair = makeAmpSpeech(200, 0.22f);
+                                    auto mfChunk = makeAmpSpeech(100, 0.22f);
+                                    // Deterministic lockstep warm-up to 70 active chunks (never exceeds 200ms < 400ms poke)
+                                    for (int pair = 1; pair <= 35; ++pair) {
+                                        const int prevTurns = mfRxTurns.load(std::memory_order_acquire);
+                                        mfRt.pushPcm16(mfPair.data(), mfPair.size());
+                                        std::unique_lock<std::mutex> lk(mfMu);
+                                        mfCv.wait_for(lk, std::chrono::seconds(2), [&]() {
+                                            return pair < 35 ? (mfRxTurns.load(std::memory_order_acquire) > prevTurns)
+                                                             : mfSawTrailing.load(std::memory_order_acquire);
+                                        });
+                                    }
+                                    // Chunk 71 triggers ACTIVITY_END (100ms after "trailing" interim -> staggered counters!)
+                                    mfRt.pushPcm16(mfChunk.data(), mfChunk.size());
+                                    {
+                                        std::unique_lock<std::mutex> lk(mfMu);
+                                        mfCv.wait_for(lk, std::chrono::seconds(2), [&]() { return mfSawPaused.load(std::memory_order_acquire); });
+                                    }
+                                    // Step 1 chunk at a time across postVadPokeMs(800) & postVadStallMs(1200) into [manual-vad]
+                                    for (int step = 0; step < 18 && mfManualAudio.load(std::memory_order_acquire) < 1; ++step) {
+                                        const int prevC1 = mfCid1Audio.load(std::memory_order_acquire);
+                                        mfRt.pushPcm16(mfChunk.data(), mfChunk.size());
+                                        std::unique_lock<std::mutex> lk(mfMu);
+                                        mfCv.wait_for(lk, std::chrono::milliseconds(150), [&]() {
+                                            return mfManualAudio.load(std::memory_order_acquire) >= 1 ||
+                                                   mfCid1Audio.load(std::memory_order_acquire) > prevC1;
+                                        });
+                                        platform::sleepMs(8); // Let runLoop process top-of-loop poke/stall evaluation
+                                    }
+                                    const int baseMan = mfManualAudio.load(std::memory_order_acquire);
+                                    for (int tick = 0; tick < 5; ++tick) mfRt.pushPcm16(mfChunk.data(), mfChunk.size());
+                                    {
+                                        std::unique_lock<std::mutex> lk(mfMu);
+                                        mfCv.wait_for(lk, std::chrono::seconds(2), [&]() {
+                                            return mfManualAudio.load(std::memory_order_acquire) >= baseMan + 5;
+                                        });
+                                    }
+                                    mfRt.stop();
+                                    mfSrv.stop();
+                                    EXPECT_TRUE(mfSawManualConn.load());
+                                    EXPECT_EQ(mfPokes.load(), 1); // Strictly 1 TX_POKE across entire session!
+                                    EXPECT_EQ(mfPrematureManualEnds.load(), 0); // Zero bogus 100ms pureBgm activityEnd!
+                                    EXPECT_TRUE(mfManualAudio.load() >= baseMan + 5);
+
+                                    // (c) Continuing turn across silent ACTIVITY_END -> ACTIVITY_START MUST stay ONE turn
+                                    //     (zero premature force-seal duplication when server keeps accumulating the same turn!)
+                                    LoopbackMockWsServer contSrv;
+                                    EXPECT_TRUE(contSrv.start([](const LoopbackMockWsServer::ClientConn& cc) {
+                                        uint8_t op = 0; std::string msg;
+                                        if (!cc.recvMsg(op, msg)) return;
+                                        cc.sendText("{\"setupComplete\":{}}");
+                                        bool sent = false;
+                                        while (cc.recvMsg(op, msg)) {
+                                            if (op == 0x8) break;
+                                            if (!sent && msg.find("\"audio\"") != std::string::npos) {
+                                                sent = true;
+                                                cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
+                                                cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"\xE5\xB9\xB6\xE6\xB2\xA1\xE6\x9C\x89\xEF\xBC\x8C\xE9\x83\xBD\xE6\x98\xAF\xE4\xBC\xA4\xE5\xBF\x83\xE6\xB3\xAA\"}}}");
+                                                platform::sleepMs(20);
+                                                cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                                                platform::sleepMs(20);
+                                                cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}");
+                                                cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"\xE5\xB9\xB6\xE6\xB2\xA1\xE6\x9C\x89\xEF\xBC\x8C\xE9\x83\xBD\xE6\x98\xAF\xE4\xBC\xA4\xE5\xBF\x83\xE6\xB3\xAA\xEF\xBC\x8C\xE5\x90\x8E\xE6\x9D\xA5\xE5\xB0\xB1\xE5\xA5\xBD\xE4\xBA\x86\xE3\x80\x82\"}}}");
+                                                platform::sleepMs(20);
+                                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"\xE5\xB9\xB6\xE6\xB2\xA1\xE6\x9C\x89\xEF\xBC\x8C\xE9\x83\xBD\xE6\x98\xAF\xE4\xBC\xA4\xE5\xBF\x83\xE6\xB3\xAA\xEF\xBC\x8C\xE5\x90\x8E\xE6\x9D\xA5\xE5\xB0\xB1\xE5\xA5\xBD\xE4\xBA\x86\xE3\x80\x82\",\"languageCode\":\"zh\"}}}");
+                                                cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}");
+                                            }
+                                        }
+                                    }));
+                                    std::mutex ctMu; std::condition_variable ctCv;
+                                    CaptionReconciler ctRec;
+                                    int ctFinals = 0;
+                                    RealtimeCaptionSession ctRt;
+                                    RealtimeSessionConfig ctCfg;
+                                    ctCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                                    ctCfg.endpoint = "http://127.0.0.1:" + std::to_string(contSrv.port()) + "/v1beta";
+                                    ctCfg.apiKey = "test-key";
+                                    RealtimeCaptionCallbacks ctCbs;
+                                    ctCbs.onTurnUpdate = [&](const CaptionTurnUpdate& u) {
+                                        std::lock_guard<std::mutex> lk(ctMu);
+                                        std::vector<RealtimeSegmentAction> acts;
+                                        ctRec.applyTurnUpdate(u, platform::monotonicMs(), false, acts);
+                                        if (u.isFinal) ++ctFinals;
+                                        ctCv.notify_all();
+                                    };
+                                    ctRt.start(ctCfg, std::move(ctCbs));
+                                    for (int i = 0; i < 80 && !ctRt.isConnected(); ++i) platform::sleepMs(15);
+                                    auto ctSp = makeTestSpeechPcm16(300);
+                                    ctRt.pushPcm16(ctSp.data(), ctSp.size());
+                                    {
+                                        std::unique_lock<std::mutex> lk(ctMu);
+                                        ctCv.wait_for(lk, std::chrono::seconds(3), [&]() { return ctFinals >= 1; });
+                                    }
+                                    ctRt.stop();
+                                    contSrv.stop();
+                                    EXPECT_EQ(ctFinals, 1);
+                                    EXPECT_EQ(ctRec.segments().size(), static_cast<size_t>(1));
+
+                                    // (d) Stale postOffsetReplay guard: when lastVadEndAudioOffsetMs is > 1.5s behind
+                                    //     totalAudioSentMs at PROMOTE, Conn 2 MUST NOT replay stale old chunks!
+                                    std::atomic<int> stConnIdx{ 0 };
+                                    std::atomic<int> stConn2Audible{ 0 };
+                                    std::mutex stMu; std::condition_variable stCv;
+                                    bool stPromoted = false;
+                                    LoopbackMockWsServer stSrv;
+                                    EXPECT_TRUE(stSrv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+                                        const int cid = ++stConnIdx;
+                                        uint8_t op = 0; std::string msg;
+                                        if (!cc.recvMsg(op, msg)) return;
+                                        cc.sendText("{\"setupComplete\":{}}");
+                                        int audioN = 0;
+                                        while (cc.recvMsg(op, msg)) {
+                                            if (op == 0x8) break;
+                                            JsonValue j;
+                                            if (!JsonValue::parse(msg, j)) continue;
+                                            if (!j.get("realtimeInput").get("audio").isObject()) continue;
+                                            ++audioN;
+                                            if (cid == 1 && audioN == 3) {
+                                                // Old ACTIVITY_END at 0.200s
+                                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Old turn.\",\"languageCode\":\"zh\"}},"
+                                                            "\"usageMetadata\":{\"promptTokenCount\":50,\"responseTokenCount\":10,\"totalTokenCount\":60}}");
+                                                cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"0.200s\"}}");
+                                            } else if (cid == 1 && audioN == 22) { // 2.2s sent -> 0.2s offset is 2.0s stale!
+                                                // Trigger soft rollover WITHOUT sending a new ACTIVITY_END offset!
+                                                cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Second turn.\",\"languageCode\":\"zh\"}},"
+                                                            "\"usageMetadata\":{\"promptTokenCount\":220,\"responseTokenCount\":20,\"totalTokenCount\":240}}");
+                                            } else if (cid == 2) {
+                                                ++stConn2Audible;
+                                            }
+                                        }
+                                    }));
+                                    RealtimeCaptionSession stRt;
+                                    RealtimeSessionConfig stCfg;
+                                    stCfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+                                    stCfg.endpoint = "http://127.0.0.1:" + std::to_string(stSrv.port()) + "/v1beta";
+                                    stCfg.apiKey = "test-key";
+                                    stCfg.freshRolloverSoftTokens = 200;
+                                    stCfg.freshRolloverHardTokens = 300;
+                                    RealtimeCaptionCallbacks stCbs;
+                                    stCbs.onWireTrace = [&](const std::string& tag, const std::string&) {
+                                        if (tag == "PROMOTE") {
+                                            std::lock_guard<std::mutex> lk(stMu);
+                                            stPromoted = true;
+                                            stCv.notify_all();
+                                        }
+                                    };
+                                    stRt.start(stCfg, std::move(stCbs));
+                                    for (int i = 0; i < 80 && !stRt.isConnected(); ++i) platform::sleepMs(15);
+                                    auto stSp = makeAmpSpeech(2200, 0.25f);
+                                    stRt.pushPcm16(stSp.data(), stSp.size());
+                                    {
+                                        std::unique_lock<std::mutex> lk(stMu);
+                                        stCv.wait_for(lk, std::chrono::seconds(4), [&]() { return stPromoted; });
+                                    }
+                                    platform::sleepMs(120);
+                                    stRt.stop();
+                                    stSrv.stop();
+                                    EXPECT_TRUE(stPromoted);
+                                    EXPECT_EQ(stConn2Audible.load(), 0); // ZERO stale chunks replayed on Conn 2!
+
+                                    // (f) Technical mixed-case acronyms (IPv4, IPv6, Win32, DDR5, macOS) stay same-lang in Chinese!
+                                    EXPECT_TRUE(captionTextAlreadyPureTargetLang(
+                                        "\xE8\xBF\x99\xE9\x87\x8C\xE9\x9D\xA2\xE5\x8C\x85\xE6\x8B\xAC""IPv4\xE5\x92\x8C""IPv6\xE4\xB8\xA4\xE4\xB8\xAA\xE7\x89\x88\xE6\x9C\xAC\xE3\x80\x82",
+                                        "Simplified Chinese"));
+                                    EXPECT_TRUE(captionTextAlreadyPureTargetLang(
+                                        "\xE5\x9C\xA8""Win32\xE5\x92\x8C""macOS\xE4\xB8\x8A\xE6\xB5\x8B\xE8\xAF\x95""DDR5\xE5\x86\x85\xE5\xAD\x98\xE3\x80\x82",
+                                        "Simplified Chinese"));
+                                    EXPECT_TRUE(!captionTextAlreadyPureTargetLang(
+                                        "\xE8\xBF\x99\xE9\x87\x8C\xE7\x9A\x84 network protocol \xE8\xAE\xBE\xE8\xAE\xA1\xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82",
+                                        "Simplified Chinese"));
+
+                                    // (g) Event-state-free retrospective Stage-2 LLM jump-cut splitting & monotonicity:
+                                    //     1. Zero `status=` / `(live)` / `(final)` event-state leakage in any Stage-2 prompt or HTTP payload;
+                                    //        bilingual `<ctx>` (`=>`) is supplied uniformly on BOTH `isFinal=false` and `isFinal=true`.
+                                    //     2. Exact-text FINAL reuses cache (0 extra calls), whereas newly added Stage-1 punctuation on FINAL
+                                    //        re-dispatches so the LLM sees the updated punctuated content.
+                                    //     3. Unpunctuated jump-cut multi-sentence turns peel off `[FROZEN]` rows monotonically during
+                                    //        `isFinal=false`, and `queryMergePrevCandidate` refuses `<prev>` across LLM `splitTail` cuts.
+                                    {
+                                        for (const std::string& p : {
+                                            buildGeminiHeliumDeltaSystemPrompt("Simplified Chinese", {}),
+                                            buildGeminiLiveDeltaSystemPrompt("Simplified Chinese", {}),
+                                            buildLocalCaptionLinesSystemPrompt("Simplified Chinese", {}),
+                                            buildFastCaptionTranslateSystemPrompt("Simplified Chinese", true, {})
+                                        }) {
+                                            EXPECT_TRUE(p.find("status=") == std::string::npos);
+                                            EXPECT_TRUE(p.find("(live)") == std::string::npos);
+                                            EXPECT_TRUE(p.find("(final)") == std::string::npos);
+                                        }
+
+                                        WsTestSock gemLs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                                        EXPECT_TRUE(gemLs != kWsInvalidSock);
+                                        sockaddr_in gAddr{};
+                                        gAddr.sin_family = AF_INET;
+                                        gAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                                        gAddr.sin_port = 0;
+                                        EXPECT_EQ(bind(gemLs, reinterpret_cast<sockaddr*>(&gAddr), sizeof(gAddr)), 0);
+                                        EXPECT_EQ(listen(gemLs, 16), 0);
+                                        sockaddr_in gBound{};
+#ifdef _WIN32
+                                        int gBlen = sizeof(gBound);
+#else
+                                        socklen_t gBlen = sizeof(gBound);
+#endif
+                                        getsockname(gemLs, reinterpret_cast<sockaddr*>(&gBound), &gBlen);
+                                        const int gemPort = ntohs(gBound.sin_port);
+
+                                        std::mutex gReqMu;
+                                        std::vector<std::string> gemBodies;
+                                        std::atomic<bool> stopGem{ false };
+                                        std::atomic<bool> sawSlowReq{ false };
+                                        std::atomic<bool> secondQueued{ false };
+                                        std::thread gemThr([&]() {
+                                            while (!stopGem.load(std::memory_order_acquire)) {
+                                                fd_set rfds;
+                                                FD_ZERO(&rfds);
+                                                FD_SET(gemLs, &rfds);
+                                                timeval tv{ 0, 25000 };
+                                                if (select(static_cast<int>(gemLs) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+                                                WsTestSock c = accept(gemLs, nullptr, nullptr);
+                                                if (c == kWsInvalidSock) continue;
+                                                std::string req;
+                                                char buf[4096];
+                                                size_t hEnd = std::string::npos, cLen = 0;
+                                                while (req.size() < 65536) {
+                                                    int r = recv(c, buf, sizeof(buf), 0);
+                                                    if (r <= 0) break;
+                                                    req.append(buf, static_cast<size_t>(r));
+                                                    if (hEnd == std::string::npos && (hEnd = req.find("\r\n\r\n")) != std::string::npos) {
+                                                        const std::string low = toLowerAscii(req.substr(0, hEnd));
+                                                        if (size_t cl = low.find("content-length:"); cl != std::string::npos) {
+                                                            cLen = static_cast<size_t>(std::strtoull(low.c_str() + cl + 15, nullptr, 10));
+                                                        }
+                                                    }
+                                                    if (hEnd != std::string::npos && req.size() >= hEnd + 4 + cLen) break;
+                                                }
+                                                const std::string body = (hEnd != std::string::npos) ? req.substr(hEnd + 4) : std::string{};
+                                                {
+                                                    std::lock_guard<std::mutex> lk(gReqMu);
+                                                    gemBodies.push_back(body);
+                                                }
+                                                std::string modelOut = "R:\xE9\xBB\x98\xE8\xAE\xA4\xE7\xBF\xBB\xE8\xAF\x91";
+                                                if (body.find("Current speech: slow stalled first draft\"") != std::string::npos) {
+                                                    sawSlowReq.store(true, std::memory_order_release);
+                                                    for (int w = 0; w < 100 && !secondQueued.load(std::memory_order_acquire) &&
+                                                                    !stopGem.load(std::memory_order_acquire); ++w) {
+                                                        platform::sleepMs(10);
+                                                    }
+                                                    const std::string errResp =
+                                                        "HTTP/1.1 504 Gateway Timeout\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                                                    sendAllBytes(c, errResp.data(), errResp.size());
+                                                    closeWsTestSock(c);
+                                                    continue;
+                                                }
+                                                if (body.find("Current speech: now lets check the data. And see why it spiked.") != std::string::npos) {
+                                                    modelOut =
+                                                        "O:now lets check the data.\n"
+                                                        "T:\xE7\x8E\xB0\xE5\x9C\xA8\xE6\x88\x91\xE4\xBB\xAC\xE6\x9D\xA5\xE7\x9C\x8B\xE6\x95\xB0\xE6\x8D\xAE\xE3\x80\x82\n"
+                                                        "R:\xE7\x9C\x8B\xE7\x9C\x8B\xE5\xAE\x83\xE4\xB8\xBA\xE4\xBB\x80\xE4\xB9\x88\xE9\xA3\x99\xE5\x8D\x87\xE4\xBA\x86\xE3\x80\x82";
+                                                } else if (body.find("Current speech: now lets check the data and see why it spiked") != std::string::npos) {
+                                                    modelOut = "R:\xE7\x8E\xB0\xE5\x9C\xA8\xE6\x88\x91\xE4\xBB\xAC\xE6\x9D\xA5\xE7\x9C\x8B\xE6\x95\xB0\xE6\x8D\xAE\xE7\x9C\x8B\xE7\x9C\x8B\xE4\xB8\xBA\xE4\xBB\x80\xE4\xB9\x88\xE9\xA3\x99\xE5\x8D\x87";
+                                                } else if (body.find("Current speech: first point is clear now lets check the data and see why") != std::string::npos) {
+                                                    modelOut =
+                                                        "O:first point is clear\n"
+                                                        "T:\xE7\xAC\xAC\xE4\xB8\x80\xE7\x82\xB9\xE5\xBE\x88\xE6\xB8\x85\xE6\xA5\x9A\xE3\x80\x82\n"
+                                                        "R:\xE7\x8E\xB0\xE5\x9C\xA8\xE6\x88\x91\xE4\xBB\xAC\xE6\x9D\xA5\xE7\x9C\x8B\xE6\x95\xB0\xE6\x8D\xAE\xE7\x9C\x8B\xE7\x9C\x8B\xE4\xB8\xBA\xE4\xBB\x80\xE4\xB9\x88";
+                                                } else if (body.find("Current speech: first point is clear") != std::string::npos) {
+                                                    modelOut = "R:\xE7\xAC\xAC\xE4\xB8\x80\xE7\x82\xB9\xE5\xBE\x88\xE6\xB8\x85\xE6\xA5\x9A";
+                                                }
+                                                JsonValue part = JsonValue::object(); part["text"] = modelOut;
+                                                JsonValue parts = JsonValue::array(); parts.push_back(std::move(part));
+                                                JsonValue content = JsonValue::object(); content["parts"] = std::move(parts);
+                                                JsonValue cand = JsonValue::object(); cand["content"] = std::move(content);
+                                                JsonValue cands = JsonValue::array(); cands.push_back(std::move(cand));
+                                                JsonValue ev = JsonValue::object(); ev["candidates"] = std::move(cands);
+                                                const std::string sse =
+                                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                                                    "data: " + ev.dump() + "\r\n\r\n";
+                                                sendAllBytes(c, sse.data(), sse.size());
+                                                closeWsTestSock(c);
+                                            }
+                                        });
+
+                                        AppConfig jcCfg;
+                                        jcCfg.ai.enabled = true;
+                                        jcCfg.ai.provider = "cloud_api";
+                                        jcCfg.ai.cloudEndpoint = "http://127.0.0.1:" + std::to_string(gemPort) + "/v1beta";
+                                        jcCfg.ai.cloudModel = "gemini-helium";
+                                        jcCfg.ai.cloudTranslateModel = "gemini-helium";
+                                        jcCfg.ai.cloudApiKey = "test-key";
+                                        jcCfg.targetLanguage = "Simplified Chinese";
+                                        ModelManager jcMgr;
+                                        const ResolvedCaptionRoute jcRoute = resolveCaptionRoute(jcCfg, jcMgr);
+
+                                        std::mutex jcMu;
+                                        std::condition_variable jcCv;
+                                        size_t jcDoneJobs = 0;
+                                        size_t jcFailedCbs = 0;
+                                        uint64_t jcEpoch = 1;
+                                        bool jcWarm = false;
+                                        CaptionReconciler jcRec;
+                                        CaptionSpeculativeGate jcGate;
+                                        std::unordered_set<uint64_t> jcRetries;
+                                        CaptionContextAccumulator jcCtx;
+                                        CaptionTranslationPool jcPool;
+
+                                        CaptionTranslateCallbacks jcCbs;
+                                        jcCbs.onPartial = [&](uint64_t g, uint64_t sid, const std::string& p, bool fin) {
+                                            if (g != 1) return;
+                                            const uint64_t rev = jcPool.currentCallbackRevision();
+                                            std::lock_guard<std::mutex> lk(jcMu);
+                                            jcRec.updateSegmentTranslation(sid, p, fin, platform::monotonicMs(), false, true, rev);
+                                        };
+                                        jcCbs.onFinished = [&](uint64_t g, uint64_t sid, bool ok, const std::string& tr, bool fin, const std::string&) {
+                                            if (g != 1) return;
+                                            const uint64_t rev = jcPool.currentCallbackRevision();
+                                            std::lock_guard<std::mutex> lk(jcMu);
+                                            if (ok && !tr.empty()) jcRec.updateSegmentTranslation(sid, tr, fin, platform::monotonicMs(), true, false, rev);
+                                            else if (fin) jcRec.markSegmentTranslationDone(sid);
+                                            if (!ok) ++jcFailedCbs;
+                                            ++jcDoneJobs;
+                                            jcCv.notify_all();
+                                        };
+                                        jcCbs.onCommittedSplit = [&](uint64_t g, uint64_t sid, uint64_t pSid, const std::string& pOrig, bool mp,
+                                                                     const std::vector<CaptionCommittedLine>& comp, const std::string& sFull,
+                                                                     const std::string& sTail, const std::string& lTr, bool lSame, bool fin,
+                                                                     const std::string& tLang, const std::string& mdl) {
+                                            if (g != 1) return;
+                                            const uint64_t rev = jcPool.currentCallbackRevision();
+                                            AppConfig cOut; ResolvedCaptionRoute rOut; std::vector<RealtimeSegmentAction> catchUp; bool notify = false;
+                                            processCommittedSplitCallback(1, sid, pSid, pOrig, mp, comp, sFull, sTail, lTr, lSame, fin, tLang, mdl,
+                                                                          rev, jcEpoch, jcMu, jcEpoch, jcWarm, jcCfg, jcRoute, jcRec, jcGate, jcRetries,
+                                                                          jcPool, jcCtx, cOut, rOut, catchUp, notify);
+                                            if (!catchUp.empty()) {
+                                                dispatchCaptionTranslationActions(1, cOut, rOut, CaptionDisplayMode::Bilingual, catchUp,
+                                                                                  jcMu, jcRec, jcGate, jcPool, jcCtx);
+                                            }
+                                            {
+                                                std::lock_guard<std::mutex> lk(jcMu);
+                                                ++jcDoneJobs;
+                                            }
+                                            jcCv.notify_all();
+                                        };
+                                        jcPool.configure(jcCfg, std::move(jcCbs));
+                                        jcPool.resetSession(1);
+
+                                        auto pushStep = [&](const std::string& txt, bool fin, bool forceSpec, bool expectJob) {
+                                            size_t prevDone = 0;
+                                            std::vector<RealtimeSegmentAction> acts;
+                                            {
+                                                std::lock_guard<std::mutex> lk(jcMu);
+                                                prevDone = jcDoneJobs;
+                                                jcRec.applyTurnUpdate(CaptionTurnUpdate{ 1, {}, txt, fin, false, {}, true, "en" },
+                                                                      platform::monotonicMs(), true, acts);
+                                                for (auto& a : acts) if (!fin && forceSpec) a.forceSpeculative = true;
+                                            }
+                                            if (!acts.empty()) {
+                                                dispatchCaptionTranslationActions(1, jcCfg, jcRoute, CaptionDisplayMode::Bilingual, acts,
+                                                                                  jcMu, jcRec, jcGate, jcPool, jcCtx);
+                                            }
+                                            if (expectJob) {
+                                                std::unique_lock<std::mutex> lk(jcMu);
+                                                jcCv.wait_for(lk, std::chrono::seconds(3), [&]() { return jcDoneJobs > prevDone; });
+                                            }
+                                        };
+
+                                        // Step 1: single unpunctuated clause -> 1 streaming row (no premature split)
+                                        pushStep("first point is clear", false, true, true);
+                                        // Step 2: LA-2 settlement frame + second clause opening -> peels off frozen Row #1 + live Row #2!
+                                        pushStep("first point is clear now lets check the data", false, false, false);
+                                        pushStep("first point is clear now lets check the data and see why", false, true, true);
+                                        {
+                                            std::lock_guard<std::mutex> lk(jcMu);
+                                            EXPECT_EQ(jcRec.segments().size(), static_cast<size_t>(2));
+                                            if (jcRec.segments().size() >= 2u) {
+                                                EXPECT_TRUE(!jcRec.segments()[0].streaming);
+                                                EXPECT_EQ(jcRec.segments()[0].original, std::string("first point is clear"));
+                                                EXPECT_TRUE(jcRec.segments()[1].streaming);
+                                                EXPECT_TRUE(jcRec.segments()[1].splitTail);
+                                                // Monotonicity invariant: LLM-committed split boundary MUST NEVER offer `<prev>` merge!
+                                                uint64_t candPrevId = 0; std::string candPrevOrig;
+                                                EXPECT_TRUE(!jcRec.queryMergePrevCandidate(
+                                                    jcRec.segments()[1].id, platform::monotonicMs(), 6000ULL, candPrevId, candPrevOrig));
+                                            }
+                                        }
+
+                                        // Step 3: Row #2 extends live -> receives bilingual `<ctx>` (`=>`) from frozen Row #1 even while `!isFinal`!
+                                        pushStep("first point is clear now lets check the data and see why it spiked", false, true, true);
+                                        size_t reqsBeforePunctFinal = 0;
+                                        {
+                                            std::lock_guard<std::mutex> lk(gReqMu);
+                                            reqsBeforePunctFinal = gemBodies.size();
+                                            EXPECT_TRUE(reqsBeforePunctFinal >= 3u);
+                                            if (!gemBodies.empty()) EXPECT_TRUE(gemBodies.back().find("=>") != std::string::npos);
+                                        }
+
+                                        // Step 4: Authoritative Stage-1 FINAL adds internal punctuation on tail -> MUST NOT short-circuit on
+                                        // punctuation-stripped normKey; re-dispatches to LLM and splits tail into Row #2 + Row #3!
+                                        pushStep("first point is clear. now lets check the data. And see why it spiked.", true, false, true);
+                                        {
+                                            std::lock_guard<std::mutex> lk(gReqMu);
+                                            EXPECT_EQ(gemBodies.size(), reqsBeforePunctFinal + 1u);
+                                            for (const auto& b : gemBodies) {
+                                                EXPECT_TRUE(b.find("Current speech (live)") == std::string::npos);
+                                                EXPECT_TRUE(b.find("Current speech (final)") == std::string::npos);
+                                                EXPECT_TRUE(b.find("status=") == std::string::npos);
+                                            }
+                                        }
+                                        {
+                                            std::lock_guard<std::mutex> lk(jcMu);
+                                            EXPECT_EQ(jcRec.segments().size(), static_cast<size_t>(3));
+                                            for (const auto& s : jcRec.segments()) EXPECT_TRUE(!s.streaming);
+                                            if (jcRec.segments().size() >= 3u) {
+                                                EXPECT_EQ(jcRec.segments()[0].original, std::string("first point is clear"));
+                                                EXPECT_EQ(jcRec.segments()[1].original, std::string("now lets check the data."));
+                                                EXPECT_EQ(jcRec.segments()[2].original, std::string("And see why it spiked."));
+                                            }
+                                        }
+
+                                        // Step 5: A slow failed speculative draft ALREADY superseded in `pending_` by an extending
+                                        // interim (`keepRunning=true`) MUST NOT emit a stale `onFinished(ok=false)` error callback!
+                                        {
+                                            CaptionTranslateTarget gTgt = buildCaptionTranslateTarget(jcCfg, jcRoute);
+                                            size_t prevDone = 0;
+                                            {
+                                                std::lock_guard<std::mutex> lk(jcMu);
+                                                prevDone = jcDoneJobs;
+                                            }
+                                            jcPool.submit(CaptionTranslateJob{ 999, 1, "slow stalled first draft", "", "", /*isFinal=*/false, gTgt });
+                                            for (int w = 0; w < 200 && !sawSlowReq.load(std::memory_order_acquire); ++w) platform::sleepMs(10);
+                                            EXPECT_TRUE(sawSlowReq.load(std::memory_order_acquire));
+                                            jcPool.submit(CaptionTranslateJob{ 999, 1, "slow stalled first draft extended smoothly", "", "", /*isFinal=*/false, gTgt });
+                                            secondQueued.store(true, std::memory_order_release);
+                                            {
+                                                std::unique_lock<std::mutex> lk(jcMu);
+                                                jcCv.wait_for(lk, std::chrono::seconds(3), [&]() { return jcDoneJobs > prevDone; });
+                                                EXPECT_EQ(jcFailedCbs, static_cast<size_t>(0));
+                                            }
+                                        }
+
+                                        jcPool.resetSession(2);
+                                        stopGem.store(true, std::memory_order_release);
+                                        closeWsTestSock(gemLs);
+                                        if (gemThr.joinable()) gemThr.join();
+                                    }
+                                }
                             }
                         }
                     }

@@ -171,8 +171,9 @@ private:
         uint64_t segId = 0;
         uint64_t revision = 0;
         bool isFinal = false;
-        bool isGeminiDelta = false;
+        bool isStructuredSegmenter = false;
         uint64_t prevMergeSegId = 0;
+        std::string origRawText;
         std::string origNormKey;
         std::string targetLang;
         std::string model;

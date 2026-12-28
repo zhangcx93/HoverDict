@@ -125,6 +125,8 @@ std::string RealtimeCaptionSession::activeModelName() const {
 void RealtimeCaptionSession::resetPerConnectionParserState() {
     sawServerVadEvent_.store(false, std::memory_order_release);
     serverInActivity_.store(false, std::memory_order_release);
+    hasVadEndAudioOffset_.store(false, std::memory_order_release);
+    lastVadEndAudioOffsetMs_.store(0, std::memory_order_release);
     oaiServerInSpeech_.store(false, std::memory_order_release);
     serverTranscriptRxSeq_.store(0, std::memory_order_release);
     manualEmptyTurnStreak_.store(0, std::memory_order_release);
@@ -173,6 +175,7 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
     serverFinalSeq_.store(0, std::memory_order_release);
     serverVadEndSeq_.store(0, std::memory_order_release);
     serverTranscriptRxSeq_.store(0, std::memory_order_release);
+    serverRxSeq_.store(0, std::memory_order_release);
     manualEmptyTurnStreak_.store(0, std::memory_order_release);
     lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
 
@@ -366,7 +369,7 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                     smoothAudibleRms_ = rawRms;
                     if (pureBgmFlush) {
                         streamAwake_ = false;
-                        preRoll_ = std::move(recentTurnTail_);
+                        preRoll_.clear();
                     }
                     recentTurnTail_.clear();
                 }
@@ -741,12 +744,12 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
         //    converged sentence-pause boundaries so continuous lectures never become mega-rows.
         if (wireMode == GeminiLiveWireMode::LiveTranslate) {
             if (ev.hasModelOutput || ev.voiceActivityStart || ev.voiceActivityEnd) {
-                lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
+                noteServerRx(platform::monotonicMs());
             }
             if (ev.hasInputTransObj || ev.hasOutputTransObj || ev.turnComplete ||
                 ev.generationComplete || ev.outputFinished || ev.inputFinished) {
                 const uint64_t nowMs = platform::monotonicMs();
-                lastServerRxMs_.store(nowMs, std::memory_order_release);
+                noteServerRx(nowMs);
                 std::lock_guard<std::mutex> elk(emitMu_);
                 CaptionTurnUpdate upd;
                 bool emit = false;
@@ -835,19 +838,23 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             sawServerVadEvent_.store(true, std::memory_order_release);
             serverInActivity_.store(ev.voiceActivityStart && !ev.voiceActivityEnd, std::memory_order_release);
             if (ev.voiceActivityEnd) {
+                if (ev.hasVoiceActivityOffset) {
+                    lastVadEndAudioOffsetMs_.store(ev.voiceActivityOffsetMs, std::memory_order_release);
+                    hasVadEndAudioOffset_.store(true, std::memory_order_release);
+                }
                 serverVadEndSeq_.fetch_add(1, std::memory_order_acq_rel);
                 queueCv_.notify_all();
             }
-            lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
+            noteServerRx(platform::monotonicMs());
         }
 
-        // If a brand-new `ACTIVITY_START` arrives while any prior interim turn was still unfinalized,
-        // seal the old pending turn first so the new turn starts cleanly.
+        // Do NOT force-seal on `ACTIVITY_START`: if the server sent `ACTIVITY_END` without `inputTranscription`,
+        // it may be continuing the same turn across a brief pause (or Turn 1's FINAL may still be in flight).
+        // Let the next `interimInputTranscription` seal Turn 1 iff `isDisjointPostActivityUtterance` is true!
         if (ev.voiceActivityStart) {
-            flushPendingActivityEndIfNeeded(/*force=*/true);
+            flushPendingActivityEndIfNeeded(/*force=*/false);
             std::lock_guard<std::mutex> plk(parseMu_);
             manualTurnHadSpeech_ = false;
-            serverActivityEndPending_ = false;
         }
 
         std::lock_guard<std::mutex> elk(emitMu_);
@@ -855,7 +862,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
         // Skip speculative interim if the same frame already carries authoritative `inputTranscription`.
         if (!ev.interimText.empty() && !ev.hasInputTransObj) {
             const uint64_t nowMs = platform::monotonicMs();
-            lastServerRxMs_.store(nowMs, std::memory_order_release);
+            noteServerRx(nowMs);
             const std::string clean = sanitizeCaptionTranscript(ev.interimText, /*streamingPartial=*/true);
             bool needSealPrev = false;
             {
@@ -970,7 +977,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             } else if (manualVadActive_.load(std::memory_order_acquire)) {
                 manualEmptyTurnStreak_.fetch_add(1, std::memory_order_acq_rel);
             }
-            lastServerRxMs_.store(nowMs, std::memory_order_release);
+            noteServerRx(nowMs);
             serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
             queueCv_.notify_all();
             if (!clean.empty()) {
@@ -987,7 +994,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             // `inputTranscription` has no guaranteed ordering relative to `turnComplete` / `ACTIVITY_END`:
             // arm the 1200ms deferred watchdog and emit `speakerPaused=true` (`isFinal=false`) so an
             // authoritative `inputTranscription` arriving right afterward can still replace or retract!
-            lastServerRxMs_.store(platform::monotonicMs(), std::memory_order_release);
+            noteServerRx(platform::monotonicMs());
             bool emitPauseHint = false, emptyManualTurn = false;
             std::string pausedText, lang = ev.inputLanguageCode;
             uint64_t turnId = 0;

@@ -237,11 +237,13 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
 
     // Official `gemini-transcribe-live-1` WebSocket setup:
     // - `inputAudioTranscription`: BCP-47 `languageCodes` (empty = auto 88-lang detection) + `customVocabulary`
-    //   (omits `mode` so the server uses its default per-utterance `VERBATIM` transcription rather than cumulative
-    //   `SMART` voice-editing mode).
-    // - Leave `realtimeInputConfig.automaticActivityDetection` at Google's calibrated server defaults
-    //   (`START_SENSITIVITY_HIGH` + `END_SENSITIVITY_HIGH` + neural background noise filtering) unless
-    //   `manualActivityDetection` is active during continuous-BGM auto-VAD deafness failover.
+    //   (omits `mode` so the server uses its default per-utterance `VERBATIM` transcription).
+    // - In Auto-VAD (Tier 0), set ONLY `startOfSpeechSensitivity = START_SENSITIVITY_HIGH`: empirical A/B
+    //   wire runs across continuous BGM/SFX & multi-genre Chinese/English clips showed this recovers 2-19s
+    //   of dropped Chinese openings without touching end-of-speech sensitivity, prefix padding, or silence
+    //   duration (which destabilize endpointing with mega-turns, CoT leaks, and mid-word splits).
+    //   Tier 1 (`minimalSetup`) omits `realtimeInputConfig` entirely as a safe fallback; `manualActivityDetection`
+    //   sends `disabled = true`.
     JsonValue iat = JsonValue::object();
     JsonValue langArr = JsonValue::array();
     if (!minimalSetup) {
@@ -256,6 +258,12 @@ std::string buildGeminiLiveSetupJson(const std::string& modelName,
     if (manualActivityDetection) {
         JsonValue aad = JsonValue::object();
         aad["disabled"] = true;
+        JsonValue rtCfg = JsonValue::object();
+        rtCfg["automaticActivityDetection"] = std::move(aad);
+        setup["realtimeInputConfig"] = std::move(rtCfg);
+    } else if (!minimalSetup) {
+        JsonValue aad = JsonValue::object();
+        aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
         JsonValue rtCfg = JsonValue::object();
         rtCfg["automaticActivityDetection"] = std::move(aad);
         setup["realtimeInputConfig"] = std::move(rtCfg);
@@ -391,6 +399,28 @@ bool parseGeminiLiveServerMessage(const std::string& jsonText, GeminiLiveServerE
             ? va.get("voiceActivityType").asString() : va.get("type").asString();
         if (vaType == "ACTIVITY_START") out.voiceActivityStart = true;
         else if (vaType == "ACTIVITY_END") out.voiceActivityEnd = true;
+        const std::string offStr = trimAscii(va.get("audioOffset").asString());
+        if (offStr.size() >= 2u && offStr.back() == 's' && offStr.front() >= '0' && offStr.front() <= '9') {
+            uint64_t sec = 0, ms = 0;
+            size_t p = 0;
+            bool ok = true;
+            while (p + 1u < offStr.size() && offStr[p] >= '0' && offStr[p] <= '9') {
+                sec = sec * 10ULL + static_cast<uint64_t>(offStr[p++] - '0');
+                if (sec > 864000ULL) { ok = false; break; }
+            }
+            if (ok && p + 1u < offStr.size() && offStr[p] == '.') {
+                ++p;
+                uint64_t scale = 100ULL;
+                while (p + 1u < offStr.size() && offStr[p] >= '0' && offStr[p] <= '9') {
+                    if (scale > 0ULL) { ms += static_cast<uint64_t>(offStr[p] - '0') * scale; scale /= 10ULL; }
+                    ++p;
+                }
+            }
+            if (ok && p + 1u == offStr.size()) {
+                out.hasVoiceActivityOffset = true;
+                out.voiceActivityOffsetMs = sec * 1000ULL + ms;
+            }
+        }
     }
     if (root.has("usageMetadata") && root.get("usageMetadata").isObject()) {
         const auto& um = root.get("usageMetadata");
@@ -636,7 +666,7 @@ void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsCo
     const uint64_t nowMs = platform::monotonicMs();
     if (ev.type == "input_audio_buffer.speech_started") {
         oaiServerInSpeech_.store(true, std::memory_order_release);
-        lastServerRxMs_.store(nowMs, std::memory_order_release);
+        noteServerRx(nowMs);
         return;
     }
     if (ev.type == "input_audio_buffer.speech_stopped" ||
@@ -658,7 +688,7 @@ void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsCo
                 }
             }
         }
-        lastServerRxMs_.store(nowMs, std::memory_order_release);
+        noteServerRx(nowMs);
         return;
     }
 
@@ -767,7 +797,7 @@ void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsCo
                 }
             }
         }
-        lastServerRxMs_.store(nowMs, std::memory_order_release);
+        noteServerRx(nowMs);
         if (!interim.empty()) {
             emitTurnUpdateLocked(CaptionTurnUpdate{ itemTurnId, {}, interim, /*isFinal=*/false });
         }
@@ -853,7 +883,7 @@ void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsCo
                 drainReadyOpenAiLocked(toEmit, finalsCount);
             }
         }
-        lastServerRxMs_.store(nowMs, std::memory_order_release);
+        noteServerRx(nowMs);
         if (finalsCount > 0) serverFinalSeq_.fetch_add(finalsCount, std::memory_order_acq_rel);
         for (const auto& u : toEmit) emitTurnUpdateLocked(u);
     }

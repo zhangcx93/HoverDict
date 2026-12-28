@@ -2,6 +2,77 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.6.4",
+      "date": "2026-12-28",
+      "highlights": {
+        "en": [
+          "Added retrospective, content-driven Live Caption line splitting for fast and jump-cut edited speech: Stage-2 LLMs now judge sentence and clause breakpoints purely from grammar and meaning (independent of live/final ASR event state), monotonically peeling off completed leading thoughts into concise subtitle rows as soon as subsequent words confirm the boundary",
+          "Improved upstream Gemini Live audio-boundary and VAD accuracy without text-overlap workarounds: used server ACTIVITY_END audio offsets for rollover handover with post-pause consonant-onset rescue, replaced 1 ms RX timestamp polling with monotonic sequence counters, kept normal/loud system audio at bit-exact 1.0x raw PCM via boost-only leveling, and stabilized dot/underscore tech identifiers (e.g. imageres.dll) during language detection",
+          "Eliminated false-alarm connection-timeout banners on transient speculative Stage-2 delays: enabled adaptive token-bucket TTFB hedging on cloud live translation drafts, suppressed failure callbacks from already-superseded speculative revisions, and avoided flashing the network timeout banner on single isolated speculative delays while surfacing real server errors and persistent timeouts immediately"
+        ],
+        "zh-Hans": [
+          "新增针对快语速与剪辑去气口视频的回溯式内容驱动实时字幕断行：第二阶段大模型现在完全依据语法与语义内容（彻底解耦 live/final 事件状态）判断句界，一旦后续词语确认前句已完整闭合，即单调不可逆地将前句独立成行，不再堆叠成大段字幕块",
+          "从源头提升 Gemini Live 音频边界与 VAD 精度（零文本重叠拼接补丁）：利用服务端 ACTIVITY_END 音频偏移量完成会话轮转交接并挽救停顿后的辅音起音，以单调递增接收序号替代 1 毫秒时间戳轮询，采用仅增益不压缩电平策略对正常/高音量系统音频保持 100% 原始 1.0x PCM，并消除含点号/下划线技术标识符（如 imageres.dll）的语种识别闪烁",
+          "消除推测性草稿偶发延迟导致的误报“连接超时”横幅：为云端实时草稿翻译开启自适应令牌桶首字延迟（TTFB）对冲请求，丢弃已被新草稿取代的旧版本失败回调，避免单次孤立的推测性首字超时误弹网络错误提示（真实的 4xx/5xx 服务端错误及持续超时仍立即提示）"
+        ],
+        "zh-Hant": [
+          "新增針對快語速與跳接剪輯去氣口影片的回溯式內容驅動即時字幕斷行：第二階段大型語言模型現在完全依據語法與語意內容（徹底解耦 live/final 事件狀態）判斷句界，一旦後續詞語確認前句已完整閉合，即單調不可逆地將前句獨立成列，不再堆疊成大段字幕區塊",
+          "從源頭提升 Gemini Live 音訊邊界與 VAD 精準度（零文字重疊修補）：運用伺服器 ACTIVITY_END 音訊偏移量完成工作階段輪轉交接並挽救停頓後的子音起音，以單調遞增接收序號取代 1 毫秒時間戳輪詢，採用僅增益不壓縮電平策略使正常／高音量系統音訊維持 100% 原始 1.0x PCM，並消除含點號／底線技術識別字（如 imageres.dll）的語種偵測閃爍",
+          "消除推測性草稿偶發延遲導致的誤報「連線逾時」橫幅：為雲端即時草稿翻譯啟用自適應權杖桶首字延遲（TTFB）對沖請求，捨棄已被新草稿取代的舊版失敗回呼，避免單次孤立的推測性首字逾時誤彈網路錯誤提示（真實的 4xx/5xx 伺服器錯誤及持續逾時仍立即顯示）"
+        ],
+        "tr": [
+          "Hızlı konuşmalar ve nefes boşlukları kesilmiş (jump-cut) videolar için geriye dönük, içerik odaklı Canlı Altyazı satır bölme eklendi: 2. aşama LLM'ler artık cümle sınırlarını yalnızca dilbilgisi ve anlama göre (canlı/kesin ASR olay durumundan bağımsız) değerlendiriyor ve sonraki kelimeler sınırı doğruladığı anda tamamlanan cümleleri monotonik olarak ayrı satırlara ayırıyor",
+          "Metin örtüşmesi yamalarına başvurmadan Gemini Live ses sınırı ve VAD doğruluğu kaynağında iyileştirildi: duraklama sonrası ünsüz başlangıçlarını koruyarak oturum devri için sunucu ACTIVITY_END ses ofsetleri kullanıldı, 1 ms zaman damgası yoklaması monotonik sıra sayaçlarıyla değiştirildi, yalnızca yükseltmeli seviyelendirmeyle normal/yüksek sistem sesi bit-kesin 1.0x ham PCM olarak korundu ve nokta/alt çizgi içeren teknik tanımlayıcıların (örn. imageres.dll) dil algılaması kararlı hale getirildi",
+          "Geçici spekülatif 2. aşama gecikmelerindeki yanlış 'bağlantı zaman aşımı' uyarıları giderildi: bulut canlı çeviri taslaklarında uyarlamalı TTFB yedekleme etkinleştirildi, yenisi kuyruğa girmiş eski taslakların hata geri çağrıları bastırıldı ve gerçek sunucu hataları ile kalıcı zaman aşımları anında gösterilirken tekil geçici taslak gecikmelerinin hata başlığı yakması önlendi"
+        ],
+        "ja": [
+          "早口やジャンプカット編集で無音区間が削られた動画向けに、内容主導の遡及的ライブ字幕改行を追加しました。第 2 段階 LLM が ASR の live/final 状態に依存せず文法と意味のみから文境界を判定し、後続の語によって文の完結が確定した時点で先頭の文を単調かつ不可逆に独立した字幕行へ切り出します",
+          "テキスト重複除去の対症療法に頼らず Gemini Live の音声境界と VAD 精度を根本改善しました。サーバーの ACTIVITY_END 音声オフセットによるセッション引き継ぎと休止直後の子音立ち上がり救済、単調増加 RX シーケンス番号への刷新、ブースト専用レベリングによる通常・大音量システム音声の 1.0x 生 PCM 維持、ドットやアンダースコアを含む技術識別子（imageres.dll など）の言語判定安定化を実装しました",
+          "投機的ドラフト翻訳の一時的な応答遅延による誤った「接続タイムアウト」バナー表示を解消しました。クラウドのライブドラフトにも適応型トークンバケット TTFB ヘッジを有効化し、後続ドラフトで置き換え済みの古いリビジョンの失敗通知を破棄することで、実際のサーバーエラーや継続的タイムアウトは即座に通知しつつ単発のドラフト遅延での誤警告を防止します"
+        ],
+        "ko": [
+          "빠른 발화 및 점프컷 편집으로 호흡 간격이 제거된 영상을 위한 역추적 콘텐츠 기반 실시간 자막 줄바꿈 분할을 추가했습니다. 이제 2단계 LLM이 ASR의 live/final 이벤트 상태와 무관하게 오직 문법과 의미만으로 문장 경계를 판단하며, 뒤따르는 단어로 문장 완결이 확인되는 즉시 앞 문장을 단조롭고 되돌림 없이 깔끔한 자막 행으로 분리합니다",
+          "텍스트 중복 제거 땜질 없이 Gemini Live 오디오 경계 및 VAD 정확도를 근본 개선했습니다. 서버 ACTIVITY_END 오디오 오프셋 기반 세션 전환 및 휴지 직후 자음 어두 구출, 1ms 타임스탬프 폴링의 단조 증가 RX 시퀀스 카운터 전환, 부스트 전용 레벨링을 통한 일반/고볼륨 시스템 오디오의 1.0x 원본 PCM 보존, 점/밑줄 포함 기술 식별자(예: imageres.dll)의 언어 감지 안정화를 적용했습니다",
+          "투기적 초안 번역의 일시적 지연으로 인한 잘못된 '연결 시간 초과' 배너 노출을 제거했습니다. 클라우드 라이브 초안 번역에도 적응형 토큰 버킷 TTFB 헤징을 활성화하고, 이미 새 초안으로 대체된 이전 리비전의 실패 콜백을 폐기하여 실제 서버 오류와 지속적 타임아웃은 즉시 표시하면서도 단발성 초안 지연으로 인한 오경보를 방지했습니다"
+        ],
+        "es": [
+          "Se añadió división retrospectiva de líneas basada puramente en el contenido para habla rápida y vídeos editados con jump-cuts sin pausas: los LLM de segunda etapa ahora juzgan los límites de oración únicamente por gramática y significado (independientemente del estado live/final del ASR), separando monotónicamente las oraciones completadas en filas concisas en cuanto las palabras siguientes confirman el corte",
+          "Se mejoró de raíz la precisión de límites de audio y VAD en Gemini Live sin parches textuales de solapamiento: traspaso en rotaciones mediante desplazamientos de audio ACTIVITY_END del servidor con rescate de consonantes iniciales tras pausa, contadores monotónicos de secuencia RX en lugar de sondeo de 1 ms, nivelación solo de refuerzo que mantiene audio normal/alto en PCM crudo 1.0x exacto y detección estable de identificadores técnicos con punto o guion bajo (p. ej., imageres.dll)",
+          "Se eliminaron los avisos falsos de tiempo de espera agotado ante retrasos puntuales en borradores especulativos: se activó cobertura adaptativa TTFB en borradores en la nube, se descartaron errores de revisiones especulativas ya reemplazadas y se evitó mostrar el aviso de red por una demora aislada mientras los errores reales del servidor y cortes persistentes se muestran al instante"
+        ],
+        "fr": [
+          "Ajout du découpage rétrospectif des Sous-titres en direct guidé uniquement par le contenu pour les débits rapides et vidéos montées en jump-cut sans pauses : le LLM de 2e étape juge désormais les fins de phrases purement selon la grammaire et le sens (indépendamment de l'état live/final de l'ASR) et détache de façon monotone chaque phrase achevée dès que les mots suivants confirment la frontière",
+          "Amélioration à la source de la précision audio et VAD de Gemini Live sans filtrage textuel de chevauchement : passage de relais par offset audio ACTIVITY_END serveur avec sauvetage des consonnes initiales après pause, compteurs de séquence RX monotones remplaçant la comparaison à 1 ms, nivellement boost seul préservant le PCM brut 1.0x exact sur l'audio normal/fort et détection linguistique stable des identifiants techniques avec point ou tiret bas (ex. imageres.dll)",
+          "Suppression des fausses bannières de délai d'attente dépassé lors de lenteurs ponctuelles sur un brouillon spéculatif : activation du hedging adaptatif TTFB sur les brouillons cloud en direct, abandon des erreurs issues de révisions spéculatives déjà remplacées et filtrage d'un délai spéculatif isolé tout en affichant immédiatement les vraies erreurs serveur et coupures persistantes"
+        ],
+        "de": [
+          "Retrospektive, rein inhaltsbasierte Zeilenaufteilung in Live-Untertiteln für schnelles Sprechen und Jump-Cut-Videos ohne Atempausen hinzugefügt: Stufe-2-LLMs beurteilen Satz- und Teilsatzgrenzen nun ausschließlich nach Grammatik und Bedeutung (unabhängig vom Live-/Final-Ereignisstatus des ASR) und trennen abgeschlossene Gedanken monoton in eigene Zeilen ab, sobald nachfolgende Wörter die Grenze sicher bestätigen",
+          "Gemini-Live-Audiogrenzen und VAD-Genauigkeit an der Quelle verbessert statt Textüberlappungen nachträglich zu filtern: nahtlose Übergabe per Server-ACTIVITY_END-Audio-Offset samt Konsonanten-Onset-Rettung nach Pausen, monotone RX-Sequenzzähler statt 1-ms-Zeitstempelvergleich, reines Boost-Leveling für bitgenaues 1.0x-Roh-PCM bei normalem/lautem Systemton sowie stabile Spracherkennung bei technischen Bezeichnern mit Punkt oder Unterstrich (z. B. imageres.dll)",
+          "Fehlalarme mit Zeitüberschreitungs-Bannern bei einzelnen verzögerten Spekulativ-Entwürfen beseitigt: adaptives Token-Bucket-TTFB-Hedging auch für Live-Cloud-Entwürfe aktiviert, Fehlerrückrufe bereits überholter Entwurfsrevisionen verworfen und isolierte Einzel-Timeouts bei Entwürfen abgefangen, während echte Serverfehler und anhaltende Ausfälle weiterhin sofort angezeigt werden"
+        ],
+        "ru": [
+          "Добавлено ретроспективное смысловое разделение строк Живых субтитров для быстрой речи и видео с jump-cut монтажом без пауз: LLM второго этапа теперь определяет границы предложений исключительно по грамматике и смыслу (независимо от статуса события live/final в ASR), монотонно отделяя завершённые фразы в отдельные компактные строки, как только последующие слова подтверждают границу",
+          "На уровне источника повышена точность аудиограниц и VAD в Gemini Live без текстовых заплаток перекрытия: передача аудио при ротации по серверному смещению ACTIVITY_END со спасением начальных согласных после паузы, монотонные счётчики RX вместо сравнения меток с шагом 1 мс, усиление только тихой речи с сохранением побитово точного 1.0x PCM на обычной громкости и стабильное определение языка для технических идентификаторов с точкой или подчёркиванием (например, imageres.dll)",
+          "Устранены ложные баннеры тайм-аута соединения при единичных задержках черновых переводов: включено адаптивное TTFB-хеджирование для облачных черновиков, отброшены ошибки уже устаревших ревизий черновика и исключено мигание баннера при одиночной задержке TTFB с мгновенным показом реальных ошибок сервера и устойчивых сбоев сети"
+        ],
+        "ar": [
+          "إضافة تقسيم رجعي للأسطر معتمد كلياً على المحتوى في الترجمة الفورية للكلام السريع ومقاطع الفيديو الممنتجة بدون فواصل تنفس (jump-cut): تحدد نماذج المرحلة الثانية حدود الجمل بناءً على القواعد والمعنى فقط (دون الاعتماد على حالة الحدث live/final)، وتفصل الجمل المكتملة بشكل رتيب غير قابل للتراجع فور تأكيد الكلمات اللاحقة لنهاية الفكرة",
+          "تحسين دقة حدود الصوت وكشف النشاط الصوتي (VAD) في Gemini Live من المصدر دون ترقيعات نصية للتداخل: استخدام إزاحة الصوت ACTIVITY_END من الخادم عند تدوير الجلسات مع إنقاذ الحروف الساكنة في بداية النطق بعد التوقف، واستبدال فحص الطابع الزمني بدقة 1 مللي ثانية بعدادات تسلسلية رتيبة، والحفاظ على صوت النظام العادي/المرتفع بدقة 1.0x PCM خام عبر موازنة التعزيز فقط، وتثبيت اكتشاف اللغة للمعرفات التقنية المحتوية على نقطة أو شرطة سفلية (مثل imageres.dll)",
+          "إزالة تنبيهات «انتهت مهلة الاتصال» الكاذبة عند التأخر العابر لمسودات الترجمة التخمينية: تفعيل التحوط التكيفي لزمن أول بايت (TTFB) لمسودات الترجمة السحابية الحية، وتجاهل إشعارات الفشل للإصدارات التخمينية التي حلّ محلها تحديث أحدث، ومنع وميض شريط الخطأ بسبب تأخر مفرد مع الإبقاء على الإظهار الفوري لأخطاء الخادم الحقيقية وانقطاعات الشبكة المستمرة"
+        ],
+        "pt": [
+          "Adicionada quebra de linha retrospectiva guiada por conteúdo nas Legendas ao vivo para fala rápida e vídeos com cortes secos (jump-cuts) sem pausas: os LLMs da 2ª etapa agora julgam limites de frases puramente pela gramática e pelo sentido (independentemente do estado live/final do ASR), destacando monotonicamente frases concluídas em linhas concisas assim que as palavras seguintes confirmam a fronteira",
+          "Aprimorada na origem a precisão de fronteiras de áudio e VAD no Gemini Live sem remendos textuais de sobreposição: transição de sessão via deslocamento de áudio ACTIVITY_END do servidor com resgate de consoantes iniciais pós-pausa, contadores monotônicos de sequência RX no lugar de verificação de 1 ms, nivelamento apenas de ganho mantendo áudio normal/alto em PCM bruto 1.0x exato e detecção de idioma estável para identificadores técnicos com ponto ou sublinhado (ex.: imageres.dll)",
+          "Eliminados alertas falsos de tempo esgotado de conexão em atrasos pontuais de rascunhos especulativos: ativado hedging adaptativo de TTFB em rascunhos ao vivo na nuvem, descartados callbacks de falha de revisões especulativas já substituídas e evitado o banner de erro de rede em um único atraso isolado, mantendo a exibição imediata de erros reais do servidor e falhas persistentes"
+        ],
+        "it": [
+          "Aggiunta la suddivisione retrospettiva delle righe dei Sottotitoli live basata esclusivamente sul contenuto per parlato veloce e video montati con jump-cut senza pause: gli LLM di seconda fase valutano ora i confini di frase solo in base a grammatica e significato (indipendentemente dallo stato evento live/final dell'ASR), separando in modo monotono le frasi completate non appena le parole successive confermano il punto di taglio",
+          "Migliorata alla fonte la precisione dei confini audio e del VAD su Gemini Live senza filtri testuali di sovrapposizione: passaggio di sessione tramite offset audio ACTIVITY_END del server con recupero delle consonanti iniziali dopo le pause, contatori di sequenza RX monotoni al posto del confronto a 1 ms, livellamento solo-boost che mantiene l'audio normale/alto in PCM grezzo 1.0x bit-exact e rilevamento lingua stabile per gli identificatori tecnici con punto o trattino basso (es. imageres.dll)",
+          "Eliminati i falsi avvisi di timeout di connessione sui ritardi isolati delle bozze speculative: abilitato l'hedging adattivo TTFB anche sulle bozze cloud in tempo reale, scartati i callback di errore di revisioni speculative già superate ed evitata la comparsa del banner di rete per un singolo ritardo isolato, mantenendo la segnalazione immediata dei veri errori del server e dei timeout persistenti"
+        ]
+      }
+    },
+    {
       "version": "1.6.3",
       "date": "2026-12-27",
       "highlights": {

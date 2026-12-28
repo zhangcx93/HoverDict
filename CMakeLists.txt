@@ -182,6 +182,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/caption/local_speech_stream.cpp
     src/caption/realtime_protocol.cpp
     src/caption/realtime_caption_session.cpp
+    src/caption/realtime_caption_connect.cpp
     src/caption/realtime_caption_loop.cpp
     src/caption/caption_context.cpp
     src/caption/caption_context_format.cpp
@@ -268,6 +269,7 @@ if(WIN32)
         gdi32
         hid
         iphlpapi
+        mmdevapi
         ole32
         oleacc
         oleaut32

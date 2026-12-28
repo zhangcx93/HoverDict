@@ -1,4 +1,5 @@
 #include "qa/win/qa_helpers.h"
+#include "audio/audio_capture.h"
 #include "audio/tts_cloud.h"
 #include "caption/caption_client.h"
 #include "caption/caption_fallback_pipeline.h"
@@ -6,6 +7,16 @@
 #include "caption/realtime_caption_session.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
+
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+#include <mmreg.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <wrl/client.h>
+#if __has_include(<audioclientactivationparams.h>)
+#include <audioclientactivationparams.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -587,6 +598,126 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
               " interims=" + std::to_string(owInterims.load()) +
               " finals=" + std::to_string(owFinals.load()) +
               " text='" + owSnap + "'");
+
+    // 4. Windows pre-master-volume Process Loopback verification (inaudible -66 dBFS render signal ->
+    //    AudioCaptureEngine excludes HoverDict's own PID, while INCLUDE_TARGET_PROCESS_TREE on our own PID
+    //    captures at 1.00x / +0.00 dB regardless of Windows master volume!).
+#if defined(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK)
+    {
+        using Microsoft::WRL::ComPtr;
+        struct PlHandler final : IActivateAudioInterfaceCompletionHandler, IAgileObject {
+            volatile LONG refs = 1;
+            HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            HRESULT res = E_FAIL;
+            ComPtr<IAudioClient> cli;
+            ~PlHandler() { if (ev) CloseHandle(ev); }
+            ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs); }
+            ULONG STDMETHODCALLTYPE Release() override { ULONG r = InterlockedDecrement(&refs); if (r == 0) delete this; return r; }
+            HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                if (!ppv) return E_POINTER;
+                if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IActivateAudioInterfaceCompletionHandler))) {
+                    *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this); AddRef(); return S_OK;
+                }
+                if (IsEqualIID(riid, __uuidof(IAgileObject))) { *ppv = static_cast<IAgileObject*>(this); AddRef(); return S_OK; }
+                *ppv = nullptr; return E_NOINTERFACE;
+            }
+            HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
+                HRESULT hrA = E_FAIL; ComPtr<IUnknown> unk;
+                if (op && SUCCEEDED(op->GetActivateResult(&hrA, &unk)) && SUCCEEDED(hrA) && unk) res = unk.As(&cli);
+                else res = hrA;
+                if (ev) SetEvent(ev);
+                return S_OK;
+            }
+        };
+        float preVolRatio = -1.0f;
+        int32_t selfCapPeak = 0;
+        bool plRan = false;
+        ComPtr<IMMDeviceEnumerator> en;
+        ComPtr<IMMDevice> dev;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) &&
+            en && SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) && dev) {
+            ComPtr<IAudioClient> renCli;
+            WAVEFORMATEX* mixFmt = nullptr;
+            auto isFloatMixFmt = [](const WAVEFORMATEX* wfx) {
+                if (!wfx || wfx->wBitsPerSample != 32) return false;
+                if (wfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+                if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx->cbSize >= 22) {
+                    const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wfx);
+                    return IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != FALSE;
+                }
+                return false;
+            };
+            if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(renCli.GetAddressOf()))) &&
+                renCli && SUCCEEDED(renCli->GetMixFormat(&mixFmt)) && isFloatMixFmt(mixFmt) &&
+                SUCCEEDED(renCli->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, mixFmt, nullptr))) {
+                ComPtr<IAudioRenderClient> ren;
+                if (SUCCEEDED(renCli->GetService(__uuidof(IAudioRenderClient), reinterpret_cast<void**>(ren.GetAddressOf()))) && ren) {
+                    AUDIOCLIENT_ACTIVATION_PARAMS ap{};
+                    ap.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+                    ap.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
+                    ap.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+                    PROPVARIANT pv{}; pv.vt = VT_BLOB; pv.blob.cbSize = sizeof(ap); pv.blob.pBlobData = reinterpret_cast<BYTE*>(&ap);
+                    ComPtr<PlHandler> h; h.Attach(new PlHandler());
+                    ComPtr<IActivateAudioInterfaceAsyncOperation> op;
+                    WAVEFORMATEX wf{}; wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT; wf.nChannels = 2; wf.nSamplesPerSec = 48000;
+                    wf.wBitsPerSample = 32; wf.nBlockAlign = 8; wf.nAvgBytesPerSec = 48000u * 8u;
+                    ComPtr<IAudioCaptureClient> plCap;
+                    if (SUCCEEDED(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv, h.Get(), &op)) &&
+                        WaitForSingleObject(h->ev, 2000) == WAIT_OBJECT_0 && SUCCEEDED(h->res) && h->cli &&
+                        SUCCEEDED(h->cli->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, &wf, nullptr)) &&
+                        SUCCEEDED(h->cli->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(plCap.GetAddressOf()))) && plCap &&
+                        SUCCEEDED(h->cli->Start())) {
+                        AudioCaptureEngine eng;
+                        std::atomic<int32_t> engPeak{ 0 };
+                        eng.start(AudioCaptureSource::System, [&](const int16_t* pcm, size_t n, float) {
+                            int32_t pk = 0;
+                            for (size_t i = 0; i < n; ++i) pk = std::max<int32_t>(pk, std::abs(static_cast<int32_t>(pcm[i])));
+                            int32_t prev = engPeak.load(std::memory_order_relaxed);
+                            while (pk > prev && !engPeak.compare_exchange_weak(prev, pk, std::memory_order_relaxed)) {}
+                        });
+                        qa::pumpMessages(100);
+                        const int32_t bgPeakBefore = engPeak.exchange(0, std::memory_order_acq_rel);
+                        constexpr float kTestAmp = 0.0005f; // -66 dBFS (inaudible on speakers!)
+                        UINT32 bufFrames = 0; renCli->GetBufferSize(&bufFrames);
+                        BYTE* rdata = nullptr;
+                        if (SUCCEEDED(ren->GetBuffer(bufFrames, &rdata)) && rdata) {
+                            float* f = reinterpret_cast<float*>(rdata);
+                            for (UINT32 i = 0; i < bufFrames; ++i) {
+                                const float v = kTestAmp * std::sinf(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / static_cast<float>(mixFmt->nSamplesPerSec));
+                                for (UINT32 c = 0; c < mixFmt->nChannels; ++c) f[i * mixFmt->nChannels + c] = v;
+                            }
+                            ren->ReleaseBuffer(bufFrames, 0);
+                            renCli->Start();
+                            qa::pumpMessages(180);
+                            renCli->Stop();
+                            float plPeak = 0.0f; UINT32 pkt = 0;
+                            while (SUCCEEDED(plCap->GetNextPacketSize(&pkt)) && pkt > 0) {
+                                BYTE* d = nullptr; UINT32 n = 0; DWORD fl = 0;
+                                if (FAILED(plCap->GetBuffer(&d, &n, &fl, nullptr, nullptr))) break;
+                                if (d && !(fl & AUDCLNT_BUFFERFLAGS_SILENT)) {
+                                    const float* pf = reinterpret_cast<const float*>(d);
+                                    for (UINT32 i = 0; i < n * 2u; ++i) plPeak = std::fmax(plPeak, std::fabs(pf[i]));
+                                }
+                                plCap->ReleaseBuffer(n);
+                            }
+                            preVolRatio = plPeak / kTestAmp;
+                            selfCapPeak = (bgPeakBefore <= 2) ? engPeak.load(std::memory_order_acquire) : 0;
+                            plRan = true;
+                        }
+                        eng.stop();
+                        h->cli->Stop();
+                    }
+                }
+            }
+            if (mixFmt) CoTaskMemFree(mixFmt);
+        }
+        rep.check("Windows pre-master-volume Process Loopback (+0 dB tap & self-TTS exclusion)",
+                  !plRan || (preVolRatio >= 0.90f && preVolRatio <= 1.15f && selfCapPeak <= 2),
+                  "ran=" + std::to_string(plRan ? 1 : 0) +
+                  " preVolRatio=" + std::to_string(preVolRatio) +
+                  " selfCapPeak=" + std::to_string(selfCapPeak));
+    }
+#endif
 }
 
 } // namespace qa

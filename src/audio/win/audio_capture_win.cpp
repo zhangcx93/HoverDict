@@ -9,6 +9,30 @@
 #include <ksmedia.h>
 #include <wrl/client.h>
 
+#if __has_include(<audioclientactivationparams.h>)
+#include <audioclientactivationparams.h>
+#else
+#ifndef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
+#define VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK L"VAD\\Process_Loopback"
+typedef enum PROCESS_LOOPBACK_MODE {
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1
+} PROCESS_LOOPBACK_MODE;
+typedef struct AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+    DWORD TargetProcessId;
+    PROCESS_LOOPBACK_MODE ProcessLoopbackMode;
+} AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS;
+typedef enum AUDIOCLIENT_ACTIVATION_TYPE {
+    AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT = 0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1
+} AUDIOCLIENT_ACTIVATION_TYPE;
+typedef struct AUDIOCLIENT_ACTIVATION_PARAMS {
+    AUDIOCLIENT_ACTIVATION_TYPE ActivationType;
+    union { AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS ProcessLoopbackParams; };
+} AUDIOCLIENT_ACTIVATION_PARAMS;
+#endif
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -111,6 +135,61 @@ private:
     HANDLE wakeEvent_ = nullptr;
 };
 
+class ProcessLoopbackActivationHandler final
+    : public IActivateAudioInterfaceCompletionHandler, public IAgileObject {
+public:
+    ProcessLoopbackActivationHandler() { doneEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
+    ~ProcessLoopbackActivationHandler() { if (doneEvent_) CloseHandle(doneEvent_); }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG r = InterlockedDecrement(&refs_);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, __uuidof(IUnknown)) ||
+            IsEqualIID(riid, __uuidof(IActivateAudioInterfaceCompletionHandler))) {
+            *ppv = static_cast<IActivateAudioInterfaceCompletionHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(riid, __uuidof(IAgileObject))) {
+            *ppv = static_cast<IAgileObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* op) override {
+        HRESULT hrAct = E_FAIL;
+        ComPtr<IUnknown> unk;
+        if (op && SUCCEEDED(op->GetActivateResult(&hrAct, &unk)) && SUCCEEDED(hrAct) && unk) {
+            result_ = unk.As(&client_);
+        } else {
+            result_ = hrAct;
+        }
+        if (doneEvent_) SetEvent(doneEvent_);
+        return S_OK;
+    }
+
+    bool wait(DWORD timeoutMs, ComPtr<IAudioClient>& outClient) const {
+        if (!doneEvent_ || WaitForSingleObject(doneEvent_, timeoutMs) != WAIT_OBJECT_0) return false;
+        if (FAILED(result_) || !client_) return false;
+        outClient = client_;
+        return true;
+    }
+
+private:
+    volatile LONG refs_ = 1;
+    HANDLE doneEvent_ = nullptr;
+    HRESULT result_ = E_FAIL;
+    ComPtr<IAudioClient> client_;
+};
+
 struct WasapiEndpointStream {
     ComPtr<IMMDevice> device;
     ComPtr<IAudioClient> client;
@@ -120,6 +199,7 @@ struct WasapiEndpointStream {
     uint32_t blockAlign = 2;
     bool isFloat = false;
     bool isDirect16kMono = false;
+    bool isProcessLoopback = false;
     bool active = false;
     std::wstring deviceId;
     StreamingResampler16k resampler;
@@ -131,12 +211,77 @@ struct WasapiEndpointStream {
         device.Reset();
         deviceId.clear();
         resampler.reset();
+        isProcessLoopback = false;
         active = false;
+    }
+
+    // Windows 10 Build 20348+ / Windows 11 pre-master-volume Process Loopback:
+    // taps all other applications' raw audio BEFORE Windows master volume, endpoint mute, and OEM APOs
+    // (critical on HDMI/DP monitors & USB DACs without hardware volume where software master volume
+    // otherwise attenuates standard endpoint loopback by -20..-40 dB), while automatically excluding
+    // HoverDict's own process tree (zero TTS feedback loop).
+    bool openProcessLoopback(IMMDeviceEnumerator* enumr) {
+        const std::wstring defId = queryDefaultEndpointId(enumr, /*isLoopback=*/true);
+        if (defId.empty()) return false;
+
+        AUDIOCLIENT_ACTIVATION_PARAMS ap{};
+        ap.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+        ap.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
+        ap.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+
+        PROPVARIANT actPv{};
+        actPv.vt = VT_BLOB;
+        actPv.blob.cbSize = sizeof(ap);
+        actPv.blob.pBlobData = reinterpret_cast<BYTE*>(&ap);
+
+        ComPtr<ProcessLoopbackActivationHandler> handler;
+        handler.Attach(new ProcessLoopbackActivationHandler());
+        ComPtr<IActivateAudioInterfaceAsyncOperation> op;
+        HRESULT hr = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &actPv, handler.Get(), &op);
+        if (FAILED(hr)) return false;
+
+        ComPtr<IAudioClient> plClient;
+        if (!handler->wait(2000, plClient) || !plClient) return false;
+
+        WAVEFORMATEX wf{};
+        wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+        wf.nChannels = 2;
+        wf.nSamplesPerSec = 48000;
+        wf.wBitsPerSample = 32;
+        wf.nBlockAlign = 8;
+        wf.nAvgBytesPerSec = 48000u * 8u;
+        const REFERENCE_TIME bufDur = 2000000; // 200 ms buffer
+        hr = plClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, bufDur, 0, &wf, nullptr);
+        if (FAILED(hr)) return false;
+
+        ComPtr<IAudioCaptureClient> plCap;
+        if (FAILED(plClient->GetService(__uuidof(IAudioCaptureClient),
+                                        reinterpret_cast<void**>(plCap.GetAddressOf()))) || !plCap) {
+            return false;
+        }
+        if (FAILED(plClient->Start())) return false;
+
+        client = std::move(plClient);
+        capture = std::move(plCap);
+        deviceId = defId;
+        sampleRate = 48000;
+        channels = 2;
+        blockAlign = 8;
+        isFloat = true;
+        isDirect16kMono = false;
+        isProcessLoopback = true;
+        active = true;
+        return true;
     }
 
     bool open(IMMDeviceEnumerator* enumr, bool isLoopback, std::string& outErr) {
         close();
         if (!enumr) { outErr = "Audio enumerator unavailable"; return false; }
+
+        if (isLoopback && openProcessLoopback(enumr)) {
+            return true;
+        }
 
         const EDataFlow flow = isLoopback ? eRender : eCapture;
         HRESULT hr = enumr->GetDefaultAudioEndpoint(flow, eConsole, &device);
@@ -408,6 +553,7 @@ struct AudioCaptureEngine::Impl {
                         silencePacer.reset(nowTick);
                         logInfo(std::string("AudioCapture active: source=") + audioCaptureSourceToString(srcEnum) +
                                 " sys=" + std::to_string(sysStream.sampleRate) + "Hz/" + std::to_string(sysStream.channels) + "ch" +
+                                (sysStream.active ? (sysStream.isProcessLoopback ? " [pre-volume]" : " [endpoint]") : "") +
                                 (needMic ? (" mic=" + std::to_string(micStream.sampleRate) + "Hz/" + std::to_string(micStream.channels) + "ch") : ""));
                     } else {
                         nextRetryTick = nowTick + 1200ULL;

@@ -122,12 +122,11 @@ struct AdaptiveSpeechFrameStats {
     float appliedGain = 1.0f; // Final linear gain at end of buffer
 };
 
-// WebRTC AGC2-inspired voice-band SNR-gated dual-envelope adaptive speech leveler + soft-knee limiter:
-// - Isolates human speech band (110-3800 Hz + ZCR) so 50/60 Hz hum, rumble, and broadband hiss never pump gain.
-// - Instant downward noise-floor adaptation (< 60ms) across loud->quiet environment cuts, speech-frozen upward floor.
-// - Dual-timescale speaker tracker re-locks onto -30 dB quieter secondary speakers (e.g. field Español after loud
-//   studio Chinese) within ~100ms while noise-ceiling bounding (`floor * G <= -34 dBFS`) prevents background pumping.
-// - Zero-latency lookahead peak ducking + 0.88 tanh soft-knee limiter guarantees zero digital clipping on loud bursts.
+// Transparent boost-only voice-band speech leveler + lookahead peak limiter:
+// - Passes normal & loud audio (>= -35 dBFS, e.g. pre-volume system audio) at 100% bit-exact 1.0x raw PCM
+//   with zero downward compression and zero pause-to-pause pumping.
+// - Smoothly lifts genuinely sustained ultra-quiet speech (< -35 dBFS, e.g. distant mic or 10% in-app player
+//   slider) up to ~-25 dBFS capped by the measured background floor, dropping to 1.0x before loud bursts clip.
 struct AdaptiveSpeechLeveler16k {
     static constexpr size_t kMinBuckets = 12; // 12 x 160ms = 1.92s minimum-statistics window
 
@@ -138,10 +137,10 @@ struct AdaptiveSpeechLeveler16k {
     uint32_t curBucket = 0;
     uint32_t bucketFrames = 0;
     float noiseFloorBandRms = 0.0008f;
-    float speechRms = 0.0f;
-    float fastVoicedRms = 0.0f;
+    float quietSpeechRms = 0.0f;
     float currentGain = 1.0f;
     uint32_t voiceHoldFrames = 0;
+    uint32_t quietVoiceFrames = 0;
 
     AdaptiveSpeechLeveler16k() { reset(); }
 
@@ -150,9 +149,9 @@ struct AdaptiveSpeechLeveler16k {
         for (size_t b = 0; b < kMinBuckets; ++b) minBuckets[b] = 0.0008f;
         curBucket = bucketFrames = 0;
         noiseFloorBandRms = 0.0008f;
-        speechRms = fastVoicedRms = 0.0f;
+        quietSpeechRms = 0.0f;
         currentGain = 1.0f;
-        voiceHoldFrames = 0;
+        voiceHoldFrames = quietVoiceFrames = 0;
     }
 
     AdaptiveSpeechFrameStats processInPlace(int16_t* samples, size_t count);

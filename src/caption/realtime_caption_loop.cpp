@@ -8,138 +8,6 @@
 
 namespace hoverdict {
 
-bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
-                                             const std::shared_ptr<WsConnState>& connState,
-                                             int setupTier,
-                                             const std::string& resumptionHandle,
-                                             bool manualActivityDetection,
-                                             std::string& outModelName,
-                                             GeminiLiveWireMode& outWireMode,
-                                             bool& outUseManualCommit,
-                                             std::string& outError,
-                                             bool& outPermanentModelReject) {
-    outError.clear();
-    outPermanentModelReject = false;
-    outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
-    outUseManualCommit = false;
-    if (!connState) { outError = "Internal connection state unavailable"; return false; }
-
-    platform::WebSocketConnectOptions wsOpts;
-    wsOpts.connectTimeoutMs = 7000;
-
-    std::string curPromptHint, curGlossaryHint;
-    std::vector<std::string> curLanguageCodes;
-    {
-        std::lock_guard<std::mutex> mlk(metaMu_);
-        curPromptHint = promptHint_; curGlossaryHint = glossaryHint_; curLanguageCodes = languageCodes_;
-    }
-
-    std::string setupJson;
-    if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranslate) {
-        wsOpts.url = buildGeminiLiveWsUrl(cfg_.endpoint, cfg_.apiKey);
-        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
-        if (setupTier == 0 || setupTier == 1) {
-            outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gemini-4-live-translate";
-            outWireMode = GeminiLiveWireMode::LiveTranslate;
-            setupJson = buildGeminiLiveTranslateSetupJson(
-                outModelName, cfg_.targetLanguageCode, /*minimalSetup=*/(setupTier == 1),
-                resumptionHandle, curPromptHint, curGlossaryHint);
-        } else {
-            outModelName = "gemini-transcribe-live-1";
-            outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
-            setupJson = buildGeminiLiveSetupJson(
-                outModelName, /*isDedicatedTranscribe=*/true, /*minimalSetup=*/(setupTier >= 3),
-                {}, curPromptHint, curLanguageCodes, manualActivityDetection);
-        }
-    } else if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
-        wsOpts.url = buildGeminiLiveWsUrl(cfg_.endpoint, cfg_.apiKey);
-        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
-        outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gemini-transcribe-live-1";
-        outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
-        setupJson = buildGeminiLiveSetupJson(
-            outModelName, /*isDedicatedTranscribe=*/true, /*minimalSetup=*/(setupTier >= 1),
-            {}, curPromptHint, curLanguageCodes, manualActivityDetection);
-    } else {
-        wsOpts.url = buildOpenAiRealtimeWsUrl(cfg_.endpoint);
-        if (!trimAscii(cfg_.apiKey).empty()) {
-            wsOpts.headers.push_back("Authorization: Bearer " + trimAscii(cfg_.apiKey));
-        }
-        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
-        if (setupTier == 0) {
-            outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gpt-live-transcribe";
-            outUseManualCommit = (toLowerAscii(outModelName).find("live-transcribe") != std::string::npos);
-        } else {
-            outModelName = "gpt-4o-mini-transcribe";
-            outUseManualCommit = false;
-        }
-        setupJson = buildOpenAiRealtimeSetupJson(outModelName, /*useServerVad=*/!outUseManualCommit, curPromptHint);
-    }
-
-    {
-        std::lock_guard<std::mutex> wlk(connState->mu);
-        connState->setupComplete = connState->peerClosed = connState->goAwayReceived = connState->resumptionCleared = false;
-        connState->peerCloseCode = 0;
-        connState->peerCloseReason.clear();
-        connState->peerError.clear();
-        connState->wakeLoop.store(false, std::memory_order_release);
-    }
-
-    const GeminiLiveWireMode wireModeFlag = outWireMode;
-    platform::WebSocketCallbacks wsCbs;
-    wsCbs.onTextMessage = [this, connState, wireModeFlag](const std::string& txt) {
-        handleIncomingJson(connState, txt, wireModeFlag);
-    };
-    wsCbs.onBinaryMessage = [this, connState, wireModeFlag](const uint8_t* data, size_t len) {
-        if (data && len > 0) handleIncomingJson(connState, std::string(reinterpret_cast<const char*>(data), len), wireModeFlag);
-    };
-    auto notifyPeerClosed = [this, connState](uint16_t code, const std::string& reason, const std::string& err) {
-        {
-            std::lock_guard<std::mutex> wlk(connState->mu);
-            connState->peerClosed = true;
-            if (err.empty()) { connState->peerCloseCode = code; connState->peerCloseReason = reason; }
-            else if (connState->peerError.empty()) connState->peerError = err;
-            connState->wakeLoop.store(true, std::memory_order_release);
-        }
-        connState->cv.notify_all();
-        queueCv_.notify_all();
-    };
-    wsCbs.onClosed = [notifyPeerClosed](uint16_t code, const std::string& reason) { notifyPeerClosed(code, reason, {}); };
-    wsCbs.onError = [notifyPeerClosed](const std::string& err) { notifyPeerClosed(0, {}, err); };
-
-    if (!ws.connect(wsOpts, std::move(wsCbs), &connectCancel_, outError)) {
-        for (const char* code : { "HTTP 400", "HTTP 403", "HTTP 404", "HTTP 405", "HTTP 501" }) {
-            if (outError.find(code) != std::string::npos) { outPermanentModelReject = true; break; }
-        }
-        return false;
-    }
-    if (!ws.sendText(setupJson, outError)) { ws.close(); return false; }
-    if (cbs_.onWireTrace) cbs_.onWireTrace("TX_SETUP", setupJson);
-
-    const uint64_t deadline = platform::monotonicMs() + 5500ULL;
-    {
-        std::unique_lock<std::mutex> wlk(connState->mu);
-        while (!connState->setupComplete && !connState->peerClosed &&
-               !stopRequested_.load(std::memory_order_acquire) &&
-               !paused_.load(std::memory_order_acquire)) {
-            const uint64_t now = platform::monotonicMs();
-            if (now >= deadline) { outError = "Timed out waiting for live session handshake"; break; }
-            connState->cv.wait_for(wlk, std::chrono::milliseconds(std::min<uint64_t>(40, deadline - now)));
-        }
-        if (connState->setupComplete) return true;
-        if (connState->peerClosed) {
-            if (connState->peerCloseCode == 1007 || connState->peerCloseCode == 1008 || !connState->peerError.empty()) {
-                outPermanentModelReject = true;
-            }
-            outError = !connState->peerError.empty()
-                ? connState->peerError
-                : ("Server closed live setup (" + std::to_string(connState->peerCloseCode) +
-                   (connState->peerCloseReason.empty() ? ")" : (": " + connState->peerCloseReason + ")")));
-        }
-    }
-    ws.close();
-    return false;
-}
-
 void RealtimeCaptionSession::runLoop() {
     // Clean minimal tier table:
     // - GeminiLiveTranscribe: Tier 0 (full: default VERBATIM + customVocabulary) -> Tier 1 (minimal: languageCodes: [])
@@ -161,6 +29,7 @@ void RealtimeCaptionSession::runLoop() {
     int preferredTier = 0, consecutiveTransportFailures = 0, rapidDisconnectStreak = 0;
     bool useManualActivity = false, everEstablished = false, everGotAutoVadTranscript = false;
     uint64_t manualFailoverCooldownUntilMs = 0;
+    uint32_t consecutiveEmptyProbes = 0;
     Upsampler16kTo24k up24k;
     std::vector<int16_t> pcm24kBuf;
 
@@ -193,11 +62,6 @@ void RealtimeCaptionSession::runLoop() {
         }
     };
 
-    auto stripLeadingFlushEnd = [&]() {
-        std::lock_guard<std::mutex> qlk(queueMu_);
-        while (!sendQueue_.empty() && sendQueue_.front().kind == OutboundItem::Kind::FlushEnd) sendQueue_.pop_front();
-    };
-
     auto stripStalePostTurnSilenceOnPromotion = [&](bool targetManualVad) {
         bool hasQueuedAudible = false;
         {
@@ -208,12 +72,6 @@ void RealtimeCaptionSession::runLoop() {
             }
             for (const auto& it : sendQueue_) {
                 if (it.kind == OutboundItem::Kind::AudioPcm16k && it.isAudible) { hasQueuedAudible = true; break; }
-            }
-            // Give neural auto-VAD a clean 100ms 0->speech onset edge when promoting mid-utterance.
-            if (!targetManualVad && isGeminiRealtimeKind(cfg_.kind) && !sendQueue_.empty() &&
-                sendQueue_.front().kind == OutboundItem::Kind::AudioPcm16k && sendQueue_.front().isAudible) {
-                sendQueue_.push_front(OutboundItem{
-                    OutboundItem::Kind::AudioPcm16k, std::vector<int16_t>(kChunkSamples100Ms, 0), {}, false, false });
             }
         }
         {
@@ -300,7 +158,6 @@ void RealtimeCaptionSession::runLoop() {
 
         if (stopRequested_.load(std::memory_order_acquire)) { activeWs->close(); break; }
         if (paused_.load(std::memory_order_acquire)) { activeWs->close(); continue; }
-
         if (!connectedOk) {
             activeWs->close();
             if (fatalAuthErr) { if (cbs_.onStatus) cbs_.onStatus(connectErr, true); break; }
@@ -321,9 +178,11 @@ void RealtimeCaptionSession::runLoop() {
 
         { std::lock_guard<std::mutex> mlk(metaMu_); activeModelName_ = modelName; }
         useManualCommit_.store(useManualCommit, std::memory_order_release);
+        bool activeManualActivity = useManualActivity && (wireMode == GeminiLiveWireMode::DedicatedTranscribe);
+        manualVadActive_.store(activeManualActivity, std::memory_order_release);
         connected_.store(true, std::memory_order_release);
         resetPerConnectionParserState();
-        stripLeadingFlushEnd();
+        stripStalePostTurnSilenceOnPromotion(activeManualActivity);
         up24k.reset();
 
         uint64_t sessionStartMs = platform::monotonicMs();
@@ -341,25 +200,65 @@ void RealtimeCaptionSession::runLoop() {
         uint64_t activeAudioSinceServerRxMs = 0, quietPostVadAudioMs = 0, audibleSinceTranscriptMs = 0, manualTurnAudioMs = 0;
         uint32_t autoVadQuietGapChunks = 0;
         uint64_t manualCloseSentMs = 0, manualCloseAckMs = 0, manualCloseVadSeq = 0, manualCloseFinalSeq = 0;
-        uint64_t seenServerRxMs = lastServerRxMs_.load(std::memory_order_acquire);
+        uint64_t seenServerRxSeq = serverRxSeq_.load(std::memory_order_acquire);
         uint64_t seenTranscriptSeq = serverTranscriptRxSeq_.load(std::memory_order_acquire);
         uint64_t lastAudibleFinalSeq = serverFinalSeq_.load(std::memory_order_acquire);
-        bool activeManualActivity = useManualActivity && (wireMode == GeminiLiveWireMode::DedicatedTranscribe);
-        manualVadActive_.store(activeManualActivity, std::memory_order_release);
         bool needAutoVadSilencePrimer = !activeManualActivity && isGeminiRealtimeKind(cfg_.kind) &&
                                         (wireMode == GeminiLiveWireMode::DedicatedTranscribe);
         std::deque<OutboundItem> uncommittedReplayBuf;
         static constexpr size_t kMaxAutoVadReplayChunks = 56; // 5.6s rescues opening narration across BGM auto->manual failover
+        struct SentAudioChunk { uint64_t endAudioMs = 0; OutboundItem item; };
+        std::deque<SentAudioChunk> sentAudioTail;
+        static constexpr size_t kMaxSentTailChunks = 24; // 2.4s tail rescues post-audioOffset speech across rollovers
+        auto collectPostVadEndReplay = [&](uint64_t endOffMs) -> std::deque<OutboundItem> {
+            std::deque<OutboundItem> out;
+            if (sentAudioTail.empty() || totalAudioSentMs + 160ULL < endOffMs || totalAudioSentMs > endOffMs + 1500ULL) {
+                return out;
+            }
+            size_t firstPostIdx = sentAudioTail.size();
+            bool anyPostVoiced = false;
+            for (size_t i = 0; i < sentAudioTail.size(); ++i) {
+                if (sentAudioTail[i].endAudioMs > endOffMs + 40ULL) {
+                    if (firstPostIdx == sentAudioTail.size()) firstPostIdx = i;
+                    if (sentAudioTail[i].item.isAudible && sentAudioTail[i].item.hasVoice) anyPostVoiced = true;
+                }
+            }
+            size_t startIdx = firstPostIdx;
+            const bool boundaryVoiced = (firstPostIdx == sentAudioTail.size()) ||
+                (sentAudioTail[firstPostIdx].item.isAudible && sentAudioTail[firstPostIdx].item.hasVoice);
+            if (boundaryVoiced && firstPostIdx > 0) {
+                // Server Auto-VAD stamps `ACTIVITY_END` at the end of its ~600ms silence-hangover chunk;
+                // if the next utterance's onset started in the last 1-2 chunks up to `endOffMs` AFTER a
+                // confirmed `!hasVoice` inter-turn pause chunk, include that onset without crossing into Turn 1.
+                size_t cand = firstPostIdx;
+                bool confirmedPauseBeforeOnset = false;
+                while (cand > 0) {
+                    const auto& prev = sentAudioTail[cand - 1u];
+                    if (!prev.item.isAudible || !prev.item.hasVoice) {
+                        confirmedPauseBeforeOnset = true;
+                        break;
+                    }
+                    if (prev.endAudioMs + 160ULL < endOffMs) break;
+                    --cand;
+                }
+                if (confirmedPauseBeforeOnset && cand < firstPostIdx) {
+                    startIdx = cand;
+                    anyPostVoiced = true;
+                }
+            }
+            if (!anyPostVoiced || startIdx >= sentAudioTail.size()) return out;
+            for (size_t i = startIdx; i < sentAudioTail.size(); ++i) out.push_back(sentAudioTail[i].item);
+            while (!out.empty() && !out.front().isAudible) out.pop_front();
+            return out;
+        };
         bool manualActivityOpen = false, hasUncommittedAudio = false, stallPokeSent = false;
-        bool plannedRolloverOrSleep = false, idleSleepExit = false, clearHandleOnExit = false;
+        bool plannedRolloverOrSleep = false, idleSleepExit = false, stallReconnectExit = false, clearHandleOnExit = false;
         size_t oaiUncommittedSamples16k = 0;
         uint64_t nextStandbyRetryMs = 0;
         StandbyWarm standby;
         auto markManualTurnClosed = [&]() {
-            manualActivityOpen = false;
-            manualTurnAudioMs = 0;
+            manualActivityOpen = false; manualTurnAudioMs = 0; manualCloseAckMs = 0;
             manualCloseSentMs = platform::monotonicMs();
-            manualCloseAckMs = 0;
             manualCloseVadSeq = serverVadEndSeq_.load(std::memory_order_acquire);
             manualCloseFinalSeq = serverFinalSeq_.load(std::memory_order_acquire);
         };
@@ -368,22 +267,27 @@ void RealtimeCaptionSession::runLoop() {
             if (!hasUncommittedAudio || !isGeminiRealtimeKind(cfg_.kind) ||
                 (activeManualActivity && !manualActivityOpen)) return;
             const uint64_t preSeq = serverFinalSeq_.load(std::memory_order_acquire);
+            const uint64_t preVadSeq = serverVadEndSeq_.load(std::memory_order_acquire);
             const uint64_t preRx = lastServerRxMs_.load(std::memory_order_acquire);
             std::string flushErr;
             const bool useActEnd = activeManualActivity && wireMode == GeminiLiveWireMode::DedicatedTranscribe;
             if (activeWs->sendText(useActEnd ? buildGeminiLiveActivityEndJson() : buildGeminiLiveAudioStreamEndJson(), flushErr)) {
                 if (useActEnd) { manualActivityOpen = false; manualTurnAudioMs = 0; }
                 const uint64_t waitEnd = platform::monotonicMs() + maxWaitMs;
-                while (!stopRequested_.load(std::memory_order_acquire) &&
-                       !paused_.load(std::memory_order_acquire) &&
+                while (!stopRequested_.load(std::memory_order_acquire) && !paused_.load(std::memory_order_acquire) &&
                        !activeState->wakeLoop.load(std::memory_order_acquire) &&
-                       serverFinalSeq_.load(std::memory_order_acquire) == preSeq &&
-                       platform::monotonicMs() < waitEnd) {
+                       serverFinalSeq_.load(std::memory_order_acquire) == preSeq && platform::monotonicMs() < waitEnd) {
                     if (wireMode == GeminiLiveWireMode::LiveTranslate) {
                         const uint64_t curRxNow = lastServerRxMs_.load(std::memory_order_acquire);
                         if (curRxNow > preRx && platform::monotonicMs() >= curRxNow + 300ULL) break;
                     }
                     platform::sleepMs(20);
+                }
+                if (!useActEnd && wireMode == GeminiLiveWireMode::DedicatedTranscribe &&
+                    serverFinalSeq_.load(std::memory_order_acquire) != preSeq) {
+                    const uint64_t vadWaitEnd = platform::monotonicMs() + 80ULL;
+                    while (serverVadEndSeq_.load(std::memory_order_acquire) == preVadSeq && platform::monotonicMs() < vadWaitEnd) platform::sleepMs(15);
+                    if (serverVadEndSeq_.load(std::memory_order_acquire) == preVadSeq) hasVadEndAudioOffset_.store(false, std::memory_order_release);
                 }
             }
         };
@@ -460,7 +364,13 @@ void RealtimeCaptionSession::runLoop() {
             }
             if (!standbyAlive) { standby.reset(connMu_, standbyConn_); return false; }
 
-            if (flushOldBeforeSwap) {
+            const bool oldAutoDed = !activeManualActivity && (wireMode == GeminiLiveWireMode::DedicatedTranscribe);
+            const bool canHandoverPostOffset = oldAutoDed && !standby.appliedManualActivity &&
+                reasonTag != "manual-vad-failover" && !hasActiveUnfinalizedTurn(wireMode) &&
+                !serverInActivity_.load(std::memory_order_acquire) &&
+                hasVadEndAudioOffset_.load(std::memory_order_acquire) &&
+                totalAudioSentMs <= lastVadEndAudioOffsetMs_.load(std::memory_order_acquire) + 1500ULL;
+            if (flushOldBeforeSwap && !canHandoverPostOffset) {
                 const uint64_t maxWait = (reasonTag == "goaway" && !hearingSpeech_.load(std::memory_order_acquire))
                     ? 400ULL : ((wireMode == GeminiLiveWireMode::LiveTranslate) ? 900ULL : 1500ULL);
                 drainGeminiUncommittedBeforeClose(maxWait);
@@ -470,6 +380,12 @@ void RealtimeCaptionSession::runLoop() {
             // resetting parser state, or firing `onSessionBoundary()` so no recv callback races!
             activeState->routingActive.store(false, std::memory_order_release);
             activeWs->close();
+            std::deque<OutboundItem> postOffsetReplay;
+            if (oldAutoDed && !standby.appliedManualActivity && reasonTag != "manual-vad-failover" &&
+                hasVadEndAudioOffset_.load(std::memory_order_acquire)) {
+                postOffsetReplay = collectPostVadEndReplay(lastVadEndAudioOffsetMs_.load(std::memory_order_acquire));
+            }
+            sentAudioTail.clear();
             if (!paused_.load(std::memory_order_acquire)) {
                 if (wireMode == GeminiLiveWireMode::LiveTranslate) flushLiveTranslateAccumIfNeeded(/*force=*/true);
                 else flushPendingActivityEndIfNeeded(/*force=*/true);
@@ -503,14 +419,21 @@ void RealtimeCaptionSession::runLoop() {
             }
             { std::lock_guard<std::mutex> mlk(metaMu_); activeModelName_ = modelName; }
             resetPerConnectionParserState();
-            stripStalePostTurnSilenceOnPromotion(activeManualActivity);
+            const size_t replayCount = postOffsetReplay.size();
+            if (!postOffsetReplay.empty()) {
+                std::lock_guard<std::mutex> qlk(queueMu_);
+                while (!sendQueue_.empty() && sendQueue_.front().kind == OutboundItem::Kind::FlushEnd) sendQueue_.pop_front();
+                for (auto it = postOffsetReplay.rbegin(); it != postOffsetReplay.rend(); ++it) sendQueue_.push_front(std::move(*it));
+            } else {
+                stripStalePostTurnSilenceOnPromotion(activeManualActivity);
+            }
             activeState->routingActive.store(true, std::memory_order_release);
 
             const uint64_t nowSwap = platform::monotonicMs();
             sessionStartMs = lastActivityMs = nowSwap;
             totalAudioSentMs = activeAudioSinceServerRxMs = quietPostVadAudioMs = audibleSinceTranscriptMs = 0;
             autoVadQuietGapChunks = 0;
-            seenServerRxMs = lastServerRxMs_.load(std::memory_order_acquire);
+            seenServerRxSeq = serverRxSeq_.load(std::memory_order_acquire);
             seenTranscriptSeq = serverTranscriptRxSeq_.load(std::memory_order_acquire);
             lastAudibleFinalSeq = serverFinalSeq_.load(std::memory_order_acquire);
             needAutoVadSilencePrimer = !activeManualActivity && isGeminiRealtimeKind(cfg_.kind) &&
@@ -520,19 +443,24 @@ void RealtimeCaptionSession::runLoop() {
             nextStandbyRetryMs = 0;
             logInfo("RealtimeCaption: seamless fresh rollover [" + modelName + "]" +
                     (activeManualActivity ? " [manual-vad]" : "") + " (" + reasonTag +
-                    ", tokens=" + std::to_string(oldTok) + ", streamedAudio=" + std::to_string(oldAudioSec) + "s)");
-            if (cbs_.onWireTrace) cbs_.onWireTrace("PROMOTE", reasonTag + " manual=" + std::to_string(activeManualActivity ? 1 : 0) + " oldTok=" + std::to_string(oldTok) + " oldSec=" + std::to_string(oldAudioSec));
+                    ", tokens=" + std::to_string(oldTok) + ", streamedAudio=" + std::to_string(oldAudioSec) + "s" +
+                    (replayCount > 0 ? (", replayChunks=" + std::to_string(replayCount)) : "") + ")");
+            if (cbs_.onWireTrace) cbs_.onWireTrace("PROMOTE", reasonTag + " manual=" + std::to_string(activeManualActivity ? 1 : 0) + " oldTok=" + std::to_string(oldTok) + " oldSec=" + std::to_string(oldAudioSec) + " replay=" + std::to_string(replayCount));
             return true;
         };
 
         while (!stopRequested_.load(std::memory_order_acquire) &&
                !paused_.load(std::memory_order_acquire) &&
                activeState->routingActive.load(std::memory_order_acquire)) {
-            const uint64_t curRx = lastServerRxMs_.load(std::memory_order_acquire);
-            if (curRx != seenServerRxMs) {
-                seenServerRxMs = curRx;
+            const uint64_t curRxSeq = serverRxSeq_.load(std::memory_order_acquire);
+            if (curRxSeq != seenServerRxSeq) {
+                seenServerRxSeq = curRxSeq;
                 activeAudioSinceServerRxMs = quietPostVadAudioMs = 0;
-                stallPokeSent = false;
+                const bool isAutoDed = !activeManualActivity && (wireMode == GeminiLiveWireMode::DedicatedTranscribe);
+                const uint64_t postVadStallMs = (!customStallCfg && isAutoDed) ? 11500ULL : (stallWatchdogMs * 2ULL);
+                if (!isAutoDed || audibleSinceTranscriptMs < (postVadStallMs * 2ULL) / 3ULL) {
+                    stallPokeSent = false;
+                }
             }
             const uint64_t curTransSeq = serverTranscriptRxSeq_.load(std::memory_order_acquire);
             if (curTransSeq != seenTranscriptSeq) {
@@ -540,12 +468,20 @@ void RealtimeCaptionSession::runLoop() {
                 audibleSinceTranscriptMs = 0;
                 uncommittedReplayBuf.clear();
                 stallPokeSent = false;
+                consecutiveEmptyProbes = 0;
                 if (!activeManualActivity) {
                     everGotAutoVadTranscript = true;
                     manualFailoverCooldownUntilMs = 0;
                 }
             }
-            if (serverFinalSeq_.load(std::memory_order_acquire) != lastAudibleFinalSeq) hasUncommittedAudio = false;
+            if (serverFinalSeq_.load(std::memory_order_acquire) != lastAudibleFinalSeq) {
+                lastAudibleFinalSeq = serverFinalSeq_.load(std::memory_order_acquire);
+                const bool postOffsetVoiced = !activeManualActivity &&
+                    (wireMode == GeminiLiveWireMode::DedicatedTranscribe) &&
+                    hasVadEndAudioOffset_.load(std::memory_order_acquire) &&
+                    !collectPostVadEndReplay(lastVadEndAudioOffsetMs_.load(std::memory_order_acquire)).empty();
+                if (!postOffsetVoiced) hasUncommittedAudio = false;
+            }
 
             bool peerClosed = false, goAway = false;
             {
@@ -566,32 +502,32 @@ void RealtimeCaptionSession::runLoop() {
             bool needReconnect = peerClosed, needIdleSleep = false, wantManualFailoverPrewarm = false;
 
             // Guarded continuous-BGM deaf-Auto-VAD failover & wedged-turn watchdog:
-            // - >= 600ms of true non-audible quiet (`!item.isAudible`) resets deaf-Auto-VAD counters so intermittent
-            //   room clicks/sighs never poke `audioStreamEnd` or switch into `[manual-vad]`.
-            // - Cold-start continuous BGM + voiced commentary (>= 3.6s) fails over promptly and replays 5.6s so
-            //   opening low-volume speech is never lost; once Auto-VAD has already proven active on this stream,
-            //   require >= 11.5s continuous audio before probing `[manual-vad]` so short musical interludes stay Auto-VAD.
+            // Never fire text-blind/post-VAD `TX_POKE` while `serverInActivity_` is open (prevents chopping active onsets).
             if (!needReconnect && isGeminiRealtimeKind(cfg_.kind)) {
                 const bool isAutoDed = !activeManualActivity && (wireMode == GeminiLiveWireMode::DedicatedTranscribe);
+                const bool inServerSpeech = isAutoDed && serverInActivity_.load(std::memory_order_acquire);
                 const bool failoverCooling = isAutoDed && !customStallCfg && (now < manualFailoverCooldownUntilMs);
-                const bool coldZeroText = isAutoDed && (seenTranscriptSeq == 0) && !everGotAutoVadTranscript;
                 const uint64_t effStallMs = activeManualActivity ? std::max<uint64_t>(stallWatchdogMs * 3ULL, 30000ULL)
-                    : ((!customStallCfg && isAutoDed) ? (coldZeroText ? 3600ULL : 11500ULL) : stallWatchdogMs);
+                    : ((!customStallCfg && isAutoDed) ? 11500ULL : stallWatchdogMs);
                 const uint64_t effPokeMs = activeManualActivity ? ((effStallMs * 2ULL) / 3ULL)
-                    : ((!customStallCfg && isAutoDed) ? (coldZeroText ? 2000ULL : 7500ULL) : stallPokeMs);
-                const uint64_t postVadStallMs = (!customStallCfg && isAutoDed)
-                    ? (coldZeroText ? 3600ULL : 11500ULL) : (stallWatchdogMs * 2ULL);
+                    : ((!customStallCfg && isAutoDed) ? 7500ULL : stallPokeMs);
+                const uint64_t postVadStallMs = (!customStallCfg && isAutoDed) ? 11500ULL : (stallWatchdogMs * 2ULL);
                 const uint64_t postVadPokeMs = (postVadStallMs * 2ULL) / 3ULL;
-                const uint64_t textBlindLimitMs = coldZeroText
-                    ? (customStallCfg ? (stallWatchdogMs * 2ULL) : 3600ULL) : (postVadStallMs + 600ULL);
-                const uint64_t textBlindPokeMs  = (!customStallCfg && coldZeroText) ? 2000ULL : postVadPokeMs;
-                const bool wantPoke = !failoverCooling && (
-                                      (activeAudioSinceServerRxMs >= effPokeMs) ||
-                                      (!activeManualActivity && quietPostVadAudioMs >= postVadPokeMs) ||
-                                      (isAutoDed && audibleSinceTranscriptMs >= textBlindPokeMs));
+                const uint64_t textBlindLimitMs = postVadStallMs + 600ULL;
+                const bool wantRxPoke = !failoverCooling && (
+                                        (activeAudioSinceServerRxMs >= effPokeMs) ||
+                                        (!activeManualActivity && !inServerSpeech && quietPostVadAudioMs >= postVadPokeMs));
+                const bool wantTextPoke = !failoverCooling &&
+                                          (isAutoDed && !inServerSpeech && audibleSinceTranscriptMs >= postVadPokeMs);
+                const bool wantPoke = wantRxPoke || wantTextPoke;
                 wantManualFailoverPrewarm = wantPoke && isAutoDed;
-                if (wantManualFailoverPrewarm && !standby.started && now >= nextStandbyRetryMs) {
-                    startStandbyPrewarm(/*targetManualVad=*/true, /*useResumptionHandle=*/false);
+                if (wantManualFailoverPrewarm) {
+                    if (standby.started && !standby.appliedManualActivity) {
+                        standby.reset(connMu_, standbyConn_);
+                    }
+                    if (!standby.started && now >= nextStandbyRetryMs) {
+                        startStandbyPrewarm(/*targetManualVad=*/true, /*useResumptionHandle=*/false);
+                    }
                 }
                 if (wantPoke && !stallPokeSent) {
                     std::string pokeErr;
@@ -611,8 +547,8 @@ void RealtimeCaptionSession::runLoop() {
                 }
                 const bool hitStall = !failoverCooling && (
                                       (activeAudioSinceServerRxMs >= effStallMs) ||
-                                      (!activeManualActivity && quietPostVadAudioMs >= postVadStallMs) ||
-                                      (isAutoDed && audibleSinceTranscriptMs >= textBlindLimitMs));
+                                      (!activeManualActivity && !inServerSpeech && quietPostVadAudioMs >= postVadStallMs) ||
+                                      (isAutoDed && !inServerSpeech && audibleSinceTranscriptMs >= textBlindLimitMs));
                 if (hitStall) {
                     const uint64_t silentMs = std::max({ activeAudioSinceServerRxMs, quietPostVadAudioMs, audibleSinceTranscriptMs });
                     const bool upgradeToManual = isAutoDed;
@@ -639,7 +575,7 @@ void RealtimeCaptionSession::runLoop() {
                         continue;
                     }
                     prependRescueAudio();
-                    needReconnect = plannedRolloverOrSleep = clearHandleOnExit = true;
+                    needReconnect = plannedRolloverOrSleep = stallReconnectExit = clearHandleOnExit = true;
                 }
             }
 
@@ -658,10 +594,7 @@ void RealtimeCaptionSession::runLoop() {
                 auto shouldRevertManualToAutoVad = [&]() -> bool {
                     if (!activeManualActivity) return false;
                     const uint32_t emptyStreak = manualEmptyTurnStreak_.load(std::memory_order_acquire);
-                    if (emptyStreak >= 2u && !hearingSpeech_.load(std::memory_order_acquire)) return true;
-                    // Pure-music probe guard: if manual-vad failover produced 0 speech on its first closed turn,
-                    // Auto-VAD was right to stay quiet — keep pre-warming & revert as soon as standby is ready!
-                    if (emptyStreak >= 1u && seenTranscriptSeq == 0) return true;
+                    if (emptyStreak >= 2u || (emptyStreak >= 1u && seenTranscriptSeq == 0)) return true;
                     std::lock_guard<std::mutex> alk(audioMu_);
                     return !streamAwake_ && silentChunksSinceVoice_ >= 15u && noiseFloorRms_ < 0.0025f;
                 };
@@ -690,12 +623,16 @@ void RealtimeCaptionSession::runLoop() {
                         majorCtxShift = langDiff ||
                                         (hintDiff && isSignificantRealtimeVocabUpdate(activePromptHint, latestHint)) ||
                                         (glossDiff && isSignificantRealtimeVocabUpdate(activeGlossaryHint, latestGlossary));
-                        needContextRefresh = (firstDiscovery && ageMs >= vocabInitialDelayMs) ||
-                                             (majorCtxShift && ageMs >= vocabRefreshMinAgeMs);
+                        const bool nearFreshRollover = (wireMode == GeminiLiveWireMode::DedicatedTranscribe) &&
+                                                       !langDiff && (cfg_.vocabRefreshMinAgeMs == 0) &&
+                                                       (sessionTokens >= (softFreshRolloverTokens * 7ULL) / 10ULL);
+                        needContextRefresh = !nearFreshRollover &&
+                                             ((firstDiscovery && ageMs >= vocabInitialDelayMs) ||
+                                              (majorCtxShift && ageMs >= vocabRefreshMinAgeMs));
                     }
                 }
 
-                if (mustRollover || needContextRefresh || needAutoVadRevert) {
+                if (!wantManualFailoverPrewarm && (mustRollover || needContextRefresh || needAutoVadRevert)) {
                     const bool standbyManual = activeManualActivity && !needAutoVadRevert;
                     if (standby.started && standby.finished.load(std::memory_order_acquire) &&
                         standby.appliedManualActivity != standbyManual) {
@@ -714,8 +651,12 @@ void RealtimeCaptionSession::runLoop() {
                                 const uint32_t quietChunks = silentAudioChunks_.load(std::memory_order_acquire);
                                 const bool turnOpen = hasActiveUnfinalizedTurn(wireMode) ||
                                     (!activeManualActivity && serverInActivity_.load(std::memory_order_acquire));
-                                const bool cleanSpot = goAway ? (audioQuiet || (!turnOpen && !hasUncommittedAudio))
-                                    : ((mustRollover || needAutoVadRevert) ? (!turnOpen && (!hasUncommittedAudio || audioQuiet || !manualActivityOpen || emptyProbeRevert))
+                                const bool autoBoundaryReady = !activeManualActivity &&
+                                    (wireMode == GeminiLiveWireMode::DedicatedTranscribe) && !turnOpen &&
+                                    (!hasUncommittedAudio || (hasVadEndAudioOffset_.load(std::memory_order_acquire) &&
+                                     totalAudioSentMs <= lastVadEndAudioOffsetMs_.load(std::memory_order_acquire) + 1500ULL));
+                                const bool cleanSpot = goAway ? (audioQuiet || (!turnOpen && !hasUncommittedAudio) || autoBoundaryReady)
+                                    : ((mustRollover || needAutoVadRevert) ? (!turnOpen && (!hasUncommittedAudio || audioQuiet || autoBoundaryReady || (activeManualActivity && !manualActivityOpen) || emptyProbeRevert))
                                         : ((!turnOpen && (!hasUncommittedAudio || (audioQuiet && quietChunks >= ctxSwapMinSilentChunks))) ||
                                            (audioQuiet && quietChunks >= 30u)));
                                 const uint64_t readyGraceMs = goAway ? 4000ULL : 25000ULL;
@@ -728,7 +669,11 @@ void RealtimeCaptionSession::runLoop() {
                                             : (needWallOrGoAway ? "wall-clock"
                                                 : (needAutoVadRevert ? "auto-vad-revert" : "context-refresh")));
                                     if (promoteReadyStandby(/*flushOldBeforeSwap=*/true, tag)) {
-                                        if (emptyProbeRevert) manualFailoverCooldownUntilMs = platform::monotonicMs() + 15000ULL;
+                                        if (emptyProbeRevert) {
+                                            ++consecutiveEmptyProbes;
+                                            const uint64_t cdMs = std::min<uint64_t>(60000ULL, 15000ULL << std::min<uint32_t>(consecutiveEmptyProbes - 1u, 2u));
+                                            manualFailoverCooldownUntilMs = platform::monotonicMs() + cdMs;
+                                        }
                                         continue;
                                     }
                                     nextStandbyRetryMs = now + 6000ULL;
@@ -811,13 +756,23 @@ void RealtimeCaptionSession::runLoop() {
                 if (item.pcm.empty()) continue;
                 if (isGeminiRealtimeKind(cfg_.kind)) {
                     if (needAutoVadSilencePrimer) {
-                        needAutoVadSilencePrimer = false;
-                        if (item.isAudible) {
-                            const std::vector<int16_t> zeroPrimer(kChunkSamples100Ms, 0);
-                            std::string primerErr;
-                            if (!activeWs->sendText(buildGeminiLiveAudioChunkJson(zeroPrimer.data(), zeroPrimer.size()), primerErr)) {
-                                logWarn("RealtimeCaption: primer send failed (" + primerErr + "); reconnecting");
-                                break;
+                        if (!item.isAudible) {
+                            const uint64_t nextSentMs = totalAudioSentMs + std::max<uint64_t>(20ULL, (item.pcm.size() * 1000ULL) / kCaptionSampleRate);
+                            if (nextSentMs >= 500ULL) needAutoVadSilencePrimer = false;
+                        } else {
+                            needAutoVadSilencePrimer = false;
+                            if (totalAudioSentMs < 500ULL) {
+                                // 500ms zero-silence primer lets cold Gemini Auto-VAD establish its noise floor before
+                                // mid-speech starts or rollovers (100ms is too short and can leave Auto-VAD deaf for ~3s).
+                                const size_t padN = std::max<size_t>(kChunkSamples100Ms,
+                                    static_cast<size_t>(((500ULL - totalAudioSentMs) * kCaptionSampleRate) / 1000ULL));
+                                const std::vector<int16_t> zeroPrimer(padN, 0);
+                                std::string primerErr;
+                                if (!activeWs->sendText(buildGeminiLiveAudioChunkJson(zeroPrimer.data(), zeroPrimer.size()), primerErr)) {
+                                    logWarn("RealtimeCaption: primer send failed (" + primerErr + "); reconnecting");
+                                    break;
+                                }
+                                totalAudioSentMs += (zeroPrimer.size() * 1000ULL) / kCaptionSampleRate;
                             }
                         }
                     }
@@ -828,9 +783,9 @@ void RealtimeCaptionSession::runLoop() {
                             const bool gotVadEnd = (serverVadEndSeq_.load(std::memory_order_acquire) != manualCloseVadSeq);
                             if (manualCloseAckMs == 0 && (gotFinal || gotVadEnd)) manualCloseAckMs = nowSend;
                             const bool fastMock = (cfg_.stallWatchdogMs > 0 && cfg_.stallWatchdogMs < 2000ULL);
-                            const uint64_t maxAckWait = fastMock ? 140ULL : 750ULL;
                             const bool waitingFinal = gotVadEnd && !gotFinal && hasActiveUnfinalizedTurn(wireMode);
-                            const uint64_t ackPad = fastMock ? 30ULL : (gotFinal ? 45ULL : (waitingFinal ? 350ULL : 75ULL));
+                            const uint64_t maxAckWait = fastMock ? 140ULL : (waitingFinal ? 1300ULL : 750ULL);
+                            const uint64_t ackPad = fastMock ? 30ULL : (gotFinal ? 45ULL : (waitingFinal ? 750ULL : 75ULL));
                             const uint64_t settleUntil = (manualCloseAckMs > 0)
                                 ? std::min(manualCloseAckMs + ackPad, manualCloseSentMs + maxAckWait + 60ULL)
                                 : (manualCloseSentMs + maxAckWait);
@@ -897,14 +852,9 @@ void RealtimeCaptionSession::runLoop() {
             }
 
             std::string sendErr;
-            if (!activeWs->sendText(frameJson, sendErr)) {
-                logWarn("RealtimeCaption: send failed (" + sendErr + "); reconnecting");
-                break;
-            }
+            if (!activeWs->sendText(frameJson, sendErr)) { logWarn("RealtimeCaption: send failed (" + sendErr + "); reconnecting"); break; }
             if (cbs_.onWireTrace && item.kind != OutboundItem::Kind::AudioPcm16k) cbs_.onWireTrace("TX_CTRL", frameJson);
-            if (item.kind == OutboundItem::Kind::FlushEnd &&
-                isGeminiRealtimeKind(cfg_.kind) &&
-                wireMode == GeminiLiveWireMode::DedicatedTranscribe) {
+            if (item.kind == OutboundItem::Kind::FlushEnd && isGeminiRealtimeKind(cfg_.kind) && wireMode == GeminiLiveWireMode::DedicatedTranscribe) {
                 noteClientActivityBoundary(/*isStart=*/false);
             }
             lastActivityMs = platform::monotonicMs();
@@ -922,33 +872,26 @@ void RealtimeCaptionSession::runLoop() {
                         }
                     }
                 }
-                if (!activeManualActivity && wireMode == GeminiLiveWireMode::DedicatedTranscribe &&
-                    isGeminiRealtimeKind(cfg_.kind)) {
-                    const bool inOpenServerTurn = serverInActivity_.load(std::memory_order_acquire) ||
-                                                  hasActiveUnfinalizedTurn(wireMode);
+                if (!activeManualActivity && wireMode == GeminiLiveWireMode::DedicatedTranscribe && isGeminiRealtimeKind(cfg_.kind)) {
+                    sentAudioTail.push_back(SentAudioChunk{ totalAudioSentMs, OutboundItem{
+                        OutboundItem::Kind::AudioPcm16k, item.pcm, {}, item.isAudible, item.hasVoice } });
+                    while (sentAudioTail.size() > kMaxSentTailChunks) sentAudioTail.pop_front();
+                    const bool inOpenServerTurn = serverInActivity_.load(std::memory_order_acquire) || hasActiveUnfinalizedTurn(wireMode);
                     if (!inOpenServerTurn && !item.isAudible) {
                         if (++autoVadQuietGapChunks >= 6u) {
                             activeAudioSinceServerRxMs = quietPostVadAudioMs = audibleSinceTranscriptMs = 0;
-                            stallPokeSent = false;
-                            uncommittedReplayBuf.clear();
+                            stallPokeSent = false; uncommittedReplayBuf.clear();
                         }
-                    } else {
-                        autoVadQuietGapChunks = 0;
-                    }
+                    } else autoVadQuietGapChunks = 0;
                     if (!uncommittedReplayBuf.empty() || item.isAudible) {
-                        uncommittedReplayBuf.push_back(OutboundItem{
-                            OutboundItem::Kind::AudioPcm16k, item.pcm, {}, item.isAudible, item.hasVoice
-                        });
+                        uncommittedReplayBuf.push_back(OutboundItem{ OutboundItem::Kind::AudioPcm16k, item.pcm, {}, item.isAudible, item.hasVoice });
                         while (uncommittedReplayBuf.size() > kMaxAutoVadReplayChunks) uncommittedReplayBuf.pop_front();
                     }
                 }
                 if (item.isAudible && (activeManualActivity || item.hasVoice)) {
-                    const bool serverQuietBetweenTurns = !activeManualActivity &&
-                        (wireMode == GeminiLiveWireMode::DedicatedTranscribe) &&
-                        sawServerVadEvent_.load(std::memory_order_acquire) &&
-                        !serverInActivity_.load(std::memory_order_acquire);
-                    if (!serverQuietBetweenTurns) activeAudioSinceServerRxMs += chunkMs;
-                    else quietPostVadAudioMs += chunkMs;
+                    const bool serverQuietBetweenTurns = !activeManualActivity && (wireMode == GeminiLiveWireMode::DedicatedTranscribe) &&
+                        sawServerVadEvent_.load(std::memory_order_acquire) && !serverInActivity_.load(std::memory_order_acquire);
+                    if (!serverQuietBetweenTurns) activeAudioSinceServerRxMs += chunkMs; else quietPostVadAudioMs += chunkMs;
                     audibleSinceTranscriptMs += chunkMs;
                     hasUncommittedAudio = true;
                     lastAudibleFinalSeq = serverFinalSeq_.load(std::memory_order_acquire);
@@ -958,7 +901,7 @@ void RealtimeCaptionSession::runLoop() {
 
         bool wasPeerClosed = false;
         { std::lock_guard<std::mutex> wlk(activeState->mu); wasPeerClosed = activeState->peerClosed; }
-        if (plannedRolloverOrSleep && !idleSleepExit && !wasPeerClosed &&
+        if (plannedRolloverOrSleep && !idleSleepExit && !stallReconnectExit && !wasPeerClosed &&
             !stopRequested_.load(std::memory_order_acquire) &&
             !paused_.load(std::memory_order_acquire)) {
             drainGeminiUncommittedBeforeClose((wireMode == GeminiLiveWireMode::LiveTranslate) ? 900ULL : 1200ULL);
@@ -970,7 +913,6 @@ void RealtimeCaptionSession::runLoop() {
         manualVadActive_.store(false, std::memory_order_release);
         connected_.store(false, std::memory_order_release);
         activeWs->close();
-
         const bool isPaused = paused_.load(std::memory_order_acquire);
         if (!isPaused) {
             if (wireMode == GeminiLiveWireMode::LiveTranslate) flushLiveTranslateAccumIfNeeded(/*force=*/true);
@@ -983,10 +925,7 @@ void RealtimeCaptionSession::runLoop() {
             if (activeConn_ == activeState) activeConn_.reset();
             if (clearHandleOnExit) savedResumptionHandle_.clear();
         }
-        if (cbs_.onSessionBoundary && !stopRequested_.load(std::memory_order_acquire) && !isPaused) {
-            cbs_.onSessionBoundary();
-        }
-
+        if (cbs_.onSessionBoundary && !stopRequested_.load(std::memory_order_acquire) && !isPaused) cbs_.onSessionBoundary();
         if (stopRequested_.load(std::memory_order_acquire)) break;
         if (paused_.load(std::memory_order_acquire)) continue;
 

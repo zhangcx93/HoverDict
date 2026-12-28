@@ -309,14 +309,14 @@ std::string stabilizeFinalAgainstConvergedInterim(const std::string& settledInte
 
 std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
     std::string prompt = "Live subtitle segmenter and translator into " + destLang + ".\n"
-        "Input: optional <prev> (preceding subtitle line, possibly cut mid-sentence by an audio pause) and <speech>.\n"
+        "Input: optional <prev> (preceding subtitle line, possibly cut mid-clause) and <speech>.\n"
         "Output JSON: {\"same_lang\": boolean, \"merge_prev\": boolean, \"lines\": [{\"o\": string, \"t\": string}, ...]}.\n"
         "Rules:\n"
         "1. If <speech> ITSELF is already completely in " + destLang + ": set \"same_lang\": true, \"merge_prev\": false, \"lines\": [].\n"
-        "2. Set \"merge_prev\": true ONLY when <prev> ends mid-clause AND <speech> directly completes that exact sentence (put combined <prev>+clause in lines[0].\"o\" and full translation in lines[0].\"t\"; later sentences in lines[1..]). Otherwise \"merge_prev\": false and NEVER repeat <prev>.\n"
-        "3. Split long speech/dialogue into concise readable subtitle lines (1-2 sentences or 1 complete thought per line; never split mid-clause). Keep \"o\" in source language; write natural pure " + destLang + " in \"t\". Fix obvious ASR homophones using <scene>, but never invent names/content from <scene> not spoken in <speech>. Plain text only (no Markdown/LaTeX).\n"
+        "2. Set \"merge_prev\": true ONLY when <prev> ends mid-clause AND <speech>'s opening directly completes that exact clause (put combined <prev>+completing clause in lines[0].\"o\" and full translation in lines[0].\"t\"; later units in lines[1..]). Otherwise \"merge_prev\": false and NEVER repeat <prev>.\n"
+        "3. Judge line breaks purely from content, grammar, and meaning (fast or jump-cut edited speech often lacks pauses or ASR punctuation between sentences): retrospectively split <speech> into concise readable subtitle lines (1 sentence or self-contained clause per line) wherever subsequent words confirm a clear breakpoint, without splitting mid-clause or at uncertain boundaries. Keep \"o\" verbatim in source language; write natural pure " + destLang + " in \"t\". Fix obvious ASR homophones using <scene>; never invent content from <scene> not spoken in <speech>. Plain text only (no Markdown/LaTeX).\n"
         "Examples:\n"
-        "- <speech>First point. Let's check the data</speech> -> {\"same_lang\":false,\"merge_prev\":false,\"lines\":[{\"o\":\"First point.\",\"t\":\"<" + destLang + " 1>\"},{\"o\":\"Let's check the data\",\"t\":\"<" + destLang + " 2>\"}]}\n"
+        "- <speech>First point is clear now let's check the data</speech> -> {\"same_lang\":false,\"merge_prev\":false,\"lines\":[{\"o\":\"First point is clear\",\"t\":\"<" + destLang + " 1>\"},{\"o\":\"now let's check the data\",\"t\":\"<" + destLang + " 2>\"}]}\n"
         "- <prev>Because the cache</prev> + <speech>was cold, latency spiked.</speech> -> {\"same_lang\":false,\"merge_prev\":true,\"lines\":[{\"o\":\"Because the cache was cold, latency spiked.\",\"t\":\"<merged " + destLang + ">\"}]}";
     if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
     return prompt;
@@ -324,27 +324,31 @@ std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, cons
 
 std::string buildGeminiLiveDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
     std::string prompt = "Live simultaneous subtitle segmenter and translator to " + destLang + ".\n"
-        "Input: optional <ctx>, optional <prev> (immediately preceding line, possibly cut mid-sentence by an audio pause), and current speech (status: live or final).\n"
-        "1) \"merge_prev\": true ONLY when <prev> is incomplete/dangling AND Current speech directly completes that clause (put FULL merged <prev>+completing clause as completed[0] with FULL " + destLang + " translation). Otherwise false and NEVER repeat <prev>.\n"
-        "2) Break long speech & dialogue turns semantically (1-2 sentences or 1 complete thought/turn per line):\n"
-        "   - status=\"live\": move finished leading sentences/turns into \"completed\" ONLY when more speech already follows (never commit comma fragments); set live_op/live_t for the remaining unfinished tail (\"append\"=ONLY new suffix after Already-on-screen when completed is empty & !merge_prev; \"keep\"=unchanged; \"replace\"=full tail translation; \"already_target_lang\"=tail already " + destLang + ").\n"
-        "   - status=\"final\": put ALL remaining speech into \"completed\" and set live_op=\"keep\", live_t=\"\".\n"
-        "3) Natural pure " + destLang + " (t=\"\" ONLY if o itself is already " + destLang + "). If Already on screen is given and accurate, keep its opening wording. Fix obvious ASR homophones using <scene>; never echo or invent names/content from <ctx>/<scene> not grounded in Current speech. Plain text only.";
+        "Input: optional <ctx>, optional <prev> (immediately preceding line, possibly cut mid-clause), optional Previous speech / Already on screen (temporary draft of the current unsplit row), and Current speech.\n"
+        "Judge segmentation and completeness purely from the content, grammar, and meaning of Current speech (fast or jump-cut edited speech often lacks pauses or ASR punctuation between sentences).\n"
+        "1) \"merge_prev\": true ONLY when <prev> ended mid-clause AND Current speech's opening directly completes that clause (put FULL merged <prev>+completing clause as completed[0] with FULL " + destLang + " translation). Otherwise false and NEVER repeat <prev>.\n"
+        "2) Retrospective split (scan ALL of Current speech left-to-right FIRST, even inside text already covered by Already on screen):\n"
+        "   - Split at EVERY boundary where a sentence, speaker turn, or self-contained clause is syntactically/semantically complete AND subsequent words in Current speech already begin the next thought with enough context that the breakpoint is certain and will never need to be undone (1 concise sentence/thought per completed item; never lump multiple completed sentences into one completed item or into live_t).\n"
+        "   - Put every confirmed leading unit into \"completed\" ({o: exact verbatim source, t: natural " + destLang + " or \"\" if already " + destLang + "}), and set live_op/live_t for ONLY the final trailing thought after the last confirmed breakpoint (\"replace\"=trailing translation; \"already_target_lang\"=trailing speech already " + destLang + "; \"keep\"=empty tail when completed covers a merged <prev>+Current unit).\n"
+        "   - Hold off splitting a boundary if it is still grammatically ambiguous or mid-clause.\n"
+        "3) No confirmed internal breakpoint yet (Current speech is still one single subtitle thought, completed is empty & !merge_prev): set live_op/live_t to \"append\" (ONLY new suffix after Already on screen when accurate and still one single thought), \"replace\" (full translation; keep Already on screen's opening wording if accurate), \"keep\" (unchanged), or \"already_target_lang\".\n"
+        "4) Natural pure " + destLang + " (omit trailing period on unfinished fragments; punctuate completed thoughts naturally). Fix obvious ASR homophones using <scene>; never echo or invent content from <ctx>/<scene> not grounded in Current speech. Plain text only.";
     if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
     return prompt;
 }
 
 std::string buildGeminiHeliumDeltaSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
     std::string prompt = "Live subtitle segmenter & translator to " + destLang + ". Output ONLY tagged lines (no markdown, no JSON, no extra text):\n"
-        "Optional line 1: P (ONLY if <prev> was cut mid-clause AND Current speech directly completes that exact sentence; first O:/T: MUST cover ALL of <prev>+completing clause; omit P otherwise and NEVER repeat <prev>).\n"
-        "On status=live:\n"
-        "- No split: output ONE line: A:<exact new suffix to append after Already-on-screen> (preferred when extending cleanly), R:<full live translation; if Already on screen is accurate at the start, keep its opening wording verbatim and revise only where grammar/meaning requires>, K (keep Already-on-screen), or S (already " + destLang + ").\n"
-        "- Split (when a leading sentence/dialogue turn finished and more speech follows; never commit incomplete clauses/comma fragments): repeating O:<exact verbatim source> + T:<translation or S> pairs, then R:<remaining tail translation> (or S).\n"
-        "On status=final:\n"
-        "- Already " + destLang + ": S\n"
-        "- Single subtitle line (100% of speech, or <prev>+Current if P): T:<translation> (if Already on screen is given and accurate, keep its opening wording)\n"
-        "- Multiple natural subtitle lines (1-2 sentences or 1 complete thought/turn per line): repeating O:<exact verbatim source> + T:<translation or S> pairs (never mix bare T: with O:/T: pairs).\n"
-        "Keep O: verbatim (preserve stutters/wording); write pure natural " + destLang + " in T:/A:/R: fixing obvious ASR homophones using <scene>; never echo or invent names/content from <ctx>/<scene> not grounded in Current speech.";
+        "Judge segmentation and completeness purely from the content, grammar, and meaning of Current speech (fast or jump-cut edited speech often lacks pauses or ASR punctuation between sentences).\n"
+        "Optional line 1: P (ONLY if <prev> was cut mid-clause AND Current speech's opening directly completes that exact clause; first O:/T: MUST cover ALL of <prev>+completing clause; omit P otherwise and NEVER repeat <prev>).\n"
+        "1) Retrospective split (scan ALL of Current speech left-to-right FIRST, even inside text already covered by Already on screen):\n"
+        "   - Split at EVERY boundary where a sentence, speaker turn, or self-contained clause is syntactically/semantically complete AND subsequent words in Current speech already begin the next thought with enough context that the breakpoint is certain and will never need to be undone (1 concise sentence/thought per O:/T:; never lump multiple completed sentences into one O: or into R:).\n"
+        "   - Output repeating O:<exact verbatim source slice> + T:<natural " + destLang + " translation, or S if already " + destLang + "> pairs for every confirmed leading unit, followed by R:<translation of ONLY the final trailing thought after the last confirmed breakpoint> (or R:S).\n"
+        "   - Hold off splitting a boundary if it is still grammatically ambiguous or mid-clause (wait until trailing words make it certain).\n"
+        "2) No confirmed internal breakpoint yet (Current speech is still one single subtitle thought):\n"
+        "   - If P applies and <prev>+Current speech is one unit: P then O:<merged source> + T:<merged translation>.\n"
+        "   - Otherwise output ONE line: A:<exact new suffix after Already-on-screen> (ONLY when Current speech remains one single subtitle thought and Already on screen accurately translates Previous speech), R:<full translation of Current speech; keep Already on screen's opening wording verbatim if accurate and still one single thought>, K (Already on screen already covers Current speech), or S (already " + destLang + ").\n"
+        "Keep O: verbatim (preserve stutters/wording); write pure natural " + destLang + " in T:/A:/R: (omit trailing period on unfinished fragments; punctuate completed thoughts naturally); fix obvious ASR homophones using <scene>; never echo or invent names/content from <ctx>/<scene> not grounded in Current speech.";
     if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
     return prompt;
 }
@@ -354,7 +358,7 @@ std::string buildFastCaptionTranslateSystemPrompt(const std::string& destLang,
                                                   const std::string& sceneContextBlock) {
     std::string prompt = "Live subtitle translator to " + destLang + ".\n"
         "- Translate ONLY <text> faithfully; never repeat or extrapolate from <ctx>/<scene>.\n"
-        "- status=\"live\": incomplete fragment, omit trailing period unless present. status=\"final\": natural punctuation.\n"
+        "- Judge completeness purely from content: omit a trailing period if <text> ends mid-sentence; punctuate naturally when syntactically complete.\n"
         "- If <draft> is given: keep its opening verbatim and smoothly append new words; revise only if meaning changed.\n"
         "- Fix obvious ASR homophones using <scene>/<ctx> when confident. Plain text only (no Markdown/LaTeX).";
     if (!allowSameSentinel) {

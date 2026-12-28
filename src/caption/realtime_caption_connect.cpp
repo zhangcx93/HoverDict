@@ -1,0 +1,143 @@
+#include "caption/realtime_caption_session.h"
+#include "common/log.h"
+#include "common/utf8.h"
+#include "platform/platform.h"
+
+#include <algorithm>
+#include <chrono>
+
+namespace hoverdict {
+
+bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
+                                             const std::shared_ptr<WsConnState>& connState,
+                                             int setupTier,
+                                             const std::string& resumptionHandle,
+                                             bool manualActivityDetection,
+                                             std::string& outModelName,
+                                             GeminiLiveWireMode& outWireMode,
+                                             bool& outUseManualCommit,
+                                             std::string& outError,
+                                             bool& outPermanentModelReject) {
+    outError.clear();
+    outPermanentModelReject = false;
+    outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
+    outUseManualCommit = false;
+    if (!connState) { outError = "Internal connection state unavailable"; return false; }
+
+    platform::WebSocketConnectOptions wsOpts;
+    wsOpts.connectTimeoutMs = 7000;
+
+    std::string curPromptHint, curGlossaryHint;
+    std::vector<std::string> curLanguageCodes;
+    {
+        std::lock_guard<std::mutex> mlk(metaMu_);
+        curPromptHint = promptHint_; curGlossaryHint = glossaryHint_; curLanguageCodes = languageCodes_;
+    }
+
+    std::string setupJson;
+    if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranslate) {
+        wsOpts.url = buildGeminiLiveWsUrl(cfg_.endpoint, cfg_.apiKey);
+        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
+        if (setupTier == 0 || setupTier == 1) {
+            outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gemini-4-live-translate";
+            outWireMode = GeminiLiveWireMode::LiveTranslate;
+            setupJson = buildGeminiLiveTranslateSetupJson(
+                outModelName, cfg_.targetLanguageCode, /*minimalSetup=*/(setupTier == 1),
+                resumptionHandle, curPromptHint, curGlossaryHint);
+        } else {
+            outModelName = "gemini-transcribe-live-1";
+            outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
+            setupJson = buildGeminiLiveSetupJson(
+                outModelName, /*isDedicatedTranscribe=*/true, /*minimalSetup=*/(setupTier >= 3),
+                {}, curPromptHint, curLanguageCodes, manualActivityDetection);
+        }
+    } else if (cfg_.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
+        wsOpts.url = buildGeminiLiveWsUrl(cfg_.endpoint, cfg_.apiKey);
+        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
+        outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gemini-transcribe-live-1";
+        outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
+        setupJson = buildGeminiLiveSetupJson(
+            outModelName, /*isDedicatedTranscribe=*/true, /*minimalSetup=*/(setupTier >= 1),
+            {}, curPromptHint, curLanguageCodes, manualActivityDetection);
+    } else {
+        wsOpts.url = buildOpenAiRealtimeWsUrl(cfg_.endpoint);
+        if (!trimAscii(cfg_.apiKey).empty()) {
+            wsOpts.headers.push_back("Authorization: Bearer " + trimAscii(cfg_.apiKey));
+        }
+        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
+        if (setupTier == 0) {
+            outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "gpt-live-transcribe";
+            outUseManualCommit = (toLowerAscii(outModelName).find("live-transcribe") != std::string::npos);
+        } else {
+            outModelName = "gpt-4o-mini-transcribe";
+            outUseManualCommit = false;
+        }
+        setupJson = buildOpenAiRealtimeSetupJson(outModelName, /*useServerVad=*/!outUseManualCommit, curPromptHint);
+    }
+
+    {
+        std::lock_guard<std::mutex> wlk(connState->mu);
+        connState->setupComplete = connState->peerClosed = connState->goAwayReceived = connState->resumptionCleared = false;
+        connState->peerCloseCode = 0;
+        connState->peerCloseReason.clear();
+        connState->peerError.clear();
+        connState->wakeLoop.store(false, std::memory_order_release);
+    }
+
+    const GeminiLiveWireMode wireModeFlag = outWireMode;
+    platform::WebSocketCallbacks wsCbs;
+    wsCbs.onTextMessage = [this, connState, wireModeFlag](const std::string& txt) {
+        handleIncomingJson(connState, txt, wireModeFlag);
+    };
+    wsCbs.onBinaryMessage = [this, connState, wireModeFlag](const uint8_t* data, size_t len) {
+        if (data && len > 0) handleIncomingJson(connState, std::string(reinterpret_cast<const char*>(data), len), wireModeFlag);
+    };
+    auto notifyPeerClosed = [this, connState](uint16_t code, const std::string& reason, const std::string& err) {
+        {
+            std::lock_guard<std::mutex> wlk(connState->mu);
+            connState->peerClosed = true;
+            if (err.empty()) { connState->peerCloseCode = code; connState->peerCloseReason = reason; }
+            else if (connState->peerError.empty()) connState->peerError = err;
+            connState->wakeLoop.store(true, std::memory_order_release);
+        }
+        connState->cv.notify_all();
+        queueCv_.notify_all();
+    };
+    wsCbs.onClosed = [notifyPeerClosed](uint16_t code, const std::string& reason) { notifyPeerClosed(code, reason, {}); };
+    wsCbs.onError = [notifyPeerClosed](const std::string& err) { notifyPeerClosed(0, {}, err); };
+
+    if (!ws.connect(wsOpts, std::move(wsCbs), &connectCancel_, outError)) {
+        for (const char* code : { "HTTP 400", "HTTP 403", "HTTP 404", "HTTP 405", "HTTP 501" }) {
+            if (outError.find(code) != std::string::npos) { outPermanentModelReject = true; break; }
+        }
+        return false;
+    }
+    if (!ws.sendText(setupJson, outError)) { ws.close(); return false; }
+    if (cbs_.onWireTrace) cbs_.onWireTrace("TX_SETUP", setupJson);
+
+    const uint64_t deadline = platform::monotonicMs() + 5500ULL;
+    {
+        std::unique_lock<std::mutex> wlk(connState->mu);
+        while (!connState->setupComplete && !connState->peerClosed &&
+               !stopRequested_.load(std::memory_order_acquire) &&
+               !paused_.load(std::memory_order_acquire)) {
+            const uint64_t now = platform::monotonicMs();
+            if (now >= deadline) { outError = "Timed out waiting for live session handshake"; break; }
+            connState->cv.wait_for(wlk, std::chrono::milliseconds(std::min<uint64_t>(40, deadline - now)));
+        }
+        if (connState->setupComplete) return true;
+        if (connState->peerClosed) {
+            if (connState->peerCloseCode == 1007 || connState->peerCloseCode == 1008 || !connState->peerError.empty()) {
+                outPermanentModelReject = true;
+            }
+            outError = !connState->peerError.empty()
+                ? connState->peerError
+                : ("Server closed live setup (" + std::to_string(connState->peerCloseCode) +
+                   (connState->peerCloseReason.empty() ? ")" : (": " + connState->peerCloseReason + ")")));
+        }
+    }
+    ws.close();
+    return false;
+}
+
+} // namespace hoverdict

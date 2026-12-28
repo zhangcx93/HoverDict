@@ -28,9 +28,15 @@ bool CaptionErrorState::recordAsr(const std::string& err, bool isUnconfigured) {
     return changed && suppressedKey != key;
 }
 
-bool CaptionErrorState::recordTranslation(const std::string& err) {
+bool CaptionErrorState::recordTranslation(const std::string& err, bool isFinalJob) {
     if (err.empty()) return false;
-    const std::string key = makeCaptionErrorKey(true, classifyCaptionError(err, false));
+    const CaptionErrorKind kind = classifyCaptionError(err, false);
+    if (!isFinalJob && kind == CaptionErrorKind::NetworkTimeout) {
+        if (++transientSpecTimeouts < 2u) return false;
+    } else {
+        transientSpecTimeouts = 0;
+    }
+    const std::string key = makeCaptionErrorKey(true, kind);
     const bool changed = (translationError != err);
     translationError = err;
     return changed && suppressedKey != key;
@@ -47,6 +53,7 @@ bool CaptionErrorState::clearAsr() {
 bool CaptionErrorState::clearTranslation() {
     const bool had = !translationError.empty();
     translationError.clear();
+    transientSpecTimeouts = 0;
     if (suppressedKey.rfind("T:", 0) == 0) suppressedKey.clear();
     return had;
 }
@@ -56,6 +63,7 @@ void CaptionErrorState::clearAll() {
     asrUnconfigured = false;
     translationError.clear();
     suppressedKey.clear();
+    transientSpecTimeouts = 0;
 }
 
 bool CaptionErrorState::dismissActive(CaptionDisplayMode mode) {
@@ -459,11 +467,10 @@ bool dispatchCaptionTranslationActions(uint64_t gen,
             continue;
         }
 
-        const size_t ctxMaxTurns = isLocalTransEndpoint ? (act.isFinal ? 5u : 2u) : (act.isFinal ? 3u : 2u);
-        const size_t ctxMaxBytes = isLocalTransEndpoint ? (act.isFinal ? 580u : 220u) : (act.isFinal ? 320u : 160u);
-        const uint64_t ctxMaxAgeMs = isLocalTransEndpoint ? (act.isFinal ? 45000ULL : 35000ULL)
-                                                          : (act.isFinal ? 30000ULL : 25000ULL);
-        const bool ctxIncludeTrans = isLocalTransEndpoint || act.isFinal;
+        const size_t ctxMaxTurns = isLocalTransEndpoint ? 5u : 3u;
+        const size_t ctxMaxBytes = isLocalTransEndpoint ? 580u : 320u;
+        const uint64_t ctxMaxAgeMs = isLocalTransEndpoint ? 45000ULL : 30000ULL;
+        const bool ctxIncludeTrans = true;
 
         std::string liveOrigText = act.original;
         std::string rollingCtx;

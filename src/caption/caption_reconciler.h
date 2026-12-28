@@ -183,6 +183,7 @@ public:
     void markSegmentStreaming(uint64_t segId);
     void clearSegmentTranslationAndFinish(uint64_t segId);
     std::string segmentOriginal(uint64_t segId) const;
+    std::string withActiveMergedTurnPrefix(uint64_t turnId, const std::string& probe) const;
 
     // Seals any open streaming turn (e.g. on WebSocket rollover/reconnect/source switch/fallback)
     // and returns final translation actions for any unfinalized rows in that turn.

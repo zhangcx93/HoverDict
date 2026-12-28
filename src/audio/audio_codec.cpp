@@ -334,12 +334,13 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
     if (!samples || count == 0) return st;
 
     static constexpr size_t kSubSamples = (kCaptionSampleRate * 20) / 1000; // 320 samples = 20 ms
-    static constexpr size_t kLookaheadFrames = 3;       // +60 ms intra-chunk lookahead (80 ms window with current frame)
+    static constexpr size_t kLookaheadFrames = 3;       // +60 ms intra-chunk lookahead
     static constexpr float kHpAlpha = 0.958f;           // ~110 Hz high-pass @ 16 kHz
     static constexpr float kLpAlpha = 0.650f;           // ~3800 Hz low-pass @ 16 kHz
-    static constexpr float kTargetSpeechRms = 0.100f;   // -20.0 dBFS (ITU-T P.56 optimal ASR active speech level)
-    static constexpr float kMinGain = 0.68f;            // Gently tames hot -6 dBFS close-mic narrators
-    static constexpr float kMaxGain = 15.0f;            // +23.5 dB lift for -50..-42 dBFS distant/clip speech
+    static constexpr float kQuietSpeechRms = 0.018f;    // -34.9 dBFS: normal/loud audio above this stays bit-exact 1.0x
+    static constexpr float kTargetQuietRms = 0.055f;    // -25.2 dBFS target for genuinely ultra-quiet streams
+    static constexpr float kMaxGain = 14.0f;            // +22.9 dB cap for -50..-38 dBFS mic/in-app slider speech
+    static constexpr uint32_t kQuietConfirmFrames = 7u; // 140 ms sustained quiet speech (ignores 60ms ambient clinks)
 
     struct SubAnalysis {
         size_t off = 0;
@@ -356,8 +357,6 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
     std::vector<SubAnalysis> subs(subCount);
     double totalRawSq = 0.0, totalLevSq = 0.0;
 
-    // Pass 1: Pre-analyze all 20ms subframes so Pass 2 has 60-80ms lookahead across the buffer
-    // with zero cross-call sample delay (protects initial word consonants & ducks sudden bursts pre-clip!).
     for (size_t k = 0; k < subCount; ++k) {
         SubAnalysis& sa = subs[k];
         sa.off = k * kSubSamples;
@@ -397,7 +396,6 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
                          (sa.bandRatio >= 0.28f) && (sa.zcr >= 0.0092f && sa.zcr <= 0.55f);
     }
 
-    // Pass 2: Minimum-statistics floor + lookahead onset/peak gain synthesis.
     size_t voicedSubCount = 0;
     float maxSnr = 1.0f;
     for (size_t k = 0; k < subCount; ++k) {
@@ -405,13 +403,12 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
         int16_t* sub = samples + sa.off;
 
         if (sa.bandRms < 0.00025f) {
-            // Near-digital silence / hard scene cut resets stale high BGM buckets immediately (< 20ms).
             const float low = std::max(sa.bandRms, 0.00035f);
             for (size_t b = 0; b < kMinBuckets; ++b) minBuckets[b] = std::min(minBuckets[b], low);
         } else {
             minBuckets[curBucket] = std::min(minBuckets[curBucket], sa.bandRms);
         }
-        if (++bucketFrames >= 8u) { // Rotate minimum bucket every 160ms (12 x 160ms = 1.92s window)
+        if (++bucketFrames >= 8u) {
             bucketFrames = 0;
             curBucket = (curBucket + 1u) % static_cast<uint32_t>(kMinBuckets);
             minBuckets[curBucket] = std::max(sa.bandRms, 0.00035f);
@@ -425,74 +422,73 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
         const float reqSnr = (voiceHoldFrames > 0) ? 1.40f : 1.52f;
         const bool subIsVoice = sa.bandShapeOk && (subSnr >= reqSnr);
 
-        // Scan 60ms ahead (`k .. min(subCount - 1, k + 3)`) for peak ducking & quiet-onset pre-adaptation!
         const size_t lookEnd = std::min(subCount - 1u, k + kLookaheadFrames);
         int32_t lookaheadMaxPeak = sa.rawPeak;
-        float lookaheadVoiceRaw = 0.0f;
         for (size_t j = k; j <= lookEnd; ++j) {
             if (subs[j].rawPeak > lookaheadMaxPeak) lookaheadMaxPeak = subs[j].rawPeak;
-            if (subs[j].bandShapeOk && subs[j].bandRms >= noiseFloorBandRms * 1.52f) {
-                if (lookaheadVoiceRaw <= 0.0f || subs[j].rawRms > lookaheadVoiceRaw) {
-                    lookaheadVoiceRaw = subs[j].rawRms;
-                }
-            }
         }
 
-        // Pre-adjust `speechRms` downward BEFORE scaling leading consonants of a quiet post-pause/cut speaker!
-        if (speechRms > 0.0f && lookaheadVoiceRaw > 0.0f && lookaheadVoiceRaw < speechRms * 0.50f) {
-            const float keepOld = (voiceHoldFrames == 0) ? 0.12f : 0.24f;
-            speechRms = speechRms * keepOld + lookaheadVoiceRaw * (1.0f - keepOld);
-            fastVoicedRms = lookaheadVoiceRaw;
-            voiceHoldFrames = std::max(voiceHoldFrames, 12u);
-        }
-
+        // Transparent boost-only tracking: normal/loud audio (>= -35 dBFS) resets quiet state
+        // immediately so gain stays strictly 1.0x (bit-exact raw PCM). Only genuinely sustained
+        // ultra-quiet voiced speech (< -35 dBFS for >= 140 ms) engages floor-safe lift.
+        const bool loudAudio = (sa.rawRms >= kQuietSpeechRms || sa.rawPeak >= 6000);
         if (subIsVoice) {
             ++voicedSubCount;
-            voiceHoldFrames = 22u; // 440 ms inter-syllable hold prevents mid-word gain pumping
-            fastVoicedRms = (fastVoicedRms <= 0.0f) ? sa.rawRms : (fastVoicedRms * 0.52f + sa.rawRms * 0.48f);
-            if (speechRms <= 0.0f) speechRms = sa.rawRms;
-            else if (sa.rawRms > speechRms) speechRms = speechRms * 0.62f + sa.rawRms * 0.38f;
-            else speechRms = speechRms * 0.78f + fastVoicedRms * 0.22f;
-        } else if (voiceHoldFrames > 0) {
-            if (--voiceHoldFrames == 0) fastVoicedRms = 0.0f;
-        } else {
-            fastVoicedRms = 0.0f;
+            if (loudAudio) {
+                quietVoiceFrames = 0;
+                voiceHoldFrames = 0;
+                quietSpeechRms = 0.0f;
+            } else if (subSnr >= 1.52f) {
+                quietVoiceFrames = std::min(quietVoiceFrames + 1u, 100u);
+                quietSpeechRms = (quietSpeechRms <= 0.0f) ? sa.rawRms : (quietSpeechRms * 0.65f + sa.rawRms * 0.35f);
+            }
+        } else if (loudAudio) {
+            quietVoiceFrames = 0;
+            voiceHoldFrames = 0;
+            quietSpeechRms = 0.0f;
+        } else if (quietVoiceFrames > 0 && voiceHoldFrames == 0) {
+            --quietVoiceFrames;
         }
 
-        // Protect near-silent room hiss (< -53 dBFS) with -34 dBFS ceiling while allowing attenuated
-        // program mixes (quiet speech + BGM at 15% player volume) to restore cleanly to -20 dBFS!
-        const float maxBoostedFloor = (noiseFloorBandRms >= 0.0022f) ? 0.052f : 0.020f;
-        float targetGain = currentGain;
-        if (subIsVoice || voiceHoldFrames > 0) {
+        float targetGain = 1.0f;
+        if (!loudAudio && subIsVoice && quietVoiceFrames >= kQuietConfirmFrames) {
+            voiceHoldFrames = 24u; // 480 ms inter-syllable hold while quiet speaker is active
+            const float maxBoostedFloor = (noiseFloorBandRms >= 0.0022f) ? 0.045f : 0.020f;
             const float noiseSafeCap = std::clamp(maxBoostedFloor / std::max(noiseFloorBandRms, 0.00045f), 1.0f, kMaxGain);
-            const float desired = kTargetSpeechRms / std::max(speechRms, 0.0020f);
-            targetGain = std::clamp(desired, kMinGain, noiseSafeCap);
-        } else {
-            // Never rest below 1.0x during pauses (eliminates post-pause first-syllable attenuation!)
-            // while keeping mains hum / digital silence strictly at 1.0x (zero background hiss pumping).
-            if (currentGain < 1.0f) {
-                targetGain = 1.0f;
+            const float desired = kTargetQuietRms / std::max(quietSpeechRms, 0.0022f);
+            targetGain = std::clamp(desired, 1.0f, noiseSafeCap);
+        } else if (!loudAudio && currentGain > 1.0f) {
+            if (voiceHoldFrames > 0) {
+                --voiceHoldFrames;
+                targetGain = currentGain;
             } else {
-                const float bleed = (sa.zcr < 0.009f || sa.bandRatio < 0.28f) ? 0.72f : 0.88f;
-                targetGain = 1.0f + (currentGain - 1.0f) * bleed;
+                targetGain = 1.0f + (currentGain - 1.0f) * 0.96f;
                 if (targetGain < 1.02f) targetGain = 1.0f;
             }
         }
 
         const float peakSafeGain = (lookaheadMaxPeak > 0) ? (27800.0f / static_cast<float>(lookaheadMaxPeak)) : kMaxGain;
-        if (targetGain > peakSafeGain) targetGain = std::max(0.65f, peakSafeGain);
+        if (targetGain > peakSafeGain) targetGain = std::max(1.0f, peakSafeGain);
 
         float startGain = currentGain;
         float nextGain = currentGain;
         if (targetGain < currentGain) {
             if (sa.rawPeak > 0 && static_cast<float>(sa.rawPeak) * currentGain > 28500.0f) {
-                startGain = std::min(currentGain, std::max(0.65f, 29000.0f / static_cast<float>(sa.rawPeak)));
+                startGain = std::min(currentGain, std::max(1.0f, 29000.0f / static_cast<float>(sa.rawPeak)));
                 nextGain = targetGain;
             } else {
-                nextGain = currentGain * 0.48f + targetGain * 0.52f;
+                nextGain = currentGain * 0.45f + targetGain * 0.55f;
+                if (targetGain <= 1.0f && nextGain < 1.015f) nextGain = 1.0f;
             }
         } else {
-            nextGain = currentGain * 0.62f + targetGain * 0.38f;
+            nextGain = currentGain * 0.55f + targetGain * 0.45f;
+        }
+
+        if (std::fabs(startGain - 1.0f) < 1e-4f && std::fabs(nextGain - 1.0f) < 1e-4f) {
+            if (sa.rawPeak > st.leveledPeak) st.leveledPeak = sa.rawPeak;
+            totalLevSq += static_cast<double>(sa.rawRms) * static_cast<double>(sa.rawRms) * static_cast<double>(sa.n);
+            currentGain = 1.0f;
+            continue;
         }
 
         const float invN = 1.0f / static_cast<float>(sa.n);

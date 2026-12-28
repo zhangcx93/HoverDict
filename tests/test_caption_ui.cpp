@@ -728,6 +728,25 @@ void testCaptionUiPresentationAndAnimation() {
         es.applyToSnapshot(sRe503, "Listening...");
         EXPECT_TRUE(sRe503.errorKind == CaptionErrorKind::Overloaded);
 
+        // Single speculative (`isFinalJob=false`) TTFB timeout does NOT flash a false-alarm error banner;
+        // real persistent timeout (2nd consecutive speculative timeout OR any `isFinalJob=true` timeout) surfaces immediately!
+        EXPECT_TRUE(es.clearTranslation());
+        EXPECT_TRUE(!es.recordTranslation("Receive timed out [phase=server_ttfb]", /*isFinalJob=*/false));
+        CaptionViewSnapshot sSpec1;
+        sSpec1.displayMode = CaptionDisplayMode::Bilingual;
+        es.applyToSnapshot(sSpec1, "Listening...");
+        EXPECT_TRUE(sSpec1.errorMessage.empty());
+        es.clearTranslation(); // Immediate next draft succeeds -> resets transient timeout streak
+        EXPECT_TRUE(!es.recordTranslation("Receive timed out [phase=server_ttfb]", /*isFinalJob=*/false));
+        EXPECT_TRUE(es.recordTranslation("Receive timed out [phase=server_ttfb]", /*isFinalJob=*/false));
+        CaptionViewSnapshot sSpec2;
+        sSpec2.displayMode = CaptionDisplayMode::Bilingual;
+        es.applyToSnapshot(sSpec2, "Listening...");
+        EXPECT_TRUE(sSpec2.errorKind == CaptionErrorKind::NetworkTimeout);
+        EXPECT_TRUE(es.clearTranslation());
+        EXPECT_TRUE(es.recordTranslation("Receive timed out [phase=server_ttfb]", /*isFinalJob=*/true));
+        EXPECT_TRUE(es.recordTranslation("HTTP 503: Busy", /*isFinalJob=*/false));
+
         // Localized banner formatting (English & Chinese + Unconfigured hides Retry)
         const auto bannerEn = ui::buildCaptionErrorBannerContent(UiLang::En, sRe503);
         EXPECT_TRUE(bannerEn.visible && bannerEn.showRetry && bannerEn.showSwitchModel);

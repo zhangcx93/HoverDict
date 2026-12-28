@@ -70,6 +70,8 @@ struct GeminiLiveServerEvent {
     bool outputFinished = false;
     bool voiceActivityStart = false;
     bool voiceActivityEnd = false;
+    bool hasVoiceActivityOffset = false;
+    uint64_t voiceActivityOffsetMs = 0;
     bool hasModelOutput = false;
     bool hasInputTransObj = false;
     bool hasOutputTransObj = false;
@@ -221,6 +223,10 @@ private:
     bool hasActiveUnfinalizedTurn(GeminiLiveWireMode wireMode);
     void resetPerConnectionParserState();
     void emitTurnUpdateLocked(const CaptionTurnUpdate& update);
+    void noteServerRx(uint64_t nowMs) {
+        lastServerRxMs_.store(nowMs, std::memory_order_release);
+        serverRxSeq_.fetch_add(1, std::memory_order_acq_rel);
+    }
 
     static constexpr size_t kChunkSamples100Ms = (kCaptionSampleRate * 100) / 1000; // 1600 samples = 100 ms
     static constexpr size_t kPreRollChunks = 5;                                     // 500 ms pre-roll protects soft onsets
@@ -242,6 +248,7 @@ private:
     std::atomic<uint64_t> serverFinalSeq_{ 0 };
     std::atomic<uint64_t> serverVadEndSeq_{ 0 };
     std::atomic<uint64_t> serverTranscriptRxSeq_{ 0 };
+    std::atomic<uint64_t> serverRxSeq_{ 0 };
     std::atomic<uint32_t> manualEmptyTurnStreak_{ 0 };
     std::atomic<uint64_t> lastServerRxMs_{ 0 };
     std::atomic<uint64_t> openTurnLastTextChangeMs_{ 0 };
@@ -249,6 +256,8 @@ private:
     std::atomic<uint64_t> promptHintSeq_{ 0 };
     std::atomic<bool> sawServerVadEvent_{ false };
     std::atomic<bool> serverInActivity_{ false };
+    std::atomic<bool> hasVadEndAudioOffset_{ false };
+    std::atomic<uint64_t> lastVadEndAudioOffsetMs_{ 0 };
     std::atomic<uint64_t> sessionCumTokens_{ 0 }; // Cumulative per-turn tokens from server `usageMetadata`
     std::atomic<uint64_t> openInterimEstTokens_{ 0 };
 
