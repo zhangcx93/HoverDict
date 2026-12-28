@@ -124,7 +124,19 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G "$GEN" \
     -DHOVERDICT_GITHUB_REPO="$GITHUB_REPO" \
     "${CMAKE_EXTRA_ARGS[@]}"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-cmake --build "$BUILD_DIR" --parallel "$JOBS"
+BUILD_LOG="$BUILD_DIR/build_output.log"
+set +e
+cmake --build "$BUILD_DIR" --parallel "$JOBS" 2>&1 | tee "$BUILD_LOG"
+BUILD_RC=${PIPESTATUS[0]}
+set -e
+if [[ "$BUILD_RC" -ne 0 ]]; then
+    if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+        grep -E 'error:|ld: symbol|undefined symbol' "$BUILD_LOG" | head -n 20 | while IFS= read -r line; do
+            echo "::error::${line}"
+        done
+    fi
+    exit "$BUILD_RC"
+fi
 if [[ -n "$CMAKE_ARCH" ]]; then
     BUILT_ARCHS="$(lipo -archs "$BUILD_DIR/HoverDict.app/Contents/MacOS/HoverDict")"
     echo "Verified Mach-O architecture(s): $BUILT_ARCHS"

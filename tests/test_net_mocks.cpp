@@ -79,7 +79,9 @@ void setSocketTimeouts(RawSock s, int timeoutMs) {
     int noSigPipe = 1;
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
 #endif
-    timeval tv{ timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+    timeval tv{};
+    tv.tv_sec = static_cast<decltype(tv.tv_sec)>(timeoutMs / 1000);
+    tv.tv_usec = static_cast<decltype(tv.tv_usec)>((timeoutMs % 1000) * 1000);
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 #endif
@@ -120,7 +122,9 @@ bool waitInterruptibleOrPeerClose(RawSock s, int timeoutMs, const std::atomic<bo
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(s, &rfds);
-        timeval tv{ 0, static_cast<long>(rem * 1000) };
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = static_cast<decltype(tv.tv_usec)>(rem * 1000);
 #ifdef _WIN32
         const int nfds = 0;
 #else
@@ -441,7 +445,9 @@ struct TestHttpMockServer::Impl {
             fd_set rfds;
             FD_ZERO(&rfds);
             FD_SET(listenSock, &rfds);
-            timeval tv{ 0, 30000 };
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 30000;
 #ifdef _WIN32
             const int nfds = 0;
 #else
@@ -732,7 +738,9 @@ struct LoopbackMockWsServer::Impl {
             fd_set rfds;
             FD_ZERO(&rfds);
             FD_SET(listenSock, &rfds);
-            timeval tv{ 0, 30000 };
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 30000;
 #ifdef _WIN32
             const int nfds = 0;
 #else
