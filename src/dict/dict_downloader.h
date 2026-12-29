@@ -15,7 +15,8 @@ enum class OfficialDictKind {
     EcdictCompact = 0,
     EcdictFull = 1,
     CcCedictGzip = 2,
-    FreeDictTarXz = 3
+    FreeDictTarXz = 3,
+    MdxZip = 4
 };
 
 struct OfficialDictSpec {
@@ -98,6 +99,13 @@ bool buildHdictFromCedictText(const std::string& utf8Text,
                               const std::wstring& outHdictPath,
                               const std::atomic<bool>* cancelFlag,
                               std::string& outError);
+
+// Pure-C++ streaming ZIP single-file extractor (extracts the first entry ending in `targetExtLow`, e.g. ".mdx").
+bool extractFileByExtFromZip(const std::wstring& zipPath,
+                             const std::string& targetExtLow,
+                             const std::wstring& outFilePath,
+                             const std::atomic<bool>* cancelFlag,
+                             std::string& outError);
 
 class DictDownloader {
 public:

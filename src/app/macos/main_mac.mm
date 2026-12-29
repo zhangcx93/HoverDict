@@ -272,7 +272,7 @@ public:
         if (AXIsProcessTrusted()) {
             startHotkeyTapIfPossible();
         }
-        services_.enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent);
+        services_.enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent, cfg_.dictMatchMode == "first");
 
         // Pre-warm Apple Vision OCR on a low-priority background queue so the user's very first
         // hover or region snip never stalls for 20+ seconds compiling the Vision ANE graph.
@@ -727,7 +727,8 @@ private:
         if (captionBackendChanged && services_.caption().isActive()) services_.caption().updateConfig(cfg_);
         if (onMenuRefresh_) onMenuRefresh_();
 
-        if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent);
+        services_.dictMgr().setFirstMatchOnly(cfg_.dictMatchMode == "first");
+        if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent, cfg_.dictMatchMode == "first");
         if (aiChanged) startManagedAiOrProbe();
         ocr_.warmupAsync(cfg_.sourceLanguages);
         if (startupChanged) {

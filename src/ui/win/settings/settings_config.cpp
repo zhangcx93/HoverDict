@@ -220,6 +220,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     dicts_.reserve(cfg.dictionaries.size());
     for (const auto& p : cfg.dictionaries) dicts_.push_back({ p, 0 });
     selectedDictIdx_ = dicts_.empty() ? -1 : 0;
+    dictMatchModeIdx_ = (toLowerAscii(trimAscii(cfg.dictMatchMode)) == "first") ? 0 : 1;
 
     activeProvider_ = cfg.ai.effectiveProvider();
     cloudApiMode_ = inferCloudApiMode(cfg.ai);
@@ -404,6 +405,7 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.autoReadOnHover = autoRead_;
     cfg.autoDismissOnLeave = autoDismiss_;
     cfg.dictionaries = dictPaths();
+    cfg.dictMatchMode = (dictMatchModeIdx_ == 0) ? "first" : "all";
 
     cfg.ai.provider = aiProviderToString(activeProvider_);
     cfg.ai.activeSpeechModelId = selectedSpeechId_;
@@ -627,6 +629,7 @@ bool SettingsWindow::computeHasPendingChanges(const AppConfig& d, bool pendingAi
            trimAscii(d.ttsCloudVoice) != trimAscii(savedCfg_.ttsCloudVoice) ||
            autoRead_ != savedCfg_.autoReadOnHover ||
            autoDismiss_ != savedCfg_.autoDismissOnLeave ||
+           d.dictMatchMode != savedCfg_.dictMatchMode ||
            d.dictionaries != savedCfg_.dictionaries;
 }
 

@@ -153,7 +153,8 @@ public:
     size_t totalLoadedEntries() const;
     void enqueueBgDictLoad(const std::vector<std::string>& paths,
                            bool useSystemDict = false,
-                           const std::string& ttsAccent = "us");
+                           const std::string& ttsAccent = "us",
+                           bool firstMatchOnly = false);
 
     // Manual main-window AI search worker
     void cancelMainAi();

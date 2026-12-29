@@ -71,6 +71,7 @@ int main(int argc, char** argv) {
         // Offline Dictionary
         HOVERDICT_SUITE(testLemmatizer),
         HOVERDICT_SUITE(testStarDictMdxAndIndexOnlyProbes),
+        HOVERDICT_SUITE(testRichHtmlXdxfMdxAndFirstMatchMode),
         HOVERDICT_SUITE(testDictManagerConcurrentReload),
         HOVERDICT_SUITE(testHdictBuildersAndCatalog),
         HOVERDICT_SUITE(testPhoneticFormattingInvariants),
@@ -98,6 +99,7 @@ int main(int argc, char** argv) {
         HOVERDICT_SUITE(testPopupPlacementAndTransitions),
         HOVERDICT_SUITE(testThemeTypographyAndLayoutInvariants),
         HOVERDICT_SUITE(testDictCardViewModelInvariants),
+        HOVERDICT_SUITE(testContextSenseMatchAndReelInvariants),
         HOVERDICT_SUITE(testWordHighlightCoreAndContentLoss),
         HOVERDICT_SUITE(testCaptureAndVlmEncoderInvariants),
         HOVERDICT_SUITE(testWin32ScrollAndVsyncPacer),

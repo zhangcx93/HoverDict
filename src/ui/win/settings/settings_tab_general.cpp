@@ -334,10 +334,19 @@ void SettingsWindow::renderLanguagesTab(const ui::UiPainter& p, const LayoutMetr
 float SettingsWindow::layoutDictionariesTab(const LayoutMetrics& m, float y) {
     ui::VStack page(m.cardLeft, y, m.cardW, kCardGap);
 
-    // Card 1: Priority Order List
+    // Card 1: Priority Order List & Match Policy
     {
         ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceMD);
         dictLay_.sec1 = card.addSectionHeader();
+        {
+            auto& body = card.body();
+            const float ctrlW = std::min(280.0f, body.width() * 0.48f);
+            ui::HStack h(body.take(ui::kButtonLgH), ui::kSpaceMD);
+            RectF segR = h.takeRight(ctrlW, ui::kButtonLgH, ui::VAlign::Center);
+            dictLay_.matchModeRow = h.takeRemaining();
+            auto seg = ui::layoutSegmented(segR, 2);
+            for (int i = 0; i < 2; ++i) addTarget(ACT_DICT_MATCH_MODE_SEG, seg.items[i], false, i);
+        }
         float btnW = std::max({
             measureBtnW(StrId::SetBtnMoveUp, 100.0f, 14.0f),
             measureBtnW(StrId::SetBtnMoveDown, 100.0f, 14.0f),
@@ -359,29 +368,15 @@ float SettingsWindow::layoutDictionariesTab(const LayoutMetrics& m, float y) {
         dictLay_.card = card.finish();
     }
 
-    // Card 2: Online Dictionary Catalog Launcher
-    if (dictDownloader_) {
-        ui::CardBuilder card(page, kCardPadX, kCardPadY, ui::kSpaceMD);
-        dictLay_.sec2 = card.addSectionHeader();
-        dictLay_.desc2 = card.body().take(20.0f, 6.0f);
-        if (dictDlSnap_.active) {
-            ui::HStack h(card.body().take(34.0f, ui::kSpaceMD), 12.0f);
-            addTarget(ACT_DICT_CANCEL_DL, h.takeRight(measureBtnW(StrId::Cancel, 84.0f, 14.0f), ui::kControlH, ui::VAlign::Center), false);
-            dictLay_.dlArea = h.takeRemaining();
-        } else {
-            RectF btnRow = card.body().take(ui::kButtonLgH, ui::kSpaceMD);
-            float bw = measureBtnW(StrId::SetBtnBrowseDicts, 176.0f, 18.0f);
-            addTarget(ACT_OPEN_DICT_CATALOG, { btnRow.left, btnRow.top, std::min(btnRow.right, btnRow.left + bw), btnRow.bottom }, false, 1);
-        }
-        dictLay_.downloadCard = card.finish();
-    }
-
     return page.bottom() + ui::kSpace2XL;
 }
 
 void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutMetrics&) const {
     p.drawCard(dictLay_.card);
     p.drawSectionLabel(dictLay_.sec1, trW(uiLang_, StrId::SetSecDictPriority));
+    p.drawVCentered(trW(uiLang_, StrId::SetLblDictMatchMode), ui::text::body(), dictLay_.matchModeRow, p.br.primary.Get());
+    p.drawSegmented(collectSegments(ACT_DICT_MATCH_MODE_SEG, 2), dictMatchModeIdx_,
+                    { trW(uiLang_, StrId::SetDictMatchFirst), trW(uiLang_, StrId::SetDictMatchAll) });
     p.drawBox(dictLay_.box, ui::kRadiusInset, p.br.inset.Get(), p.br.insetBorder.Get());
 
     if (dicts_.empty()) {
@@ -414,29 +409,6 @@ void SettingsWindow::renderDictionariesTab(const ui::UiPainter& p, const LayoutM
         if (t.kind == ACT_DICT_UP) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnMoveUp), isTargetHovered(ACT_DICT_UP), hasSel && selectedDictIdx_ > 0);
         else if (t.kind == ACT_DICT_DOWN) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::SetBtnMoveDown), isTargetHovered(ACT_DICT_DOWN), hasSel && selectedDictIdx_ + 1 < static_cast<int>(dicts_.size()));
         else if (t.kind == ACT_DICT_REMOVE) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Remove), isTargetHovered(ACT_DICT_REMOVE), hasSel, true);
-    }
-
-    if (!dictLay_.downloadCard.empty() && dictDownloader_) {
-        p.drawCard(dictLay_.downloadCard);
-        p.drawSectionLabel(dictLay_.sec2, trW(uiLang_, StrId::SetSecDictDownload));
-        p.drawVCentered(trW(uiLang_, StrId::SetDictBrowseCardSub), ui::text::caption(), dictLay_.desc2, p.br.muted.Get());
-        if (dictDlSnap_.active) {
-            float pct = calcProgressFrac(dictDlSnap_.downloadedBytes, dictDlSnap_.totalBytes, 0.1f);
-            std::wstring st = utf8ToWide(dictDlSnap_.displayName) + L" \x00B7 " +
-                              std::to_wstring(static_cast<int>(std::round(pct * 100.0f))) + L"%";
-            ui::TwoLineSlot dlLines = ui::layoutTwoLines(dictLay_.dlArea, 16.0f, 7.0f, 5.0f);
-            p.drawVCentered(st, ui::text::caption(), dlLines.line1, p.br.accentTxt.Get());
-            p.drawProgressBar(dlLines.line2, pct);
-            for (const auto& t : targets_) {
-                if (t.kind == ACT_DICT_CANCEL_DL) p.drawSecondaryBtn(t.rect, trW(uiLang_, StrId::Cancel), isTargetHovered(ACT_DICT_CANCEL_DL), true, true);
-            }
-        } else {
-            for (const auto& t : targets_) {
-                if (!t.sticky && t.kind == ACT_OPEN_DICT_CATALOG) {
-                    p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::SetBtnBrowseDicts), isTargetHovered(ACT_OPEN_DICT_CATALOG, t.index));
-                }
-            }
-        }
     }
 }
 
@@ -554,12 +526,10 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return true;
-        case ACT_DICT_CANCEL_DL:
-            if (dictDownloader_) {
-                dictDownloader_->cancelDownload();
-                dictDlSnap_ = dictDownloader_->downloadState();
-                hoveredTargetIdx_ = -1;
-                computeLayout();
+        case ACT_DICT_MATCH_MODE_SEG:
+            if ((ct.index == 0 || ct.index == 1) && ct.index != dictMatchModeIdx_) {
+                dictMatchModeIdx_ = ct.index;
+                footerNotice_.clear();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return true;

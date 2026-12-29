@@ -124,6 +124,7 @@ void testVersionUpdaterAndRuntimeStaging();
 // Offline Dictionary (test_dict.cpp)
 void testLemmatizer();
 void testStarDictMdxAndIndexOnlyProbes();
+void testRichHtmlXdxfMdxAndFirstMatchMode();
 void testDictManagerConcurrentReload();
 void testHdictBuildersAndCatalog();
 void testPhoneticFormattingInvariants();
@@ -151,6 +152,7 @@ void testCloudAndLocalTtsStreamingContracts();
 void testPopupPlacementAndTransitions();
 void testThemeTypographyAndLayoutInvariants();
 void testDictCardViewModelInvariants();
+void testContextSenseMatchAndReelInvariants();
 void testWordHighlightCoreAndContentLoss();
 void testCaptureAndVlmEncoderInvariants();
 void testWin32ScrollAndVsyncPacer();

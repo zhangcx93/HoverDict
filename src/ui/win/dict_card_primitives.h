@@ -115,14 +115,27 @@ struct DictTextFormats {
     void reset();
 };
 
-// Shared POS-aligned compact multi-dictionary layout & renderer (backed by cross-platform ui::DictCardModel).
+// Shared POS-aligned structured multi-dictionary layout & renderer (backed by cross-platform ui::DictCardModel).
 struct SenseRowLayout {
     DictLineKind kind = DictLineKind::Definition;
     std::string pos;
+    std::string senseNum;
+    bool drawTopRule = false;
+    bool hasExampleBar = false;
+    bool subIsMuted = false;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> posLay;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> numLay;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> defLay;
-    float relX = 0.0f;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> subLay;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> metaLay;
     float posX = 0.0f;
+    float numX = 0.0f;
+    float relX = 0.0f;
+    float subRelX = 0.0f;
+    float subRelY = 0.0f;
+    float metaRelX = 0.0f;
+    float metaRelY = 0.0f;
+    float exBarX = 0.0f;
     float relY = 0.0f;
     float h = 0.0f;
 };
@@ -132,13 +145,26 @@ struct DictBlockVisual {
     bool drawCardBg = false;
     RectF cardRect{};
     float posColW = 0.0f;
+    float numColW = 0.0f;
     bool hasFooter = false;
     float footerY = 0.0f;
     bool canExpand = false;
+    bool expanded = false;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> sourceLay;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> toggleLay;
     RectF toggleRect{};
     std::vector<SenseRowLayout> rows;
+
+    // Zero-layout-jump collapsed sense-reel & subtle active-sense highlight state:
+    bool useReel = false;
+    float reelViewportTop = 0.0f;
+    float reelViewportBottom = 0.0f;
+    float reelTotalH = 0.0f;
+    float reelScrollY = 0.0f;
+    float targetReelScrollY = 0.0f;
+    int matchedRowIdx = -1;
+    int matchedReelIdx = -1;
+    std::vector<SenseRowLayout> reelRows; // 0-based relY relative to reelViewportTop
 };
 
 struct DictSenseBlock {
@@ -162,6 +188,11 @@ struct DictSenseBlock {
                         float maxPosW,
                         float posPad);
 
+    void applySenseMatches(const DictCardModel& model, bool snapImmediate = false);
+    bool advanceReelScroll(float dt, float epsDip = 0.15f);
+    bool isReelAnimating(float epsDip = 0.15f) const;
+    void snapReelScrollToTarget();
+
     void offsetY(float dy);
     int hitTestToggle(float relX, float relY) const;
 
@@ -175,7 +206,8 @@ struct DictSenseBlock {
               float posPad,
               bool dark,
               const UiPalette& pal,
-              int hoveredToggleBlock = -1) const;
+              int hoveredToggleBlock = -1,
+              float matchHighlightAlpha = 1.0f) const;
 };
 
 enum class SentenceSide {

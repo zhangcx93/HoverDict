@@ -493,12 +493,17 @@ void SettingsWindow::renderFooter(const ui::UiPainter& p, const LayoutMetrics& m
     const RectF& leftArea = rFooterTextArea_;
     const float midY = (leftArea.top + leftArea.bottom) * 0.5f;
 
-    if (dlSnap_.active) {
-        float pct = calcProgressFrac(dlSnap_.downloadedBytes, dlSnap_.totalBytes);
+    if (dlSnap_.active || dictDlSnap_.active) {
+        const bool isModelDl = dlSnap_.active;
+        const uint64_t doneB = isModelDl ? dlSnap_.downloadedBytes : dictDlSnap_.downloadedBytes;
+        const uint64_t totB  = isModelDl ? dlSnap_.totalBytes      : dictDlSnap_.totalBytes;
+        const double   bps   = isModelDl ? dlSnap_.bytesPerSec     : dictDlSnap_.bytesPerSec;
+        const std::string& dispName = isModelDl ? dlSnap_.displayName : dictDlSnap_.displayName;
+        float pct = calcProgressFrac(doneB, totB);
         std::wstring txt = trFmtW(uiLang_, StrId::SetFooterDownloadingFmt,
-                                  utf8ToWide(dlSnap_.displayName),
+                                  utf8ToWide(dispName),
                                   std::to_wstring(static_cast<int>(std::round(pct * 100.0f))));
-        std::wstring spd = ui::formatSpeed(dlSnap_.bytesPerSec);
+        std::wstring spd = ui::formatSpeed(bps);
         if (!spd.empty()) txt += L" \x00B7 " + spd;
         ui::TwoLineSlot dlLines = ui::layoutTwoLines(leftArea, 16.0f, 7.0f, 6.0f);
         p.drawVCentered(txt, ui::text::caption(), dlLines.line1, p.br.accentTxt.Get());

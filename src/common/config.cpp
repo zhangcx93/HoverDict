@@ -85,6 +85,7 @@ void visitAppScalarFields(Cfg& c, const F& f) {
     f.field("tts_cloud_voice", c.ttsCloudVoice);
     f.field("ui_language", c.uiLanguage);
     f.field("target_language", c.targetLanguage);
+    f.enumField("dict_match_mode", c.dictMatchMode, { "first", "all" });
     f.field("use_system_dictionary", c.useSystemDictionary);
     f.enumField("trackpad_lookup_gesture", c.trackpadLookupGesture, { "quicklook", "three_finger_tap", "force_click", "off" });
     f.field("launch_at_startup", c.launchAtStartup);

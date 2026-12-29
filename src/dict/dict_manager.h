@@ -3,6 +3,7 @@
 #include "common/types.h"
 #include "dict/dict_codec.h"
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,7 +18,10 @@ public:
 
     void loadFromPaths(const std::vector<std::string>& paths,
                        bool includeSystemDict = false,
-                       const std::string& accent = "us");
+                       const std::string& accent = "us",
+                       bool firstMatchOnly = false);
+    void setFirstMatchOnly(bool firstOnly) { firstMatchOnly_.store(firstOnly, std::memory_order_release); }
+    bool firstMatchOnly() const { return firstMatchOnly_.load(std::memory_order_acquire); }
     DictEntry lookup(const std::string& rawWord) const;
     // Fast index-only existence check across loaded dictionaries + lemmatizer (zero block decompression for local readers).
     bool containsWord(const std::string& rawWord) const;
@@ -47,6 +51,7 @@ private:
 
     mutable std::mutex mu_;
     std::shared_ptr<const SlotList> dicts_ = std::make_shared<const SlotList>();
+    std::atomic<bool> firstMatchOnly_{ false };
 };
 
 } // namespace hoverdict

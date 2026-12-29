@@ -479,7 +479,8 @@ bool isPureInflectionStubEntry(const DictEntry& entry) {
             "\xE7\x9A\x84\xE5\xA4\x8D\xE6\x95\xB0",                         // 的复数
             "\xE7\x9A\x84\xE7\xAC\xAC\xE4\xB8\x89\xE4\xBA\xBA\xE7\xA7\xB0", // 的第三人称
             "\xE7\x9A\x84\xE6\xAF\x94\xE8\xBE\x83\xE7\xBA\xA7",             // 的比较级
-            "\xE7\x9A\x84\xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xA7"              // 的最高级
+            "\xE7\x9A\x84\xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xA7",             // 的最高级
+            "\xE8\xAF\x8D\xE5\xBD\xA2\xE8\xBF\x98\xE5\x8E\x9F"              // 词形还原
         };
         // Only a pure stub when the entire gloss is an inflection pointer (no real gloss before '(' or ';' or '；')
         if (s.zh.find('(') != std::string::npos || s.zh.find("\xEF\xBC\x88") != std::string::npos ||
@@ -778,10 +779,13 @@ bool stripMismatchedChineseDictForContext(DictEntry& dict,
     if (!dict.found) return false;
     const ScriptCounts ctxSc = countScriptsUtf8(contextSentence);
     const std::string lowLang = toLowerAscii(trimAscii(aiSourceLang));
-    const bool langIsJaOrKo = (lowLang == "ja" || lowLang.rfind("ja-", 0) == 0 ||
-                               lowLang == "ko" || lowLang.rfind("ko-", 0) == 0);
+    const size_t dashPos = lowLang.find('-');
+    const std::string baseLang = (dashPos == std::string::npos) ? lowLang : lowLang.substr(0, dashPos);
+    const bool hasExplicitAiLang = (baseLang.size() == 2 && baseLang[0] >= 'a' && baseLang[0] <= 'z' &&
+                                    baseLang[1] >= 'a' && baseLang[1] <= 'z');
+    const bool langIsJaOrKo = (baseLang == "ja" || baseLang == "ko");
     const bool isJaOrKo = (ctxSc.kana > 0 || ctxSc.hangul > 0 || hasKanaOrHangul(aiPhonetic) || langIsJaOrKo);
-    const bool langIsNonEn = !lowLang.empty() && lowLang != "en" && lowLang.rfind("en-", 0) != 0;
+    const bool langIsNonEn = hasExplicitAiLang && baseLang != "en";
 
     // Language-neutral proclitic fallback (e.g. "L'intelligence", "d'aujourd'hui", "qu'une" resolved via lemma):
     // exact English entries like "o'clock" have empty lemma and normal contractions like "don't" have apostrophe >= 3.
@@ -792,9 +796,10 @@ bool stripMismatchedChineseDictForContext(DictEntry& dict,
     const bool hwHasLatin = countScriptsUtf8(hw).latin > 0;
     const bool stripZhDict = isJaOrKo && !hwHasLatin;
     const bool stripEnDict = hwHasLatin && (langIsNonEn || (lowLang.empty() && procliticLemmaFallback));
-    if (!stripZhDict && !stripEnDict) return false;
+    if (!stripZhDict && !stripEnDict && !hasExplicitAiLang) return false;
 
     auto shouldStrip = [&](const std::string& src, const std::string& ph, const std::string& hwLang) {
+        if (hasExplicitAiLang && !hwLang.empty() && hwLang != baseLang) return true;
         if (stripZhDict && (hwLang == "zh" || isChineseHeadwordDictSource(src, ph))) return true;
         if (stripEnDict && (hwLang == "en" || toLowerAscii(trimAscii(src)).find("ecdict") != std::string::npos)) return true;
         return false;

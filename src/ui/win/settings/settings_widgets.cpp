@@ -383,6 +383,7 @@ InstalledDictScanResult scanInstalledDictsOnWorker(DictDownloader* downloader,
     }
 
     std::string ecdictPath, cedictPath;
+    std::unordered_map<std::string, std::string> mdxByFilenameLow;
     std::unordered_map<std::string, std::string> freeDictIfoById;
     if (downloader) {
         std::error_code ec;
@@ -396,6 +397,8 @@ InstalledDictScanResult scanInstalledDictsOnWorker(DictDownloader* downloader,
                         ecdictPath = toStoredPathUtf8(pathToWide(entryPath));
                     } else if (nameLow == "cedict.hdict" && it->file_size(ec) > 1024) {
                         cedictPath = toStoredPathUtf8(pathToWide(entryPath));
+                    } else if (toLowerAscii(pathToUtf8(entryPath.extension())) == ".mdx" && it->file_size(ec) > 64) {
+                        mdxByFilenameLow.emplace(nameLow, toStoredPathUtf8(pathToWide(entryPath)));
                     }
                 } else if (it->is_directory(ec)) {
                     std::error_code subEc;
@@ -432,6 +435,11 @@ InstalledDictScanResult scanInstalledDictsOnWorker(DictDownloader* downloader,
         } else if (spec.kind == OfficialDictKind::FreeDictTarXz) {
             auto fit = freeDictIfoById.find(toLowerAscii(spec.id));
             if (fit != freeDictIfoById.end()) foundPath = fit->second;
+        } else if (spec.kind == OfficialDictKind::MdxZip) {
+            std::string fnLow = toLowerAscii(pathToUtf8(fsPathFromUtf8(spec.installedHintRelPath).filename()));
+            if (fnLow.empty()) fnLow = toLowerAscii(spec.id + ".mdx");
+            auto mit = mdxByFilenameLow.find(fnLow);
+            if (mit != mdxByFilenameLow.end()) foundPath = mit->second;
         }
 
         bool inst = !foundPath.empty();

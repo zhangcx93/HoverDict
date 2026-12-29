@@ -843,6 +843,7 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
                 ocrHit.word, ocrHit.sentence, initialDict ? initialDict->phonetic : std::string{}, cfg.sourceLanguages);
                         outcome.result.contextMeaning =
                             formatChosenSenseMeaning(senses[static_cast<size_t>(decSnap.chosenSenseIndex)]);
+                        outcome.result.matchedSenseIdx = decSnap.chosenSenseIndex;
                         outcome.result.providerLabel = shortProviderTag(endpoint, decisionModel);
                         outcome.result.elapsedMs = static_cast<double>(platform::monotonicMs() - tStart);
                         finishedEarly = true;
@@ -880,6 +881,7 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
                     decBackup.word = ocrHit.word;
                     decBackup.contextMeaning =
                         formatChosenSenseMeaning(senses[static_cast<size_t>(decSnap.chosenSenseIndex)]);
+                    decBackup.matchedSenseIdx = decSnap.chosenSenseIndex;
                     decBackup.providerLabel = shortProviderTag(endpoint, decisionModel);
                     decBackup.elapsedMs = static_cast<double>(platform::monotonicMs() - tStart);
                 }
@@ -1018,6 +1020,9 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
         outcome.result.sourceLang = inferContextualSourceLanguage(
             ocrHit.word, finalSrcHl.text, initialDict ? initialDict->phonetic : std::string{}, cfg.sourceLanguages);
         outcome.result.contextMeaning = std::move(ctxMean);
+        if (decSnap.ok && decSnap.chosenSenseIndex >= 0 && decSnap.senseConfidence >= kMinDisplaySenseConf) {
+            outcome.result.matchedSenseIdx = decSnap.chosenSenseIndex;
+        }
         outcome.result.sentence = std::move(finalSrcHl);
         outcome.result.translation = std::move(trHl);
         outcome.result.providerLabel = shortProviderTag(endpoint, translateModel);

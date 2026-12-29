@@ -208,6 +208,31 @@ std::vector<SenseCandidate> extractSenseCandidatesFromDict(const DictEntry& entr
             }
         }
     }
+    // Pass 2: if fullSections contain rich definitions not already covered in concise `senses`
+    // (e.g. macOS DictionaryServices or multi-POS rich MDX entries), extract primary definition lines too.
+    auto collectFromFullSections = [&](const std::vector<DictRichSection>& secs) {
+        for (const auto& sec : secs) {
+            if (out.size() >= maxCount) break;
+            if (sec.isAppendix) continue;
+            if (sec.heading == "PHRASES" || sec.heading == "PHRASAL VERBS" || sec.heading == "DERIVATIVES" ||
+                sec.heading == "ORIGIN" || sec.heading == "USAGE" || sec.heading == "WORD LINKS") {
+                continue;
+            }
+            for (const auto& ln : sec.lines) {
+                if (out.size() >= maxCount) break;
+                if (ln.empty() || ln.front() == '(') continue;
+                if (ln.rfind("\xE2\x96\xB8 ", 0) == 0 || ln.rfind("\xE2\x80\xA2 ", 0) == 0) continue;
+                std::string head = ln;
+                size_t midDot = head.find("  \xC2\xB7  ");
+                if (midDot != std::string::npos) head.resize(midDot);
+                pushCandidate(sec.heading, head);
+            }
+        }
+    };
+    for (const auto& blk : entry.dictBlocks) {
+        if (out.size() >= maxCount) break;
+        collectFromFullSections(blk.fullSections);
+    }
     return out;
 }
 

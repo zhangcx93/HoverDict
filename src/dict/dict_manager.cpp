@@ -1,4 +1,5 @@
 #include "dict/dict_manager.h"
+#include "dict/dict_downloader.h"
 #include "dict/hdict_reader.h"
 #include "dict/lemmatizer.h"
 #include "dict/mdx_reader.h"
@@ -53,22 +54,51 @@ bool lookupBuiltinFallback(const std::string& lowerKey, DictEntry& out) {
 
 void DictManager::loadFromPaths(const std::vector<std::string>& paths,
                                 bool includeSystemDict,
-                                const std::string& accent) {
+                                const std::string& accent,
+                                bool firstMatchOnly) {
+    firstMatchOnly_.store(firstMatchOnly, std::memory_order_release);
     auto next = std::make_shared<SlotList>();
-    auto inferHeadwordLang = [](const IDictReader& r) -> std::string {
-        const bool hasEn = r.containsExact("the") && r.containsExact("hello");
+    auto inferHeadwordLang = [](const IDictReader& r, const std::string& rawPath) -> std::string {
+        // 1. Check explicit FreeDict pair naming (e.g. "freedict-fra-eng" -> "fr", "freedict-deu-tur" -> "de")
+        std::string lowP = toLowerAscii(rawPath);
+        std::replace(lowP.begin(), lowP.end(), '\\', '/');
+        size_t fdPos = lowP.rfind("freedict-");
+        if (fdPos != std::string::npos) {
+            size_t s0 = fdPos + 9;
+            size_t dash = lowP.find('-', s0);
+            if (dash != std::string::npos && (dash - s0) >= 2 && (dash - s0) <= 3) {
+                std::string code = iso639_3ToShortCode(lowP.substr(s0, dash - s0));
+                if (code.size() == 2) return code;
+            }
+        }
+        // 2. Closed-class vocabulary probes across scripts and major Latin languages
         const bool hasZh = r.containsExact("\xE7\x9A\x84") && r.containsExact("\xE4\xB8\xAD\xE5\x9B\xBD");
-        if (hasEn && !hasZh) return "en";
-        if (hasZh && !hasEn) return "zh";
+        const bool hasJa = r.containsExact("\xE3\x81\x99\xE3\x82\x8B") && r.containsExact("\xE3\x81\x93\xE3\x82\x8C");
+        const bool hasKo = r.containsExact("\xED\x95\x98\xEB\x8B\xA4") && r.containsExact("\xEC\x82\xAC\xEB\x9E\x8C");
+        const bool hasRu = r.containsExact("\xD1\x87\xD1\x82\xD0\xBE") && r.containsExact("\xD1\x8D\xD1\x82\xD0\xBE");
+        const bool hasAr = r.containsExact("\xD9\x81\xD9\x8A") && r.containsExact("\xD9\x85\xD9\x86");
+        const bool hasEl = r.containsExact("\xCE\xBA\xCE\xB1\xCE\xB9") && r.containsExact("\xCF\x84\xCE\xBF");
+        const bool hasEn = r.containsExact("the") && r.containsExact("hello");
+        const bool hasFr = r.containsExact("bonjour") && r.containsExact("avec");
+        const bool hasDe = r.containsExact("nicht") && r.containsExact("aber");
+        const bool hasEs = r.containsExact("hola") && r.containsExact("pero");
+        const bool hasTr = r.containsExact("merhaba") && r.containsExact("i\xC3\xA7in");
+        if (hasJa && !hasEn) return "ja";
+        if (hasKo && !hasEn) return "ko";
+        if (hasZh && !hasEn && !hasJa) return "zh";
+        if (hasRu && !hasEn) return "ru";
+        if (hasAr && !hasEn) return "ar";
+        if (hasEl && !hasEn) return "el";
+        if (hasEn && !hasZh && !hasFr && !hasDe && !hasEs && !hasTr) return "en";
+        if (hasFr && !hasEn && !hasDe && !hasEs) return "fr";
+        if (hasDe && !hasEn && !hasFr && !hasEs) return "de";
+        if (hasEs && !hasEn && !hasFr && !hasDe) return "es";
+        if (hasTr && !hasEn && !hasDe) return "tr";
         return {};
     };
-    auto tryLoad = [&](auto reader, const char* fmt, const std::string& p, const std::wstring& wp) {
-        if (reader->open(wp)) {
-            std::string lang = inferHeadwordLang(*reader);
-            next->push_back({ fmt, p, std::move(lang), std::move(reader) });
-        } else {
-            logWarn(std::string("Could not open ") + fmt + ": " + p);
-        }
+    auto pushLoaded = [&](std::unique_ptr<IDictReader> reader, const char* fmt, const std::string& p) {
+        std::string lang = inferHeadwordLang(*reader, p);
+        next->push_back({ fmt, p, std::move(lang), std::move(reader) });
     };
     auto logSystemDicts = []() {
         auto names = listActiveSystemDictionaryNames();
@@ -96,9 +126,19 @@ void DictManager::loadFromPaths(const std::vector<std::string>& paths,
             continue;
         }
         std::wstring wp = resolvePathW(p);
-        if (endsWithI(p, ".hdict"))    tryLoad(std::make_unique<HdictReader>(), "HDICT", p, wp);
-        else if (endsWithI(p, ".ifo")) tryLoad(std::make_unique<StarDictReader>(), "StarDict", p, wp);
-        else if (endsWithI(p, ".mdx")) tryLoad(std::make_unique<MdxReader>(), "MDict", p, wp);
+        if (endsWithI(p, ".hdict")) {
+            auto r = std::make_unique<HdictReader>();
+            if (r->open(wp)) pushLoaded(std::move(r), "HDICT", p);
+            else logWarn("Could not open HDICT: " + p);
+        } else if (endsWithI(p, ".ifo")) {
+            auto r = std::make_unique<StarDictReader>();
+            if (r->open(wp, accent)) pushLoaded(std::move(r), "StarDict", p);
+            else logWarn("Could not open StarDict: " + p);
+        } else if (endsWithI(p, ".mdx")) {
+            auto r = std::make_unique<MdxReader>();
+            if (r->open(wp, accent)) pushLoaded(std::move(r), "MDict", p);
+            else logWarn("Could not open MDict: " + p);
+        }
     }
 
     if (includeSystemDict && !hasExplicitSystem && isSystemDictAvailable()) {
@@ -148,9 +188,17 @@ bool DictManager::lookupExactAcrossDicts(const SlotList& slots, const std::strin
         }
     };
 
+    const bool stopAfterFirstDict = firstMatchOnly_.load(std::memory_order_acquire);
     bool anyFound = false;
+    bool havePrimaryNonStub = false;
     for (size_t i = 0; i < slots.size(); ++i) {
         if (!slots[i].reader) continue;
+        // In First-Match (Primary + Backup) mode, once a primary dictionary produced a non-stub entry,
+        // only probe backup slots if header phonetic or tags are still missing (never add backup dictBlocks).
+        if (stopAfterFirstDict && havePrimaryNonStub &&
+            !isMissingOrStubPhonetic(out.phonetic, out.headword) && !out.tags.empty()) {
+            break;
+        }
         std::vector<DictEntry> hits;
         if (!slots[i].reader->lookupAllExact(lowerKey, hits) || hits.empty()) continue;
 
@@ -163,7 +211,7 @@ bool DictManager::lookupExactAcrossDicts(const SlotList& slots, const std::strin
                     blk.headwordLang = slots[i].headwordLang;
                 }
             }
-            if (!anyFound) {
+            if (!anyFound || (stopAfterFirstDict && !havePrimaryNonStub && !isPureInflectionStubEntry(h))) {
                 std::vector<DictSourceBlock> initialBlocks = std::move(h.dictBlocks);
                 out = std::move(h);
                 out.dictBlocks.clear();
@@ -171,12 +219,14 @@ bool DictManager::lookupExactAcrossDicts(const SlotList& slots, const std::strin
                     for (auto& blk : initialBlocks) {
                         if (!blk.fullSections.empty() || !blk.senses.empty() || !blk.rawFallback.empty()) {
                             out.dictBlocks.push_back(std::move(blk));
+                            if (stopAfterFirstDict) break;
                         }
                     }
                 } else {
                     appendBlocksFrom(out, out);
                 }
                 anyFound = true;
+                havePrimaryNonStub = !isPureInflectionStubEntry(out);
             } else {
                 if (isMissingOrStubPhonetic(out.phonetic, out.headword) &&
                     !isMissingOrStubPhonetic(h.phonetic, out.headword)) {
@@ -185,7 +235,9 @@ bool DictManager::lookupExactAcrossDicts(const SlotList& slots, const std::strin
                 if (out.tags.empty() && !h.tags.empty()) {
                     out.tags = h.tags;
                 }
-                appendBlocksFrom(out, h);
+                if (!(stopAfterFirstDict && havePrimaryNonStub)) {
+                    appendBlocksFrom(out, h);
+                }
             }
         }
     }

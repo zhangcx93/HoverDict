@@ -210,6 +210,9 @@ static constexpr LocaleRow kLocaleTable[] = {
     { StrId::CueExtTtsModel, { "例: kokoro, tts-1", "예: kokoro, tts-1", "p. ej. kokoro, tts-1", "ex. kokoro, tts-1", "z. B. kokoro, tts-1", "напр. kokoro, tts-1", "مثال: kokoro, tts-1", "ex.: kokoro, tts-1", "es. kokoro, tts-1" } },
     { StrId::CueExtTtsVoice, { "例: af_heart, alloy", "예: af_heart, alloy", "p. ej. af_heart, alloy", "ex. af_heart, alloy", "z. B. af_heart, alloy", "напр. af_heart, alloy", "مثال: af_heart, alloy", "ex.: af_heart, alloy", "es. af_heart, alloy" } },
     { StrId::SetLibInUseSpeech, { "使用中（音声認識）", "사용 중 (음성 인식)", "En uso (Voz a texto)", "Utilisé (Reconnaissance)", "Aktiv (Spracherkennung)", "Используется (Речь)", "قيد الاستخدام (كلام)", "Em uso (Fala)", "In uso (Voce-testo)" } },
+    { StrId::SetLblDictMatchMode, { "複数辞書に一致したとき", "여러 사전이 일치할 때", "Al coincidir varios diccionarios", "Si plusieurs dictionnaires correspondent", "Bei mehreren Wörterbuchtreffern", "При совпадении в нескольких словарях", "عند تطابق عدة قواميس", "Ao coincidir em vários dicionários", "Con più dizionari corrispondenti" } },
+    { StrId::SetDictMatchFirst, { "最優先のみ", "첫 사전만", "Primero", "Premier", "Erster Treffer", "Первый", "الأول فقط", "Primeiro", "Primo" } },
+    { StrId::SetDictMatchAll, { "すべて表示", "모두 표시", "Todos", "Tous", "Alle zeigen", "Все", "عرض الكل", "Todos", "Tutti" } },
 };
 
 const LocaleRow* localeTableData() { return kLocaleTable; }

@@ -1,7 +1,9 @@
 #include "test_harness.h"
 
+#include "common/config.h"
 #include "common/utf8.h"
 #include "dict/dict_downloader.h"
+#include "dict/dict_html_parser.h"
 #include "dict/dict_manager.h"
 #include "dict/hdict_reader.h"
 #include "dict/lemmatizer.h"
@@ -297,6 +299,124 @@ void testStarDictMdxAndIndexOnlyProbes() {
     removeFileIfExistsW(corruptHdict);
 }
 
+void testRichHtmlXdxfMdxAndFirstMatchMode() {
+    // 1. HTML entity decoding (named + decimal + hex &#x27;)
+    EXPECT_EQ(decodeHtmlEntitiesUtf8("Let&#x27;s &ldquo;go&rdquo; &mdash; 100&#37; &amp; ok"),
+              std::string("Let's \xE2\x80\x9Cgo\xE2\x80\x9D \xE2\x80\x94 100% & ok"));
+
+    const std::wstring base = tempTestDirW() + L"hoverdict_rich_mdx_";
+    const std::wstring mdx1 = base + L"primary.mdx";
+    const std::wstring mdx2 = base + L"backup.mdx";
+
+    const std::string styleHdr = "<style>.od-tc,.od-ec,.od .zt{display:none}</style>";
+    const std::string goHtml = styleHdr +
+        "<div class=\"od\"><section class=\"od-sec\" data-layer=\"core\">"
+        "<div class=\"od-hd\"><h2 class=\"od-hw\">go</h2></div>"
+        "<div class=\"od-meta\"><span class=\"od-b\">A1</span><span class=\"od-b\">\xE5\x9B\x9B\xE7\xBA\xA7</span></div>"
+        "<div class=\"od-ipa\"><span class=\"od-ac\">UK</span><span class=\"od-ph\">/\xC9\xA1\xC9\x99\xCA\x8A/</span>"
+        "<span class=\"od-ac\">US</span><span class=\"od-ph\">/\xC9\xA1o\xCA\x8A/</span></div>"
+        "<div class=\"od-pg\"><div class=\"od-phdr\"><span class=\"od-pos\">verb</span></div><ol class=\"od-sl\">"
+        "<li class=\"od-s\"><div class=\"od-sb\">"
+        "<div class=\"od-zh\"><span class=\"od-gram\">[vi.]</span><span class=\"od-zht\">"
+        "<span class=\"zs\">\xE5\x8E\xBB\xEF\xBC\x9B\xE8\xB5\xB0</span><span class=\"zt\">\xE5\x8E\xBB\xEF\xBC\x9B\xE8\xB5\xB0_TRAD</span></span></div>"
+        "<div class=\"od-en\">to move or travel from one place to another</div>"
+        "<div class=\"od-exs\"><div class=\"od-ex\"><div class=\"od-exe\">Let&#x27;s go home.</div>"
+        "<div class=\"od-exz\"><span class=\"zs\">\xE6\x88\x91\xE4\xBB\xAC\xE5\x9B\x9E\xE5\xAE\xB6\xE5\x90\xA7\xE3\x80\x82</span>"
+        "<span class=\"zt\">TRAD_EX</span></div></div></div></div></li></ol></div>"
+        "<details class=\"od-fold\"><summary>\xE7\x9B\xB8\xE5\x85\xB3\xE8\xAF\x8D\xE7\xBB\x84</summary>"
+        "<ul><li><span class=\"od-fw\">go ahead</span><span class=\"od-fz\">\xE7\xBB\xA7\xE7\xBB\xAD</span></li></ul></details>"
+        "</section></div>";
+
+    const std::string mondayHtml = styleHdr +
+        "<div class=\"od\"><section class=\"od-sec\"><div class=\"od-hd\"><h2 class=\"od-hw\">Monday</h2></div>"
+        "<div class=\"od-pg\"><div class=\"od-phdr\"><span class=\"od-pos\">n.</span></div>"
+        "<ol class=\"od-sl\"><li class=\"od-s\"><div class=\"od-sb\"><div class=\"od-zh\">"
+        "<span class=\"zs\">\xE6\x98\x9F\xE6\x9C\x9F\xE4\xB8\x80</span><span class=\"zt\">TRAD_MON</span></div></div></li></ol></div>"
+        "</section></div>";
+
+    const std::string wentHtml = styleHdr +
+        "<div class=\"od\"><section class=\"od-sec\"><div class=\"od-hd\"><h2 class=\"od-hw\">went</h2></div>"
+        "<ul class=\"od-infl\"><li data-layer=\"inflection\"><a class=\"od-iw\" href=\"entry://go\">go</a>"
+        "<span class=\"od-it\">\xE8\xBF\x87\xE5\x8E\xBB\xE5\xBC\x8F</span></li></ul></section></div>";
+
+    // Sorted ASCII order for MDict v2 key block: go, monday, went
+    writeTestMdxV2(mdx1, "Open Learner Dict", {
+        { "go", goHtml },
+        { "monday", mondayHtml },
+        { "went", wentHtml }
+    });
+
+    // Backup XDXF/HTML MDX dictionary with "backup_only" and overlapping "go"
+    writeTestMdxV2(mdx2, "Backup XDXF Dict", {
+        { "backup_only", "<ar><k>backup_only</k><tr>/b\xC3\xA6k/</tr><pos>noun</pos><div>fallback sense</div><ex>sample usage</ex></ar>" },
+        { "go", "<div>v. backup travel gloss</div>" }
+    });
+
+    {
+        MdxReader mrUs, mrUk;
+        EXPECT_TRUE(mrUs.open(mdx1, "us") && mrUk.open(mdx1, "uk"));
+        DictEntry eUs, eUk;
+        EXPECT_TRUE(mrUs.lookupExact("go", eUs) && mrUk.lookupExact("go", eUk));
+        EXPECT_TRUE(eUs.phonetic.find("o\xCA\x8A") != std::string::npos);
+        EXPECT_TRUE(eUk.phonetic.find("\xC9\x99\xCA\x8A") != std::string::npos);
+        EXPECT_TRUE(eUs.tags.find("A1") != std::string::npos && eUs.tags.find("CET4") != std::string::npos);
+        EXPECT_TRUE(!eUs.dictBlocks.empty() && eUs.dictBlocks[0].fullSections.size() == 2);
+        EXPECT_FALSE(eUs.dictBlocks[0].fullSections[0].isAppendix);
+        EXPECT_TRUE(eUs.dictBlocks[0].fullSections[1].isAppendix);
+        // Inline <style> display:none hid .zt traditional duplicates and decoded &#x27;
+        for (const auto& ln : eUs.dictBlocks[0].fullSections[0].lines) {
+            EXPECT_TRUE(ln.find("TRAD") == std::string::npos);
+        }
+        EXPECT_TRUE(eUs.dictBlocks[0].fullSections[0].lines[1].find("Let's go home.") != std::string::npos);
+
+        DictEntry eMon;
+        EXPECT_TRUE(mrUs.lookupExact("monday", eMon));
+        EXPECT_EQ(eMon.headword, std::string("Monday"));
+
+        // Single-lemma HTML inflection card resolves base word definitions + IPA while preserving headword & lemma
+        DictEntry eWent;
+        EXPECT_TRUE(mrUs.lookupExact("went", eWent));
+        EXPECT_EQ(eWent.headword, std::string("went"));
+        EXPECT_EQ(eWent.lemma, std::string("go"));
+        EXPECT_TRUE(!eWent.phonetic.empty() && !eWent.dictBlocks.empty());
+        EXPECT_TRUE(eWent.dictBlocks[0].fullSections[0].lines[0].find("\xE5\x8E\xBB") != std::string::npos);
+    }
+
+    // 2. Multi-dictionary match mode: "all" (Show All) vs "first" (First Match + backup fallback)
+    {
+        DictManager dm;
+        dm.loadFromPaths({ wideToUtf8(mdx1), wideToUtf8(mdx2) }, false, "us", /*firstMatchOnly=*/false);
+        const DictEntry allGo = dm.lookup("go");
+        EXPECT_TRUE(allGo.found && allGo.dictBlocks.size() == 2);
+
+        dm.setFirstMatchOnly(true);
+        const DictEntry firstGo = dm.lookup("go");
+        EXPECT_TRUE(firstGo.found && firstGo.dictBlocks.size() == 1);
+        EXPECT_EQ(firstGo.dictBlocks[0].source, std::string("Open Learner Dict"));
+
+        // When primary dictionary misses, "first" mode seamlessly falls back to backup dictionary!
+        const DictEntry fbOnly = dm.lookup("backup_only");
+        EXPECT_TRUE(fbOnly.found && fbOnly.dictBlocks.size() == 1);
+        EXPECT_EQ(fbOnly.dictBlocks[0].source, std::string("Backup XDXF Dict"));
+        EXPECT_EQ(fbOnly.dictBlocks[0].fullSections[0].heading, std::string("n."));
+    }
+
+    // 3. AppConfig serialization round-trip for dict_match_mode ("first" / "all")
+    {
+        const std::wstring cfgPath = base + L"cfg.json";
+        AppConfig saved;
+        saved.dictMatchMode = "first";
+        EXPECT_TRUE(saveConfig(cfgPath, saved));
+        AppConfig loaded;
+        EXPECT_TRUE(loadConfig(cfgPath, loaded));
+        EXPECT_EQ(loaded.dictMatchMode, std::string("first"));
+        removeFileIfExistsW(cfgPath);
+    }
+
+    removeFileIfExistsW(mdx1);
+    removeFileIfExistsW(mdx2);
+}
+
 void testDictManagerConcurrentReload() {
     // 1. Self-contained synthetic .hdict 4-thread concurrent lookup + hot loadFromPaths reload invariant
     const std::wstring synthPath = tempTestDirW() + L"hoverdict_concurrent_synth.hdict";
@@ -491,7 +611,107 @@ void testHdictBuildersAndCatalog() {
     const auto enToTr = filterDictCatalog(cat, "en", "tr");
     EXPECT_TRUE(!enToTr.empty() && enToTr[0].id == "freedict-eng-tur");
     const auto enToEn = filterDictCatalog(cat, "en", "en");
-    EXPECT_TRUE(enToEn.size() >= 2 && enToEn[0].id == "ecdict-compact");
+    EXPECT_TRUE(enToEn.size() >= 3 && enToEn[0].id == "ecdict-compact");
+    const auto* oldSpec = findOfficialDictById("open-learner-dict");
+    EXPECT_TRUE(oldSpec != nullptr && oldSpec->kind == OfficialDictKind::MdxZip);
+    EXPECT_TRUE(oldSpec != nullptr && oldSpec->sourceLang == "en" && oldSpec->targetLang == "zh");
+    EXPECT_TRUE(recEnZh.size() >= 2 && recEnZh[1] == "open-learner-dict");
+
+    // 5. Pure-C++ streaming ZIP -> .mdx extraction & DictDownloader::findInstalledPath for MdxZip
+    {
+        const std::wstring srcMdx = tmpDir + L"hoverdict_zip_src.mdx";
+        const std::wstring zipFile = tmpDir + L"hoverdict_test_mdx.zip";
+        const std::wstring zipDictDir = tmpDir + L"hoverdict_test_dicts_dir";
+        std::filesystem::create_directories(fsPathFromWide(zipDictDir));
+        const std::wstring outMdx = zipDictDir + L"/open-learner-dict.mdx";
+        writeTestMdxV2(srcMdx, "OpenLearnerZipTest", {
+            { "apple", "<div>n. round fruit</div>" },
+            { "zebra", "<div>n. striped equid</div>" }
+        });
+        std::vector<uint8_t> rawMdx;
+        EXPECT_TRUE(readFileBytesW(srcMdx, rawMdx) && rawMdx.size() > 64);
+
+        // Build a standard 2-entry PKZIP (ignored .css + raw-deflate .mdx)
+        auto writeLE16 = [](std::vector<uint8_t>& b, uint16_t v) {
+            b.push_back(static_cast<uint8_t>(v & 0xFF));
+            b.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        };
+        auto writeLE32 = [&](std::vector<uint8_t>& b, uint32_t v) {
+            writeLE16(b, static_cast<uint16_t>(v & 0xFFFFu));
+            writeLE16(b, static_cast<uint16_t>((v >> 16) & 0xFFFFu));
+        };
+        mz_stream defStrm{};
+        EXPECT_EQ(mz_deflateInit2(&defStrm, MZ_DEFAULT_COMPRESSION, MZ_DEFLATED, -MZ_DEFAULT_WINDOW_BITS, 9, MZ_DEFAULT_STRATEGY), MZ_OK);
+        std::vector<uint8_t> defMdx(rawMdx.size() + 128);
+        defStrm.next_in = rawMdx.data();
+        defStrm.avail_in = static_cast<unsigned int>(rawMdx.size());
+        defStrm.next_out = defMdx.data();
+        defStrm.avail_out = static_cast<unsigned int>(defMdx.size());
+        EXPECT_EQ(mz_deflate(&defStrm, MZ_FINISH), MZ_STREAM_END);
+        defMdx.resize(defStrm.total_out);
+        mz_deflateEnd(&defStrm);
+
+        struct ZipMemEntry { std::string name; uint16_t method; std::vector<uint8_t> comp; uint32_t uncomp; uint32_t lOff; };
+        std::vector<ZipMemEntry> zEntries = {
+            { "open-learner-dict.css", 0, { '.', 'o', 'd', '{', '}' }, 5u, 0u },
+            { "__MACOSX/._open-learner-dict.mdx", 0, { 0, 1, 2 }, 3u, 0u },
+            { "open-learner-dict.mdx", 8, defMdx, static_cast<uint32_t>(rawMdx.size()), 0u }
+        };
+        std::vector<uint8_t> zipBytes;
+        for (auto& ze : zEntries) {
+            ze.lOff = static_cast<uint32_t>(zipBytes.size());
+            writeLE32(zipBytes, 0x04034B50u);
+            writeLE16(zipBytes, 20); writeLE16(zipBytes, 0); writeLE16(zipBytes, ze.method);
+            writeLE16(zipBytes, 0); writeLE16(zipBytes, 0); writeLE32(zipBytes, 0);
+            writeLE32(zipBytes, static_cast<uint32_t>(ze.comp.size()));
+            writeLE32(zipBytes, ze.uncomp);
+            writeLE16(zipBytes, static_cast<uint16_t>(ze.name.size()));
+            writeLE16(zipBytes, 0);
+            zipBytes.insert(zipBytes.end(), ze.name.begin(), ze.name.end());
+            zipBytes.insert(zipBytes.end(), ze.comp.begin(), ze.comp.end());
+        }
+        const uint32_t cdOff = static_cast<uint32_t>(zipBytes.size());
+        for (const auto& ze : zEntries) {
+            writeLE32(zipBytes, 0x02014B50u);
+            writeLE16(zipBytes, 20); writeLE16(zipBytes, 20); writeLE16(zipBytes, 0);
+            writeLE16(zipBytes, ze.method); writeLE16(zipBytes, 0); writeLE16(zipBytes, 0);
+            writeLE32(zipBytes, 0);
+            writeLE32(zipBytes, static_cast<uint32_t>(ze.comp.size()));
+            writeLE32(zipBytes, ze.uncomp);
+            writeLE16(zipBytes, static_cast<uint16_t>(ze.name.size()));
+            writeLE16(zipBytes, 0); writeLE16(zipBytes, 0);
+            writeLE16(zipBytes, 0); writeLE16(zipBytes, 0); writeLE32(zipBytes, 0);
+            writeLE32(zipBytes, ze.lOff);
+            zipBytes.insert(zipBytes.end(), ze.name.begin(), ze.name.end());
+        }
+        const uint32_t cdSize = static_cast<uint32_t>(zipBytes.size()) - cdOff;
+        writeLE32(zipBytes, 0x06054B50u);
+        writeLE16(zipBytes, 0); writeLE16(zipBytes, 0);
+        writeLE16(zipBytes, static_cast<uint16_t>(zEntries.size()));
+        writeLE16(zipBytes, static_cast<uint16_t>(zEntries.size()));
+        writeLE32(zipBytes, cdSize); writeLE32(zipBytes, cdOff); writeLE16(zipBytes, 0);
+        {
+            std::ofstream zf(fsPathFromWide(zipFile), std::ios::binary | std::ios::trunc);
+            zf.write(reinterpret_cast<const char*>(zipBytes.data()), static_cast<std::streamsize>(zipBytes.size()));
+        }
+
+        std::string zErr;
+        EXPECT_TRUE(extractFileByExtFromZip(zipFile, ".mdx", outMdx, nullptr, zErr));
+        {
+            MdxReader extractedReader;
+            EXPECT_TRUE(extractedReader.open(outMdx));
+            DictEntry appleHit;
+            EXPECT_TRUE(extractedReader.lookupExact("apple", appleHit) && appleHit.found);
+        }
+        DictDownloader dlCheck(zipDictDir);
+        if (oldSpec) EXPECT_TRUE(!dlCheck.findInstalledPath(*oldSpec).empty());
+
+        removeFileIfExistsW(srcMdx);
+        removeFileIfExistsW(zipFile);
+        removeFileIfExistsW(outMdx);
+        std::error_code ec;
+        std::filesystem::remove_all(fsPathFromWide(zipDictDir), ec);
+    }
     EXPECT_TRUE(collectDictCatalogLanguages(cat, true).size() >= 12);
     EXPECT_TRUE(collectDictCatalogLanguages(cat, false).size() >= 12);
 

@@ -100,6 +100,17 @@ public:
     const AiExplainResult& displayedAiResultForQa() const { return ai_; }
     const DictEntry& displayedDictEntryForQa() const { return dict_; }
     const std::string& displayedAiErrorForQa() const { return aiErrorText_; }
+    float offlineContentHeightForQa() const { return offlineContentH_; }
+    int blockMatchedReelIdxForQa(size_t bi) const {
+        return (bi < senseBlock_.blocks.size()) ? senseBlock_.blocks[bi].matchedReelIdx : -1;
+    }
+    int blockMatchedRowIdxForQa(size_t bi) const {
+        return (bi < senseBlock_.blocks.size()) ? senseBlock_.blocks[bi].matchedRowIdx : -1;
+    }
+    float blockReelScrollYForQa(size_t bi) const {
+        return (bi < senseBlock_.blocks.size()) ? senseBlock_.blocks[bi].reelScrollY : 0.0f;
+    }
+    void toggleDictBlockExpandForQa(size_t bi) { toggleDictBlockExpand(bi); }
     bool isStreamingParagraph() const { return paragraphMode_ && (aiPending_ || paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()); }
     const std::string& displayedParagraphText() const { return paraDisplayedUtf8_; }
     bool saveCardSnapshotPng(const std::wstring& path, uint32_t backdropRgb = 0x262B36) const;
@@ -133,6 +144,7 @@ private:
 
     // Implemented in popup_render.cpp
     void buildOfflineLayouts();
+    void syncOfflineSenseMatches(bool snapImmediate = false);
     void rebuildEmptyHintLayout();
     void buildOnlineLayouts();
     void buildAiErrorLayout();

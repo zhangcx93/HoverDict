@@ -628,6 +628,86 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
                   paraPinBtnValid && paraPinnedStayedOpen && paraPinnedSnap && paraUnpinned && paraDismissedAfterUnpin);
     }
 
+    // 3b-2) Collapsed Sense-Reel VSync Smooth Scroll (Zero Layout Jump) & Subtle Expanded Sense Highlight
+    {
+        CapturedImage cap = samples.img;
+        if (cap.monitorRect.empty()) {
+            cap.dpi = 96;
+            cap.monitorRect = { 0, 0, 1920, 1080 };
+            cap.workRect = { 0, 0, 1920, 1040 };
+        }
+        OcrHit recHit;
+        recHit.found = true;
+        recHit.word = recHit.rawToken = "record";
+        recHit.wordRect = { cap.workRect.left + 260, cap.workRect.top + 180,
+                            cap.workRect.left + 332, cap.workRect.top + 204 };
+        recHit.sentence = "They plan to record a live album tonight.";
+
+        DictEntry recDe;
+        recDe.found = true;
+        recDe.headword = "record";
+        recDe.phonetic = "\xCB\x88rek\xC9\x99rd";
+        recDe.tags = "A2 \xC2\xB7 CET4";
+        recDe.source = "Open Learner Dict";
+        DictSourceBlock blk;
+        blk.source = recDe.source;
+        blk.headword = "record";
+        blk.phonetic = recDe.phonetic;
+        blk.fullSections.push_back({ "n.", {
+            "1. [C] \xE8\xAE\xB0\xE5\xBD\x95\xEF\xBC\x9B\xE8\xAE\xB0\xE8\xBD\xBD  \xC2\xB7  a written account kept for the future",
+            "\xE2\x96\xB8 keep a record  \xE4\xBD\x9C\xE8\xAE\xB0\xE5\xBD\x95",
+            "2. [C] \xE5\x94\xB1\xE7\x89\x87  \xC2\xB7  a thin round plastic disc carrying music",
+            "3. [C] \xEF\xBC\x88\xE5\xB0\xA4\xE6\x8C\x87\xE4\xBD\x93\xE8\x82\xB2\xEF\xBC\x89\xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xAA\xE5\xBD\x95  \xC2\xB7  the best result ever reached"
+        }, false });
+        blk.fullSections.push_back({ "v.", {
+            "1. [vt.] \xE8\xAE\xB0\xE5\xBD\x95\xEF\xBC\x9B\xE5\xBD\x95\xE4\xB8\x8B  \xC2\xB7  to keep a permanent account of facts",
+            "2. [vt., vi.] \xE5\xBD\x95\xE5\x88\xB6\xEF\xBC\x9B\xE5\xBD\x95\xEF\xBC\x88\xE9\x9F\xB3\xEF\xBC\x89  \xC2\xB7  to store sounds or moving pictures",
+            "\xE2\x96\xB8 record an album  \xE5\xBD\x95\xE5\x88\xB6\xE4\xB8\x93\xE8\xBE\x91"
+        }, false });
+        blk.fullSections.push_back({ "\xE5\xB8\xB8\xE7\x94\xA8\xE6\x90\xAD\xE9\x85\x8D", {
+            "\xE2\x80\xA2 break a record [v + n] \xE2\x80\x94 \xE6\x89\x93\xE7\xA0\xB4\xE7\xBA\xAA\xE5\xBD\x95",
+            "\xE2\x80\xA2 off the record \xE2\x80\x94 \xE7\xA7\x81\xE4\xB8\x8B\xE5\x9C\xB0\xEF\xBC\x9B\xE9\x9D\x9E\xE6\xAD\xA3\xE5\xBC\x8F\xE5\x9C\xB0"
+        }, true });
+        recDe.dictBlocks.push_back(blk);
+
+        AppConfig reelCfg = ctx.cfg; reelCfg.theme = "dark"; reelCfg.uiLanguage = "zh-Hans";
+        ctx.popup.showOffline(9008, recDe, recHit, cap, reelCfg, true);
+        const float offlineHBefore = ctx.popup.offlineContentHeightForQa();
+
+        AiExplainResult recAi;
+        recAi.ok = true;
+        recAi.word = "record";
+        recAi.providerLabel = "Gemini \xC2\xB7 gemini-3.5-flash-lite";
+        recAi.contextMeaning = "v. \xE5\xBD\x95\xE5\x88\xB6\xEF\xBC\x9B\xE5\xBD\x95\xE9\x9F\xB3";
+        recAi.sentence = highlightWordInSentence(recHit.sentence, "record");
+        recAi.translation = parseHighlightMarkers("\xE4\xBB\x96\xE4\xBB\xAC\xE8\xAE\xA1\xE5\x88\x92\xE4\xBB\x8A\xE6\x99\x9A[[\xE5\xBD\x95\xE5\x88\xB6]]\xE4\xB8\x80\xE5\xBC\xA0\xE7\x8E\xB0\xE5\x9C\xBA\xE4\xB8\x93\xE8\xBE\x91\xE3\x80\x82");
+
+        ctx.popup.applyAiResult(9008, recAi);
+        qa::pumpMessages(60); // Live VSync ticks mid-glide
+        const float midReelY = ctx.popup.blockReelScrollYForQa(0);
+        const float offlineHMid = ctx.popup.offlineContentHeightForQa();
+        ctx.popup.finishAnimationsNow();
+        const float finalReelY = ctx.popup.blockReelScrollYForQa(0);
+        const float offlineHAfter = ctx.popup.offlineContentHeightForQa();
+        const int matchedReel = ctx.popup.blockMatchedReelIdxForQa(0);
+        bool snapCollapsedReel = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_44_sense_reel_collapsed_dark.png", 0x181C26);
+
+        ctx.popup.toggleDictBlockExpandForQa(0);
+        ctx.popup.finishAnimationsNow();
+        const int matchedExpandedRow = ctx.popup.blockMatchedRowIdxForQa(0);
+        bool snapExpandedHl = ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_45_sense_highlight_expanded_dark.png", 0x181C26);
+        ctx.popup.hide();
+
+        const bool zeroOfflineJump = (std::fabs(offlineHMid - offlineHBefore) < 0.01f) &&
+                                     (std::fabs(offlineHAfter - offlineHBefore) < 0.01f);
+        rep.check("Collapsed sense-reel VSync scroll (zero offline layout jump) & subtle expanded sense highlight",
+                  zeroOfflineJump && matchedReel == 4 && midReelY > 0.5f && finalReelY >= midReelY &&
+                  matchedExpandedRow == 5 && snapCollapsedReel && snapExpandedHl,
+                  "h0=" + std::to_string(offlineHBefore) + " hAfter=" + std::to_string(offlineHAfter) +
+                  " reelIdx=" + std::to_string(matchedReel) + " midY=" + std::to_string(midReelY) +
+                  " endY=" + std::to_string(finalReelY) + " expRow=" + std::to_string(matchedExpandedRow));
+    }
+
     // 3c) Interactive Bilingual Word-Alignment Hover Highlighting & Click-to-Speak TTS (Dark + Light)
     {
         CapturedImage cap = samples.img;

@@ -144,20 +144,39 @@ inline std::string stripDictHtml(const std::string& html, bool collapseBlankLine
         }
         if (skipBlock) continue;
         if (c == '&') {
-            static constexpr struct { const char* ent; size_t len; char ch; } kEnts[] = {
-                { "&lt;", 4, '<' }, { "&gt;", 4, '>' }, { "&amp;", 5, '&' },
-                { "&quot;", 6, '"' }, { "&nbsp;", 6, ' ' }, { "&#39;", 5, '\'' }
-            };
-            bool matched = false;
-            for (const auto& e : kEnts) {
-                if (html.compare(i, e.len, e.ent) == 0) {
-                    out.push_back(e.ch);
-                    i += e.len - 1;
-                    matched = true;
-                    break;
-                }
+            size_t semi = std::string::npos;
+            for (size_t k = i + 1; k < html.size() && k <= i + 10; ++k) {
+                if (html[k] == ';') { semi = k; break; }
+                if (html[k] == '&' || html[k] == '<' || html[k] == ' ' || html[k] == '\n') break;
             }
-            if (matched) continue;
+            if (semi != std::string::npos && semi > i + 1) {
+                const std::string ent = html.substr(i + 1, semi - (i + 1));
+                bool matched = false;
+                if (ent[0] == '#' && ent.size() >= 2) {
+                    char* endP = nullptr;
+                    uint32_t cp = ((ent[1] == 'x' || ent[1] == 'X') && ent.size() >= 3)
+                        ? static_cast<uint32_t>(std::strtoul(ent.c_str() + 2, &endP, 16))
+                        : static_cast<uint32_t>(std::strtoul(ent.c_str() + 1, &endP, 10));
+                    if (endP && *endP == '\0' && cp > 0 && cp <= 0x10FFFFu && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                        if (cp == 0xA0u) out.push_back(' ');
+                        else encodeUtf8Codepoint(cp, out);
+                        matched = true;
+                    }
+                } else {
+                    static constexpr struct { const char* name; const char* rep; } kEnts[] = {
+                        { "lt", "<" }, { "gt", ">" }, { "amp", "&" }, { "quot", "\"" },
+                        { "apos", "'" }, { "nbsp", " " }, { "ndash", "\xE2\x80\x93" },
+                        { "mdash", "\xE2\x80\x94" }, { "rsquo", "\xE2\x80\x99" },
+                        { "lsquo", "\xE2\x80\x98" }, { "ldquo", "\xE2\x80\x9C" },
+                        { "rdquo", "\xE2\x80\x9D" }, { "bull", "\xE2\x80\xA2" },
+                        { "middot", "\xC2\xB7" }, { "hellip", "\xE2\x80\xA6" }
+                    };
+                    for (const auto& e : kEnts) {
+                        if (ent == e.name) { out += e.rep; matched = true; break; }
+                    }
+                }
+                if (matched) { i = semi; continue; }
+            }
         }
         if (collapseBlankLines && c == '\r') continue;
         out.push_back(c);

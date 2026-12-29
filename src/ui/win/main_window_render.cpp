@@ -5,6 +5,7 @@
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
+#include "ui/dict_sense_match.h"
 
 #include <algorithm>
 #include <cmath>
@@ -283,6 +284,15 @@ void MainWindow::rebuildContentLayouts() {
     if (dict_.found || !dict_.senses.empty() || !dict_.enSenses.empty() || !dict_.rawFallback.empty() || !dict_.dictBlocks.empty()) {
         ui::DictCardModel model = ui::buildDictCardModel(
             dict_, cfg_.targetLanguage, uiLang, {}, ui::DictCollapsePolicy::FullExpand);
+        const AiExplainResult* matchAi = (hasAi_ && ai_.ok) ? &ai_ : nullptr;
+        if (!matchAi) {
+            for (const auto& ce : currentContexts_) {
+                if (ce.hasAi && ce.ai.ok) { matchAi = &ce.ai; break; }
+            }
+        }
+        if (matchAi) {
+            ui::applyAiSenseMatchesToCardModel(model, dict_, *matchAi, cfg_.targetLanguage);
+        }
         senseBlock_.buildFromModel(dw, model,
                                    dictFmt_.badge.Get(), dictFmt_.def.Get(), dictFmt_.meta.Get(),
                                    innerW, 10.0f, 6.0f, kLineBody, 26.0f, 52.0f, 12.0f);

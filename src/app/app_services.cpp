@@ -406,10 +406,12 @@ size_t AppServices::totalLoadedEntries() const {
 
 void AppServices::enqueueBgDictLoad(const std::vector<std::string>& paths,
                                     bool useSystemDict,
-                                    const std::string& ttsAccent) {
-    bgWorker_.submit([this, paths, useSystemDict, ttsAccent](const std::atomic<bool>& stop) {
+                                    const std::string& ttsAccent,
+                                    bool firstMatchOnly) {
+    dictMgr_.setFirstMatchOnly(firstMatchOnly);
+    bgWorker_.submit([this, paths, useSystemDict, ttsAccent, firstMatchOnly](const std::atomic<bool>& stop) {
         if (stop.load(std::memory_order_acquire)) return;
-        dictMgr_.loadFromPaths(paths, useSystemDict, ttsAccent);
+        dictMgr_.loadFromPaths(paths, useSystemDict, ttsAccent, firstMatchOnly);
         if (stop.load(std::memory_order_acquire)) return;
 
         UiEvent ev;

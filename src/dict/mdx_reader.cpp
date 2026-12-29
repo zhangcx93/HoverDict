@@ -1,5 +1,6 @@
 #include "dict/mdx_reader.h"
 #include "dict/dict_codec.h"
+#include "dict/dict_html_parser.h"
 #include "dict/hdict_reader.h"
 #include "common/fs_utils.h"
 #include "common/log.h"
@@ -151,9 +152,10 @@ void MdxReader::close() {
     cache_.clear();
 }
 
-bool MdxReader::open(const std::wstring& mdxPath) {
+bool MdxReader::open(const std::wstring& mdxPath, const std::string& accent) {
     close();
     path_ = mdxPath;
+    accent_ = accent.empty() ? "us" : accent;
 
     std::ifstream f(fsPathFromWide(mdxPath), std::ios::binary);
     if (!f.is_open()) return false;
@@ -396,23 +398,24 @@ bool MdxReader::lookupInternal(const std::string& lowerKey, DictEntry& outEntry,
         }
     }
 
-    std::string plain = stripDictHtml(raw, true);
-    if (plain.empty()) return false;
-
-    // Keep popup concise even for huge encyclopedic MDX HTML entries
-    if (plain.size() > 1200) {
-        size_t cut = plain.find('\n', 900);
-        if (cut == std::string::npos || cut > 1200) cut = 1100;
-        plain = plain.substr(0, cut) + "...";
+    if (!parseRichDictHtml(lowerKey, it->headword, title_, raw, accent_, outEntry)) {
+        return false;
     }
 
-    outEntry = DictEntry{};
-    outEntry.found = true;
-    outEntry.headword = it->headword;
-    outEntry.source = title_;
-    outEntry.senses = parseEcdictSenses(plain, "");
-    if (outEntry.senses.empty()) {
-        outEntry.rawFallback = plain;
+    // Resolve pure single-lemma inflection cards (e.g. "went" -> entry://go) directly inside the MDX
+    // while preserving the queried inflected headword + clickable lemma chip.
+    if (outEntry.senses.empty() && !outEntry.lemma.empty()) {
+        std::string lemmaLow = toLowerUtf8(outEntry.lemma, hasTurkishSpecificChars(outEntry.lemma));
+        if (!lemmaLow.empty() && lemmaLow != lowerKey) {
+            DictEntry baseEntry;
+            if (lookupInternal(lemmaLow, baseEntry, depth + 1) && !baseEntry.senses.empty()) {
+                std::string inflectedHw = outEntry.headword;
+                std::string resolvedLemma = baseEntry.headword.empty() ? outEntry.lemma : baseEntry.headword;
+                outEntry = std::move(baseEntry);
+                outEntry.headword = std::move(inflectedHw);
+                outEntry.lemma = std::move(resolvedLemma);
+            }
+        }
     }
     return true;
 }

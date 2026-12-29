@@ -8,6 +8,7 @@
 #include "dict/phonetic_utils.h"
 #include "input/touchpad_gesture.h"
 #include "platform/platform.h"
+#include "ui/dict_sense_match.h"
 #include "ui/dict_view_model.h"
 #include "ui/layout.h"
 #include "ui/speaker_controller.h"
@@ -155,18 +156,55 @@ struct MainAlignRange {
     std::string trSpeakText;
 };
 
-NSImage* makePosPillImage(const std::string& pos, bool dark) {
+NSImage* makeSenseNumBadgeImage(const std::string& num, bool active, float alphaMul,
+                                const ui::ThemePalette& pal) {
+    NSFont* font = macui::uiFont(10.5, active ? NSFontWeightBold : NSFontWeightSemibold);
+    NSString* nsNum = macui::nsFromUtf8(num);
+    NSSize textSz = [nsNum sizeWithAttributes:@{ NSFontAttributeName : font }];
+    constexpr CGFloat kBox = 16.5;
+    return [NSImage imageWithSize:NSMakeSize(kBox, kBox) flipped:YES drawingHandler:^BOOL(NSRect dst) {
+        CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
+        if (active) {
+            CGRect r = CGRectInset(NSRectToCGRect(dst), 0.5, 0.5);
+            macui::fillRoundedRect(ctx, r, 4.5, pal.accentSoft.withAlpha(std::min(1.0f, pal.accentSoft.a * 1.25f)));
+            macui::strokeRoundedRect(ctx, r, 4.5, 0.85, pal.senseMatchBar.withAlpha(0.55f));
+        }
+        NSColor* fg = active
+            ? macui::toNsColor(pal.accentText)
+            : [macui::toNsColor(pal.textMuted) colorWithAlphaComponent:(pal.textMuted.a * alphaMul)];
+        CGFloat tx = (dst.size.width - textSz.width) * 0.5;
+        CGFloat ty = (dst.size.height - textSz.height) * 0.5 - 0.2;
+        [nsNum drawAtPoint:NSMakePoint(tx, ty) withAttributes:@{
+            NSFontAttributeName : font,
+            NSForegroundColorAttributeName : fg,
+        }];
+        return YES;
+    }];
+}
+
+struct MacDictDecorations {
+    NSRange matchedCharRange = NSMakeRange(0, 0);
+    CGFloat matchedDotCenterX = 0.0;
+    NSRange appendixRuleAnchorRange = NSMakeRange(0, 0);
+    struct ExampleBar { NSRange range; CGFloat barX = 0.0; bool active = false; float alpha = 1.0f; };
+    std::vector<ExampleBar> exampleBars;
+};
+
+NSImage* makePosPillImage(const std::string& pos, bool dark, bool activeRing = false,
+                          const ui::ThemePalette* pal = nullptr) {
     NSFont* font = macui::uiFont(10.5, NSFontWeightSemibold);
     NSString* nsPos = macui::nsFromUtf8(pos);
     NSSize textSz = [nsPos sizeWithAttributes:@{ NSFontAttributeName : font }];
     CGFloat w = std::clamp<CGFloat>(std::ceil(textSz.width) + 12.0, 24.0, 58.0);
     CGFloat h = 18.0;
     macui::MacPosStyle st = macui::posBadgeStyle(pos, dark);
+    const ui::RgbaColor ringCol = (activeRing && pal) ? pal->senseMatchBar : st.border;
+    const CGFloat ringW = (activeRing && pal) ? 1.15 : 0.75;
     return [NSImage imageWithSize:NSMakeSize(w, h) flipped:YES drawingHandler:^BOOL(NSRect dst) {
         CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
-        CGRect r = CGRectInset(NSRectToCGRect(dst), 0.5, 0.5);
+        CGRect r = CGRectInset(NSRectToCGRect(dst), 0.6, 0.6);
         macui::fillRoundedRect(ctx, r, ui::kRadiusPill, st.bg);
-        macui::strokeRoundedRect(ctx, r, ui::kRadiusPill, 0.75, st.border);
+        macui::strokeRoundedRect(ctx, r, ui::kRadiusPill, ringW, ringCol);
         NSDictionary* attrs = @{
             NSFontAttributeName : font,
             NSForegroundColorAttributeName : macui::toNsColor(st.fg),
@@ -212,8 +250,76 @@ std::string extractTokenAroundIndex(NSString* ns, int charIdx) {
 @end
 
 @interface HoverDictAutoHeightTextView : NSTextView
+- (void)setDictDecorations:(const hoverdict::MacDictDecorations&)dec;
 @end
-@implementation HoverDictAutoHeightTextView
+@implementation HoverDictAutoHeightTextView {
+    hoverdict::MacDictDecorations _dec;
+}
+- (void)setDictDecorations:(const hoverdict::MacDictDecorations&)dec {
+    _dec = dec;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawViewBackgroundInRect:(NSRect)rect {
+    [super drawViewBackgroundInRect:rect];
+    NSTextStorage* ts = self.textStorage;
+    NSLayoutManager* lm = self.layoutManager;
+    NSTextContainer* tc = self.textContainer;
+    if (!ts || !lm || !tc) return;
+    CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
+    if (!ctx) return;
+
+    const BOOL dark = hoverdict::macui::isDarkAppearance(self.effectiveAppearance);
+    const auto pal = hoverdict::ui::getThemePalette(dark);
+    const CGFloat ox = self.textContainerOrigin.x;
+    const CGFloat oy = self.textContainerOrigin.y;
+
+    if (_dec.appendixRuleAnchorRange.length > 0 && NSMaxRange(_dec.appendixRuleAnchorRange) <= ts.length) {
+        NSRange gr = [lm glyphRangeForCharacterRange:_dec.appendixRuleAnchorRange actualCharacterRange:nullptr];
+        if (gr.length > 0) {
+            NSRect br = [lm boundingRectForGlyphRange:gr inTextContainer:tc];
+            const CGFloat ry = std::round((oy + br.origin.y - 5.0) * 2.0) * 0.5;
+            CGContextSetRGBStrokeColor(ctx, pal.divider.r, pal.divider.g, pal.divider.b, pal.divider.a);
+            CGContextSetLineWidth(ctx, 0.75);
+            CGContextMoveToPoint(ctx, ox, ry);
+            CGContextAddLineToPoint(ctx, ox + tc.size.width, ry);
+            CGContextStrokePath(ctx);
+        }
+    }
+
+    for (const auto& eb : _dec.exampleBars) {
+        if (eb.range.length == 0 || NSMaxRange(eb.range) > ts.length) continue;
+        NSRange gr = [lm glyphRangeForCharacterRange:eb.range actualCharacterRange:nullptr];
+        if (gr.length == 0) continue;
+        NSRect br = [lm boundingRectForGlyphRange:gr inTextContainer:tc];
+        const CGFloat bt = oy + br.origin.y + 2.0;
+        const CGFloat bh = std::max<CGFloat>(8.0, br.size.height - 4.0);
+        hoverdict::ui::RgbaColor col = eb.active
+            ? pal.senseMatchBar.withAlpha(0.72f)
+            : (dark ? hoverdict::ui::RgbaColor(0.62f, 0.70f, 0.82f, 0.28f * eb.alpha)
+                    : hoverdict::ui::RgbaColor(0.35f, 0.44f, 0.56f, 0.24f * eb.alpha));
+        hoverdict::macui::fillRoundedRect(ctx, CGRectMake(ox + eb.barX, bt, 1.6, bh), 0.8, col);
+    }
+
+    if (_dec.matchedCharRange.length > 0 && _dec.matchedDotCenterX > 0.0 &&
+        NSMaxRange(_dec.matchedCharRange) <= ts.length) {
+        NSRange gr = [lm glyphRangeForCharacterRange:_dec.matchedCharRange actualCharacterRange:nullptr];
+        if (gr.length > 0) {
+            __block BOOL gotFirstLine = NO;
+            __block CGFloat firstMidY = 0.0;
+            [lm enumerateLineFragmentsForGlyphRange:gr usingBlock:^(NSRect, NSRect usedRect, NSTextContainer*, NSRange, BOOL* stop) {
+                firstMidY = NSMidY(usedRect);
+                gotFirstLine = YES;
+                *stop = YES;
+            }];
+            if (gotFirstLine) {
+                const CGFloat cx = ox + _dec.matchedDotCenterX;
+                const CGFloat cy = oy + firstMidY;
+                CGContextSetRGBFillColor(ctx, pal.senseMatchBar.r, pal.senseMatchBar.g, pal.senseMatchBar.b, pal.senseMatchBar.a);
+                CGContextFillEllipseInRect(ctx, CGRectMake(cx - 2.2, cy - 2.2, 4.4, 4.4));
+            }
+        }
+    }
+}
 - (NSSize)intrinsicContentSize {
     NSTextContainer* tc = self.textContainer;
     NSLayoutManager* lm = self.layoutManager;
@@ -1719,46 +1825,195 @@ struct MacMainWindow::Impl {
 
     NSAttributedString* buildDictBlockAttributedString(const ui::DictViewBlock& vb,
                                                        bool dark,
-                                                       const ui::ThemePalette& pal) {
+                                                       const ui::ThemePalette& pal,
+                                                       MacDictDecorations* outDec = nullptr) {
+        if (outDec) *outDec = MacDictDecorations{};
         NSMutableAttributedString* doc = [[NSMutableAttributedString alloc] init];
         NSColor* priCol = macui::toNsColor(pal.textPrimary);
         NSColor* secCol = macui::toNsColor(pal.textSecondary);
         NSColor* mutedCol = macui::toNsColor(pal.textMuted);
 
-        auto makeParaStyle = [](CGFloat spaceBefore, CGFloat spaceAfter, CGFloat firstIndent, CGFloat headIndent, CGFloat lineSpacing) {
+        NSFont* posMeasureFont = macui::uiFont(10.5, NSFontWeightSemibold);
+        CGFloat maxPillW = 0.0;
+        CGFloat firstPillW = 24.0;
+        bool sawFirstPill = false;
+        for (const auto& ln : vb.lines) {
+            if (ln.pos.empty()) continue;
+            NSSize textSz = [macui::nsFromUtf8(ln.pos) sizeWithAttributes:@{ NSFontAttributeName : posMeasureFont }];
+            const CGFloat pw = std::clamp<CGFloat>(std::ceil(textSz.width) + 12.0, 24.0, 58.0);
+            maxPillW = std::max(maxPillW, pw);
+            if (!sawFirstPill) { firstPillW = pw; sawFirstPill = true; }
+        }
+        const CGFloat numColX = (maxPillW > 0.0) ? (maxPillW + 8.0) : 0.0;
+        const CGFloat textColX = numColX + (vb.hasSenseNumbers ? 22.0 : 0.0);
+
+        auto makeParaStyle = [&](CGFloat spaceBefore, CGFloat spaceAfter, CGFloat firstIndent,
+                                 CGFloat headIndent, CGFloat lineSpacing,
+                                 CGFloat tab1 = 0.0, CGFloat tab2 = 0.0) {
             NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
             ps.paragraphSpacingBefore = spaceBefore;
             ps.paragraphSpacing = spaceAfter;
             ps.firstLineHeadIndent = firstIndent;
             ps.headIndent = headIndent;
             ps.lineSpacing = lineSpacing;
+            NSMutableArray<NSTextTab*>* tabs = [NSMutableArray array];
+            if (tab1 > 0.0) [tabs addObject:[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:tab1 options:@{}]];
+            if (tab2 > tab1) [tabs addObject:[[NSTextTab alloc] initWithTextAlignment:NSTextAlignmentLeft location:tab2 options:@{}]];
+            if (tabs.count > 0) ps.tabStops = tabs;
             return ps;
         };
 
+        const bool hasMatch = (vb.matchedLineIdx >= 0 && static_cast<size_t>(vb.matchedLineIdx) < vb.lines.size());
+        const CGFloat dimAlpha = dark ? 0.74 : 0.76;
+        int owningPosRowIdx = -1;
+        if (hasMatch) {
+            for (int k = vb.matchedLineIdx; k >= 0; --k) {
+                if (vb.lines[static_cast<size_t>(k)].kind == ui::DictLineKind::AppendixHeading) break;
+                if (!vb.lines[static_cast<size_t>(k)].pos.empty()) { owningPosRowIdx = k; break; }
+            }
+        }
+        auto isChildKind = [](ui::DictLineKind k) {
+            return k == ui::DictLineKind::Example || k == ui::DictLineKind::SubSense;
+        };
+        auto isInMatchedGroup = [&](size_t idx) -> bool {
+            if (!hasMatch) return true;
+            const size_t m = static_cast<size_t>(vb.matchedLineIdx);
+            if (idx == m) return true;
+            if (idx < m) return false;
+            for (size_t k = m + 1; k <= idx; ++k) {
+                if (!isChildKind(vb.lines[k].kind)) return false;
+            }
+            return true;
+        };
+
+        NSFont* defRegFont = macui::uiFont(14.0, NSFontWeightRegular);
+        NSFont* defMedFont = macui::uiFont(14.0, NSFontWeightMedium);
+        NSFont* secDefFont = macui::uiFont(12.6, NSFontWeightRegular);
+        NSFont* metaTagFont = macui::uiFont(11.2, NSFontWeightRegular);
+        NSFont* appHdrFont = macui::uiFont(10.5, NSFontWeightSemibold);
+        NSFont* exItalicFont = [[NSFontManager sharedFontManager] convertFont:macui::uiFont(12.6, NSFontWeightRegular)
+                                                                  toHaveTrait:NSItalicFontMask];
+        if (!exItalicFont) exItalicFont = secDefFont;
+        NSFont* exTransFont = macui::uiFont(12.0, NSFontWeightRegular);
+
+        bool inAppendixSection = false;
         for (size_t li = 0; li < vb.lines.size(); ++li) {
             const auto& ln = vb.lines[li];
             const bool isLast = (li + 1 == vb.lines.size());
+            const bool nextIsChild = !isLast && isChildKind(vb.lines[li + 1].kind);
             const std::string nl = isLast ? "" : "\n";
+            const NSUInteger lineStart = doc.length;
+            const bool isExactMatch = (hasMatch && static_cast<int>(li) == vb.matchedLineIdx);
+            const bool inGroup = hasMatch && isInMatchedGroup(li);
+            const bool inFocus = !hasMatch || inGroup;
+            const auto applyDim = [&](NSColor* c) -> NSColor* {
+                return inFocus ? c : [c colorWithAlphaComponent:(c.alphaComponent * dimAlpha)];
+            };
 
             if (ln.kind == ui::DictLineKind::AppendixHeading) {
-                NSParagraphStyle* ps = makeParaStyle(li > 0 ? 10.0 : 2.0, 3.0, 0.0, 0.0, 2.0);
+                const bool firstAppendix = !inAppendixSection && li > 0;
+                inAppendixSection = true;
+                NSParagraphStyle* ps = makeParaStyle(firstAppendix ? 11.0 : (li > 0 ? 7.0 : 2.0), 3.0, 0.0, 0.0, 2.0);
+                NSUInteger hdrStart = doc.length;
                 [doc appendAttributedString:[[NSAttributedString alloc]
                     initWithString:macui::nsFromUtf8(ln.text + nl)
-                        attributes:@{ NSFontAttributeName : macui::uiFont(10.5, NSFontWeightSemibold),
-                                      NSForegroundColorAttributeName : mutedCol,
+                        attributes:@{ NSFontAttributeName : appHdrFont,
+                                      NSForegroundColorAttributeName : applyDim(mutedCol),
                                       NSParagraphStyleAttributeName : ps }]];
+                if (firstAppendix && outDec && doc.length > hdrStart) {
+                    outDec->appendixRuleAnchorRange = NSMakeRange(hdrStart, std::max<NSUInteger>(1, doc.length - hdrStart - (nl.empty() ? 0 : 1)));
+                }
+                continue;
+            }
+            if (!ln.pos.empty()) inAppendixSection = false;
+
+            const bool useCols = (!inAppendixSection && ln.kind != ui::DictLineKind::MetaNote);
+            const CGFloat baseTextX = useCols ? textColX : 0.0;
+
+            if (ln.kind == ui::DictLineKind::Example) {
+                const CGFloat exTextX = baseTextX + 9.5;
+                NSParagraphStyle* ps = makeParaStyle(0.0, isLast ? 0.0 : (nextIsChild ? 3.5 : 5.5),
+                                                     exTextX, exTextX, 2.4);
+                [doc appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:macui::nsFromUtf8(ln.text)
+                        attributes:@{ NSFontAttributeName : exItalicFont,
+                                      NSForegroundColorAttributeName : applyDim(secCol),
+                                      NSParagraphStyleAttributeName : ps }]];
+                if (!ln.secondaryText.empty()) {
+                    [doc appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:macui::nsFromUtf8("  " + ln.secondaryText)
+                            attributes:@{ NSFontAttributeName : exTransFont,
+                                          NSForegroundColorAttributeName : applyDim(mutedCol),
+                                          NSParagraphStyleAttributeName : ps }]];
+                }
+                if (outDec && doc.length > lineStart) {
+                    outDec->exampleBars.push_back({ NSMakeRange(lineStart, doc.length - lineStart),
+                                                    baseTextX + 1.0, inGroup, static_cast<float>(inFocus ? 1.0 : dimAlpha) });
+                }
+                if (!nl.empty()) {
+                    [doc appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:@"\n"
+                            attributes:@{ NSFontAttributeName : exTransFont,
+                                          NSForegroundColorAttributeName : applyDim(mutedCol),
+                                          NSParagraphStyleAttributeName : ps }]];
+                }
                 continue;
             }
 
-            const bool isIndented = (ln.kind == ui::DictLineKind::Example || ln.kind == ui::DictLineKind::SubSense);
-            const CGFloat spaceBefore = (!ln.pos.empty() && li > 0) ? 7.0 : 0.0;
-            const CGFloat spaceAfter = isLast ? 0.0 : (isIndented ? 3.0 : 4.5);
-            const CGFloat fIndent = isIndented ? 12.0 : 0.0;
-            const CGFloat hIndent = isIndented ? 22.0 : (!ln.pos.empty() ? 10.0 : 0.0);
-            NSParagraphStyle* ps = makeParaStyle(spaceBefore, spaceAfter, fIndent, hIndent, isIndented ? 2.6 : 3.4);
+            if (ln.kind == ui::DictLineKind::SubSense) {
+                const CGFloat subX = inAppendixSection ? 0.0 : (baseTextX + 1.0);
+                NSParagraphStyle* ps = makeParaStyle(0.0, isLast ? 0.0 : (inAppendixSection ? 3.5 : (nextIsChild ? 3.5 : 5.5)),
+                                                     subX, subX, 2.6);
+                if (!ln.metaTag.empty()) {
+                    [doc appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:macui::nsFromUtf8(ln.metaTag + "  ")
+                            attributes:@{ NSFontAttributeName : appHdrFont,
+                                          NSForegroundColorAttributeName : applyDim(mutedCol),
+                                          NSParagraphStyleAttributeName : ps }]];
+                }
+                NSFont* leadF = !ln.secondaryText.empty() ? macui::uiFont(12.8, NSFontWeightMedium) : secDefFont;
+                [doc appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:macui::nsFromUtf8(ln.text)
+                        attributes:@{ NSFontAttributeName : leadF,
+                                      NSForegroundColorAttributeName : applyDim(secCol),
+                                      NSParagraphStyleAttributeName : ps }]];
+                if (!ln.secondaryText.empty()) {
+                    [doc appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:macui::nsFromUtf8("  " + ln.secondaryText)
+                            attributes:@{ NSFontAttributeName : exTransFont,
+                                          NSForegroundColorAttributeName : applyDim(mutedCol),
+                                          NSParagraphStyleAttributeName : ps }]];
+                }
+                if (!nl.empty()) {
+                    [doc appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:@"\n"
+                            attributes:@{ NSFontAttributeName : secDefFont,
+                                          NSForegroundColorAttributeName : applyDim(secCol),
+                                          NSParagraphStyleAttributeName : ps }]];
+                }
+                continue;
+            }
 
-            if (!ln.pos.empty()) {
-                NSImage* pillImg = makePosPillImage(ln.pos, dark);
+            // Definition or MetaNote:
+            const bool hasPill = !ln.pos.empty();
+            const bool hasNum  = useCols && !ln.senseNum.empty();
+            const CGFloat spaceBefore = (hasPill && li > 0) ? 7.0 : 0.0;
+            const CGFloat spaceAfterPrim = !ln.secondaryText.empty() ? 1.5 : (isLast ? 0.0 : (nextIsChild ? 3.2 : 5.5));
+            const CGFloat firstIndent = hasPill ? 0.0 : (hasNum ? numColX : baseTextX);
+            const CGFloat t1 = (hasPill && hasNum) ? numColX : ((hasPill || hasNum) ? baseTextX : 0.0);
+            const CGFloat t2 = (hasPill && hasNum) ? baseTextX : 0.0;
+            NSParagraphStyle* ps = makeParaStyle(spaceBefore, spaceAfterPrim, firstIndent, baseTextX, 3.0, t1, t2);
+
+            if (hasPill) {
+                NSImage* pillImg = makePosPillImage(ln.pos, dark, isExactMatch && !hasNum, &pal);
+                const bool keepPosBright = inFocus || (static_cast<int>(li) == owningPosRowIdx);
+                if (!keepPosBright && pillImg) {
+                    NSSize sz = pillImg.size;
+                    pillImg = [NSImage imageWithSize:sz flipped:YES drawingHandler:^BOOL(NSRect dst) {
+                        [pillImg drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:dimAlpha];
+                        return YES;
+                    }];
+                }
                 NSTextAttachment* att = [[NSTextAttachment alloc] init];
                 att.image = pillImg;
                 att.bounds = NSMakeRect(0, -3.8, pillImg.size.width, pillImg.size.height);
@@ -1766,20 +2021,78 @@ struct MacMainWindow::Impl {
                 [pillStr addAttribute:NSParagraphStyleAttributeName value:ps range:NSMakeRange(0, pillStr.length)];
                 [doc appendAttributedString:pillStr];
                 [doc appendAttributedString:[[NSAttributedString alloc]
-                    initWithString:@"  "
-                        attributes:@{ NSFontAttributeName : macui::uiFont(13.0, NSFontWeightRegular),
+                    initWithString:(t1 > 0.0 ? @"\t" : @"  ")
+                        attributes:@{ NSFontAttributeName : defRegFont,
                                       NSParagraphStyleAttributeName : ps }]];
             }
 
-            NSFont* lf = (isIndented || ln.kind == ui::DictLineKind::MetaNote)
-                ? macui::uiFont(13.0, NSFontWeightRegular)
-                : macui::uiFont(14.0, NSFontWeightRegular);
-            NSColor* lc = (ln.kind == ui::DictLineKind::MetaNote) ? mutedCol : (isIndented ? secCol : priCol);
+            if (hasNum) {
+                NSImage* numImg = makeSenseNumBadgeImage(ln.senseNum, isExactMatch, static_cast<float>(inFocus ? 1.0 : dimAlpha), pal);
+                NSTextAttachment* natt = [[NSTextAttachment alloc] init];
+                natt.image = numImg;
+                natt.bounds = NSMakeRect(0, -3.2, numImg.size.width, numImg.size.height);
+                NSMutableAttributedString* numStr = [[NSAttributedString attributedStringWithAttachment:natt] mutableCopy];
+                [numStr addAttribute:NSParagraphStyleAttributeName value:ps range:NSMakeRange(0, numStr.length)];
+                [doc appendAttributedString:numStr];
+                [doc appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:@"\t"
+                        attributes:@{ NSFontAttributeName : defRegFont,
+                                      NSParagraphStyleAttributeName : ps }]];
+            }
+
+            NSFont* headF = (ln.kind == ui::DictLineKind::MetaNote) ? secDefFont : (!ln.secondaryText.empty() ? defMedFont : defRegFont);
+            NSColor* headC = applyDim((ln.kind == ui::DictLineKind::MetaNote) ? mutedCol : priCol);
             [doc appendAttributedString:[[NSAttributedString alloc]
-                initWithString:macui::nsFromUtf8(ln.text + nl)
-                    attributes:@{ NSFontAttributeName : lf,
-                                  NSForegroundColorAttributeName : lc,
+                initWithString:macui::nsFromUtf8(ln.text)
+                    attributes:@{ NSFontAttributeName : headF,
+                                  NSForegroundColorAttributeName : headC,
                                   NSParagraphStyleAttributeName : ps }]];
+            if (!ln.metaTag.empty()) {
+                [doc appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:macui::nsFromUtf8("  " + ln.metaTag)
+                        attributes:@{ NSFontAttributeName : metaTagFont,
+                                      NSForegroundColorAttributeName : applyDim(mutedCol),
+                                      NSParagraphStyleAttributeName : ps }]];
+            }
+
+            if (!ln.secondaryText.empty()) {
+                NSParagraphStyle* psSec = makeParaStyle(0.0, isLast ? 0.0 : (nextIsChild ? 3.2 : 5.5),
+                                                        baseTextX, baseTextX, 2.4);
+                [doc appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:@"\n"
+                        attributes:@{ NSFontAttributeName : headF,
+                                      NSForegroundColorAttributeName : headC,
+                                      NSParagraphStyleAttributeName : ps }]];
+                [doc appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:macui::nsFromUtf8(ln.secondaryText)
+                        attributes:@{ NSFontAttributeName : secDefFont,
+                                      NSForegroundColorAttributeName : applyDim(secCol),
+                                      NSParagraphStyleAttributeName : psSec }]];
+                if (isExactMatch && outDec && doc.length > lineStart) {
+                    outDec->matchedCharRange = NSMakeRange(lineStart, doc.length - lineStart);
+                    if (!hasPill && !hasNum && maxPillW > 0.0) outDec->matchedDotCenterX = firstPillW * 0.5;
+                }
+                if (!nl.empty()) {
+                    [doc appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:@"\n"
+                            attributes:@{ NSFontAttributeName : secDefFont,
+                                          NSForegroundColorAttributeName : applyDim(secCol),
+                                          NSParagraphStyleAttributeName : psSec }]];
+                }
+                continue;
+            }
+
+            if (isExactMatch && outDec && doc.length > lineStart) {
+                outDec->matchedCharRange = NSMakeRange(lineStart, doc.length - lineStart);
+                if (!hasPill && !hasNum && maxPillW > 0.0) outDec->matchedDotCenterX = firstPillW * 0.5;
+            }
+            if (!nl.empty()) {
+                [doc appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:@"\n"
+                        attributes:@{ NSFontAttributeName : headF,
+                                      NSForegroundColorAttributeName : headC,
+                                      NSParagraphStyleAttributeName : ps }]];
+            }
         }
         return doc;
     }
@@ -1878,6 +2191,15 @@ struct MacMainWindow::Impl {
         if (!displayIsSentence) {
             ui::DictCardModel model = ui::buildDictCardModel(
                 currentDict, cfg.targetLanguage, lang, {}, ui::DictCollapsePolicy::FullExpand);
+            const AiExplainResult* matchAi = (hasAi && currentAi.ok) ? &currentAi : nullptr;
+            if (!matchAi) {
+                for (const auto& ce : currentContexts) {
+                    if (ce.hasAi && ce.ai.ok) { matchAi = &ce.ai; break; }
+                }
+            }
+            if (matchAi) {
+                ui::applyAiSenseMatchesToCardModel(model, currentDict, *matchAi, cfg.targetLanguage);
+            }
             std::string hw = !model.headword.empty() ? model.headword : currentQuery;
             const bool hasPhonetic = !model.phonetic.empty();
 
@@ -2021,12 +2343,18 @@ struct MacMainWindow::Impl {
             if (!model.blocks.empty()) {
                 for (size_t bi = 0; bi < model.blocks.size(); ++bi) {
                     const auto& vb = model.blocks[bi];
-                    NSAttributedString* attr = buildDictBlockAttributedString(vb, dark, pal);
+                    MacDictDecorations dec;
+                    NSAttributedString* attr = buildDictBlockAttributedString(vb, dark, pal, &dec);
                     HoverDictAutoHeightTextView* tv = [[HoverDictAutoHeightTextView alloc] initWithFrame:NSMakeRect(0, 0, 640, 40)];
                     tv.editable = NO;
                     tv.selectable = YES;
                     tv.richText = YES;
-                    tv.drawsBackground = NO;
+                    [tv setDictDecorations:dec];
+                    const bool needBgDraw = !dec.exampleBars.empty() || dec.appendixRuleAnchorRange.length > 0 ||
+                                            (dec.matchedCharRange.length > 0 && dec.matchedDotCenterX > 0.0);
+                    tv.drawsBackground = needBgDraw ? YES : NO;
+                    tv.backgroundColor = [NSColor clearColor];
+                    tv.clipsToBounds = NO;
                     tv.textContainerInset = NSZeroSize;
                     tv.textContainer.lineFragmentPadding = 0.0;
                     tv.verticallyResizable = NO;

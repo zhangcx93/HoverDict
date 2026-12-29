@@ -150,7 +150,7 @@ private:
     };
 
     struct DictLayout {
-        RectF card{}, sec1{}, box{}, downloadCard{}, sec2{}, desc2{}, dlArea{};
+        RectF card{}, sec1{}, matchModeRow{}, box{};
     };
 
     struct AboutLayout {
@@ -316,6 +316,7 @@ private:
     bool autoRead_ = false, autoDismiss_ = true;
     std::vector<DictItem> dicts_;
     int selectedDictIdx_ = -1;
+    int dictMatchModeIdx_ = 1; // 0 = "first", 1 = "all"
 
     std::wstring footerNotice_;
     int footerNoticeKind_ = 0;

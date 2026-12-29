@@ -17,7 +17,7 @@ public:
     MdxReader() = default;
     ~MdxReader() override { close(); }
 
-    bool open(const std::wstring& mdxPath);
+    bool open(const std::wstring& mdxPath, const std::string& accent = "us");
     void close();
     const std::string& name() const override { return title_; }
     size_t entryCount() const override { return entries_.size(); }
@@ -48,6 +48,7 @@ private:
     std::wstring path_;
     platform::MappedFile file_;
     std::string title_ = "MDict";
+    std::string accent_ = "us";
     bool isV2_ = true;
     bool isUtf16_ = false;
     int encrypted_ = 0;

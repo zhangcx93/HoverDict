@@ -5,6 +5,7 @@
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
+#include "ui/dict_sense_match.h"
 #include "ui/dict_view_model.h"
 #include "ui/layout.h"
 #include "ui/popup_layout.h"
@@ -97,15 +98,17 @@ struct TextBoxLayout {
         size = NSMakeSize(std::ceil(used.size.width), std::ceil(used.size.height));
     }
 
-    void buildAttributed(NSAttributedString* attr, CGFloat maxWidth) {
+    void buildAttributed(NSAttributedString* attr, CGFloat maxWidth, bool singleLineTruncate = false) {
         clear();
         if (!attr || attr.length == 0) return;
         nsText = [attr.string copy];
         utf8Text = macui::utf8FromNs(nsText);
         storage = [[NSTextStorage alloc] initWithAttributedString:attr];
         layoutManager = [[NSLayoutManager alloc] init];
-        container = [[NSTextContainer alloc] initWithContainerSize:NSMakeSize(std::max<CGFloat>(20.0, maxWidth), 100000.0)];
+        container = [[NSTextContainer alloc] initWithContainerSize:NSMakeSize(std::max<CGFloat>(20.0, maxWidth),
+                                                                              singleLineTruncate ? 28.0 : 100000.0)];
         container.lineFragmentPadding = 0.0;
+        if (singleLineTruncate) container.maximumNumberOfLines = 1;
         [layoutManager addTextContainer:container];
         [storage addLayoutManager:layoutManager];
         [layoutManager ensureLayoutForTextContainer:container];
@@ -207,9 +210,14 @@ struct TextBoxLayout {
 struct PopupLineLayout {
     ui::DictLineKind kind = ui::DictLineKind::Definition;
     std::string pos;
+    std::string senseNum;
+    bool drawTopRule = false;
+    bool hasExampleBar = false;
     CGFloat y = 0.0;
     CGFloat x = 0.0;
     CGFloat posX = 0.0;
+    CGFloat numX = 0.0;
+    CGFloat exBarX = 0.0;
     CGFloat pillW = 0.0;
     CGFloat rowH = 0.0;
     TextBoxLayout textLayout;
@@ -227,6 +235,17 @@ struct PopupDictBlockLayout {
     std::string toggleText;
     CGRect toggleBtnRect = CGRectZero;
     std::vector<PopupLineLayout> lines;
+
+    // Zero-layout-jump collapsed sense-reel & subtle active-sense highlight state:
+    bool useReel = false;
+    CGFloat reelViewportTop = 0.0;
+    CGFloat reelViewportBottom = 0.0;
+    CGFloat reelTotalH = 0.0;
+    CGFloat reelScrollY = 0.0;
+    CGFloat targetReelScrollY = 0.0;
+    int matchedLineIdx = -1;
+    int matchedReelIdx = -1;
+    std::vector<PopupLineLayout> reelLines; // 0-based y relative to reelViewportTop
 };
 
 struct ResolvedAlignmentRanges {
@@ -529,10 +548,11 @@ struct MacPopupPresenter::Impl {
         panel.hidesOnDeactivate = NO;
         panel.canHide = NO;
         panel.worksWhenModal = YES;
-        panel.level = NSPopUpMenuWindowLevel + 1;
+        panel.becomesKeyOnlyIfNeeded = YES;
+        panel.level = NSFloatingWindowLevel + 1;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                   NSWindowCollectionBehaviorTransient |
+                                   NSWindowCollectionBehaviorStationary |
                                    NSWindowCollectionBehaviorIgnoresCycle;
         panel.opaque = NO;
         panel.hasShadow = YES;
@@ -641,9 +661,82 @@ struct MacPopupPresenter::Impl {
         syncSubviewFrames(bounds.size.width, bounds.size.height, preserveScroll);
     }
 
+    bool isAnyReelAnimating() const {
+        for (const auto& bl : dictBlockLayouts) {
+            if (bl.useReel && std::fabs(bl.targetReelScrollY - bl.reelScrollY) > 0.15) return true;
+        }
+        return false;
+    }
+
+    bool advanceReelScroll(float dt) {
+        bool moving = false;
+        const CGFloat factor = static_cast<CGFloat>(1.0f - std::exp(-13.5f * dt));
+        for (auto& bl : dictBlockLayouts) {
+            if (!bl.useReel) continue;
+            if (std::fabs(bl.targetReelScrollY - bl.reelScrollY) > 0.15) {
+                bl.reelScrollY += (bl.targetReelScrollY - bl.reelScrollY) * factor;
+                if (std::fabs(bl.targetReelScrollY - bl.reelScrollY) <= 0.15) {
+                    bl.reelScrollY = bl.targetReelScrollY;
+                } else {
+                    moving = true;
+                }
+            } else {
+                bl.reelScrollY = bl.targetReelScrollY;
+            }
+        }
+        return moving;
+    }
+
+    void applySenseMatchesToBlockLayouts(const ui::DictCardModel& model, bool snapImmediate) {
+        for (auto& bl : dictBlockLayouts) {
+            bl.matchedLineIdx = -1;
+            bl.matchedReelIdx = -1;
+            bl.targetReelScrollY = 0.0;
+            for (const auto& vb : model.blocks) {
+                if (vb.blockIndex != bl.blockIndex) continue;
+                if (vb.matchedLineIdx >= 0 && static_cast<size_t>(vb.matchedLineIdx) < bl.lines.size()) {
+                    bl.matchedLineIdx = vb.matchedLineIdx;
+                }
+                if (bl.useReel && vb.matchedReelIdx >= 0 &&
+                    static_cast<size_t>(vb.matchedReelIdx) < bl.reelLines.size()) {
+                    bl.matchedReelIdx = vb.matchedReelIdx;
+                    const CGFloat vpH = std::max<CGFloat>(1.0, bl.reelViewportBottom - bl.reelViewportTop);
+                    const size_t mIdx = static_cast<size_t>(vb.matchedReelIdx);
+                    const auto& mr = bl.reelLines[mIdx];
+                    if (mr.y + mr.rowH <= vpH + 0.5) {
+                        bl.targetReelScrollY = 0.0;
+                    } else {
+                        size_t topIdx = mIdx;
+                        while (topIdx > 0) {
+                            const CGFloat spanH = (mr.y + mr.rowH) - bl.reelLines[topIdx - 1].y;
+                            if (spanH <= vpH + 1.0) --topIdx;
+                            else break;
+                        }
+                        bl.targetReelScrollY = bl.reelLines[topIdx].y;
+                    }
+                }
+                break;
+            }
+            if (snapImmediate) {
+                bl.reelScrollY = bl.targetReelScrollY;
+            }
+        }
+    }
+
+    void syncOfflineSenseMatches(bool snapImmediate = false) {
+        if (!hasOfflineContent || dictBlockLayouts.empty()) return;
+        ui::DictCardModel model = ui::buildDictCardModel(
+            dict, targetLang, uiLang, expandedBlocks, ui::DictCollapsePolicy::CompactPopup);
+        if (hasAi && ai.ok) {
+            ui::applyAiSenseMatchesToCardModel(model, dict, ai, targetLang);
+        }
+        applySenseMatchesToBlockLayouts(model, snapImmediate);
+    }
+
     void ensureAnimTimer() {
         const bool needTimer = visible && (heightAnimating || streamingHeightLerp || aiPending ||
-                                           aiRevealProgress < 0.999f || speaker.speaking || copiedToastActive);
+                                           aiRevealProgress < 0.999f || isAnyReelAnimating() ||
+                                           speaker.speaking || copiedToastActive);
         if (needTimer) {
             if (!animPacer.isRunning()) {
                 lastTickSec = CACurrentMediaTime();
@@ -687,6 +780,9 @@ struct MacPopupPresenter::Impl {
         if (aiRevealProgress < 1.0f) {
             float t = static_cast<float>((nowSec - aiRevealStartSec) / 0.220);
             aiRevealProgress = std::clamp(t, 0.0f, 1.0f);
+            bodyChanged = true;
+        }
+        if (advanceReelScroll(dt)) {
             bodyChanged = true;
         }
         if (streamingHeightLerp) {
@@ -820,6 +916,9 @@ struct MacPopupPresenter::Impl {
             dict, targetLang, uiLang, expandedBlocks, ui::DictCollapsePolicy::CompactPopup);
         if (expandedBlocks.size() < model.blocks.size()) {
             expandedBlocks.resize(model.blocks.size(), false);
+        }
+        if (hasAi && ai.ok) {
+            ui::applyAiSenseMatchesToCardModel(model, dict, ai, targetLang);
         }
 
         std::string hw = !model.headword.empty() ? model.headword : displayedHeadword();
@@ -964,71 +1063,238 @@ struct MacPopupPresenter::Impl {
             const CGFloat cardTop = by;
             by += cardPadY;
 
-            // Measure uniform POS pill width within this block for crisp inline alignment
+            // Measure uniform POS pill width within this block (including collapsed sense-reel rows)
             CGFloat blockPosW = 0.0;
             for (const auto& ln : vb.lines) {
                 if (!ln.pos.empty()) blockPosW = std::max<CGFloat>(blockPosW, measurePosPillW(ln.pos));
             }
+            for (const auto& ln : vb.reelLines) {
+                if (!ln.pos.empty()) blockPosW = std::max<CGFloat>(blockPosW, measurePosPillW(ln.pos));
+            }
 
             const std::string metaCaption = ui::formatDictBlockMeta(vb);
-            // If block is NOT expandable, append the source name INLINE right at the end of its last line
-            // so the dictionary name takes ZERO dedicated vertical lines!
             const bool inlineSourceOnLastLine = !vb.canExpand && !metaCaption.empty();
+            const bool singleLineCollapsed = vb.canExpand && !vb.expanded;
+            constexpr CGFloat kSenseNumColW = 16.5;
+            constexpr CGFloat kSenseNumGap  = 5.5;
+            const CGFloat numColW = vb.hasSenseNumbers ? kSenseNumColW : 0.0;
+            const CGFloat defBaseX = innerLeft + ((blockPosW > 0.0) ? (blockPosW + kPosGap) : 0.0);
+            const CGFloat textColX = defBaseX + ((numColW > 0.0) ? (numColW + kSenseNumGap) : 0.0);
+            bool inAppendix = false;
+
+            NSFont* defMedFont = macui::uiFont(kFontDef, NSFontWeightMedium);
+            NSFont* secDefFont = macui::uiFont(kFontSub + 0.3, NSFontWeightRegular);
+            NSFont* exItalicFont = [[NSFontManager sharedFontManager] convertFont:macui::uiFont(kFontSub, NSFontWeightRegular)
+                                                                      toHaveTrait:NSItalicFontMask];
+            if (!exItalicFont) exItalicFont = subFont;
+            NSFont* exTransFont = macui::uiFont(kFontSub - 0.3, NSFontWeightRegular);
+
+            auto buildCollapsedAttrRow = [&](const ui::DictViewLine& ln, CGFloat rowY, PopupLineLayout& outPl) {
+                outPl.kind = ln.kind;
+                outPl.pos = ln.pos;
+                outPl.senseNum = ln.senseNum;
+                outPl.y = rowY;
+                outPl.posX = innerLeft;
+                outPl.numX = defBaseX;
+                outPl.pillW = blockPosW;
+                outPl.x = textColX;
+                const CGFloat availW = std::max<CGFloat>(90.0, (innerLeft + innerW) - outPl.x);
+
+                NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+                ps.lineBreakMode = NSLineBreakByTruncatingTail;
+                NSMutableAttributedString* attr = [[NSMutableAttributedString alloc] init];
+                NSFont* headF = !ln.secondaryText.empty() ? defMedFont : defFont;
+                [attr appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:macui::nsFromUtf8(ln.text)
+                        attributes:@{ NSFontAttributeName : headF,
+                                      NSForegroundColorAttributeName : defCol,
+                                      NSParagraphStyleAttributeName : ps }]];
+                if (!ln.secondaryText.empty()) {
+                    [attr appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:macui::nsFromUtf8("   " + ln.secondaryText)
+                            attributes:@{ NSFontAttributeName : secDefFont,
+                                          NSForegroundColorAttributeName : mutedCol,
+                                          NSParagraphStyleAttributeName : ps }]];
+                }
+                outPl.textLayout.buildAttributed(attr, availW, /*singleLineTruncate=*/true);
+                outPl.rowH = kPosPillH + 1.5;
+            };
+
+            auto isChildKind = [](ui::DictLineKind k) {
+                return k == ui::DictLineKind::Example || k == ui::DictLineKind::SubSense;
+            };
 
             for (size_t li = 0; li < vb.lines.size(); ++li) {
                 const auto& ln = vb.lines[li];
                 const bool isLastLine = (li + 1 == vb.lines.size());
+                const bool nextIsChild = !isLastLine && isChildKind(vb.lines[li + 1].kind);
                 PopupLineLayout pl;
                 pl.kind = ln.kind;
                 pl.pos = ln.pos;
+                pl.senseNum = ln.senseNum;
+                pl.posX = innerLeft;
+                pl.numX = defBaseX;
+                pl.pillW = blockPosW;
 
                 if (ln.kind == ui::DictLineKind::AppendixHeading) {
-                    if (li > 0) by += 4.0;
+                    if (!inAppendix && li > 0) {
+                        by += 4.5;
+                        pl.drawTopRule = true;
+                        by += 5.5;
+                    } else if (li > 0) {
+                        by += 4.5;
+                    }
+                    inAppendix = true;
                     pl.y = by;
                     pl.x = innerLeft;
                     pl.textLayout.build(ln.text, appHdrFont, mutedCol, innerW, 0.0, true);
                     pl.rowH = std::max<CGFloat>(14.0, pl.textLayout.size.height);
-                    by += pl.rowH + 2.5;
-                } else {
-                    pl.y = by;
-                    const bool isIndented = (ln.kind == ui::DictLineKind::Example || ln.kind == ui::DictLineKind::SubSense);
-                    if (!ln.pos.empty()) {
-                        pl.posX = innerLeft;
-                        pl.pillW = blockPosW;
-                        pl.x = innerLeft + blockPosW + kPosGap;
-                    } else if (isIndented) {
-                        pl.x = innerLeft + 8.0;
-                    } else {
-                        pl.x = innerLeft;
-                    }
-                    CGFloat availW = std::max<CGFloat>(90.0, (innerLeft + innerW) - pl.x);
+                    by += pl.rowH + 3.0;
+                    bl.lines.push_back(std::move(pl));
+                    continue;
+                }
 
-                    NSFont* lf = (isIndented || ln.kind == ui::DictLineKind::MetaNote) ? subFont : defFont;
-                    NSColor* lc = (ln.kind == ui::DictLineKind::MetaNote) ? mutedCol : (isIndented ? subCol : defCol);
+                if (!ln.pos.empty()) inAppendix = false;
 
-                    if (isLastLine && inlineSourceOnLastLine) {
-                        NSMutableAttributedString* attr = [[NSMutableAttributedString alloc] init];
-                        NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
-                        ps.lineSpacing = isIndented ? 2.2 : 2.8;
-                        ps.lineBreakMode = NSLineBreakByWordWrapping;
+                if (singleLineCollapsed) {
+                    buildCollapsedAttrRow(ln, by, pl);
+                    by += pl.rowH + 3.5;
+                    bl.lines.push_back(std::move(pl));
+                    continue;
+                }
+
+                if (!ln.pos.empty() && li > 0 && !inAppendix) by += 3.0;
+                pl.y = by;
+
+                if (ln.kind == ui::DictLineKind::Example) {
+                    const CGFloat baseX = inAppendix ? innerLeft : textColX;
+                    pl.hasExampleBar = true;
+                    pl.exBarX = baseX + 1.0;
+                    pl.x = baseX + 9.5;
+                    const CGFloat availW = std::max<CGFloat>(72.0, (innerLeft + innerW) - pl.x);
+
+                    NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+                    ps.lineSpacing = 2.0;
+                    ps.lineBreakMode = NSLineBreakByWordWrapping;
+                    NSMutableAttributedString* attr = [[NSMutableAttributedString alloc] init];
+                    NSString* ex1 = macui::nsFromUtf8(ln.text);
+                    [attr appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:ex1
+                            attributes:@{ NSFontAttributeName : exItalicFont,
+                                          NSForegroundColorAttributeName : subCol,
+                                          NSParagraphStyleAttributeName : ps }]];
+                    if (!ln.secondaryText.empty()) {
+                        NSString* ex2 = macui::nsFromUtf8(ln.secondaryText);
+                        const CGFloat w1 = [ex1 sizeWithAttributes:@{ NSFontAttributeName : exItalicFont }].width;
+                        const CGFloat w2 = [ex2 sizeWithAttributes:@{ NSFontAttributeName : exTransFont }].width;
+                        NSString* sep = (w1 + 8.0 + w2 <= availW) ? @"  " : @"\n";
                         [attr appendAttributedString:[[NSAttributedString alloc]
-                            initWithString:macui::nsFromUtf8(ln.text)
-                                attributes:@{ NSFontAttributeName : lf,
-                                              NSForegroundColorAttributeName : lc,
-                                              NSParagraphStyleAttributeName : ps }]];
-                        [attr appendAttributedString:[[NSAttributedString alloc]
-                            initWithString:macui::nsFromUtf8("  \xC2\xB7  " + metaCaption)
-                                attributes:@{ NSFontAttributeName : metaFont,
+                            initWithString:[sep stringByAppendingString:ex2]
+                                attributes:@{ NSFontAttributeName : exTransFont,
                                               NSForegroundColorAttributeName : mutedCol,
                                               NSParagraphStyleAttributeName : ps }]];
-                        pl.textLayout.buildAttributed(attr, availW);
-                    } else {
-                        pl.textLayout.build(ln.text, lf, lc, availW, isIndented ? 2.2 : 2.8, false);
                     }
-                    pl.rowH = std::max<CGFloat>(!ln.pos.empty() ? (kPosPillH + 1.5) : 16.0, pl.textLayout.size.height);
-                    by += pl.rowH + (isIndented ? 2.5 : 3.5);
+                    pl.textLayout.buildAttributed(attr, availW);
+                    pl.rowH = std::max<CGFloat>(15.0, pl.textLayout.size.height);
+                    by += pl.rowH + ((nextIsChild && !inAppendix) ? 3.5 : 5.0);
+                    bl.lines.push_back(std::move(pl));
+                    continue;
                 }
+
+                if (ln.kind == ui::DictLineKind::SubSense) {
+                    pl.x = inAppendix ? innerLeft : (textColX + 1.0);
+                    const CGFloat availW = std::max<CGFloat>(72.0, (innerLeft + innerW) - pl.x);
+                    NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
+                    ps.lineSpacing = 2.2;
+                    ps.lineBreakMode = NSLineBreakByWordWrapping;
+                    NSMutableAttributedString* attr = [[NSMutableAttributedString alloc] init];
+                    if (!ln.metaTag.empty()) {
+                        [attr appendAttributedString:[[NSAttributedString alloc]
+                            initWithString:macui::nsFromUtf8(ln.metaTag + "  ")
+                                attributes:@{ NSFontAttributeName : appHdrFont,
+                                              NSForegroundColorAttributeName : mutedCol,
+                                              NSParagraphStyleAttributeName : ps }]];
+                    }
+                    NSFont* leadF = !ln.secondaryText.empty() ? macui::uiFont(kFontSub + 0.3, NSFontWeightMedium) : secDefFont;
+                    [attr appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:macui::nsFromUtf8(ln.text)
+                            attributes:@{ NSFontAttributeName : leadF,
+                                          NSForegroundColorAttributeName : subCol,
+                                          NSParagraphStyleAttributeName : ps }]];
+                    if (!ln.secondaryText.empty()) {
+                        [attr appendAttributedString:[[NSAttributedString alloc]
+                            initWithString:macui::nsFromUtf8("  " + ln.secondaryText)
+                                attributes:@{ NSFontAttributeName : exTransFont,
+                                              NSForegroundColorAttributeName : mutedCol,
+                                              NSParagraphStyleAttributeName : ps }]];
+                    }
+                    pl.textLayout.buildAttributed(attr, availW);
+                    pl.rowH = std::max<CGFloat>(15.5, pl.textLayout.size.height);
+                    by += pl.rowH + (inAppendix ? 3.5 : (nextIsChild ? 3.5 : 5.0));
+                    bl.lines.push_back(std::move(pl));
+                    continue;
+                }
+
+                // Definition or MetaNote (expanded / full view):
+                pl.x = inAppendix ? innerLeft : textColX;
+                const CGFloat availW = std::max<CGFloat>(80.0, (innerLeft + innerW) - pl.x);
+                NSMutableParagraphStyle* ps1 = [[NSMutableParagraphStyle alloc] init];
+                ps1.lineSpacing = 2.4;
+                ps1.paragraphSpacing = !ln.secondaryText.empty() ? 1.5 : 0.0;
+                ps1.lineBreakMode = NSLineBreakByWordWrapping;
+                NSMutableAttributedString* attr = [[NSMutableAttributedString alloc] init];
+                NSFont* headF = (!ln.secondaryText.empty() && ln.kind == ui::DictLineKind::Definition) ? defMedFont :
+                                (ln.kind == ui::DictLineKind::MetaNote ? subFont : defFont);
+                NSColor* headC = (ln.kind == ui::DictLineKind::MetaNote) ? mutedCol : defCol;
+                [attr appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:macui::nsFromUtf8(ln.text)
+                        attributes:@{ NSFontAttributeName : headF,
+                                      NSForegroundColorAttributeName : headC,
+                                      NSParagraphStyleAttributeName : ps1 }]];
+                if (!ln.metaTag.empty()) {
+                    [attr appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:macui::nsFromUtf8("  " + ln.metaTag)
+                            attributes:@{ NSFontAttributeName : metaFont,
+                                          NSForegroundColorAttributeName : mutedCol,
+                                          NSParagraphStyleAttributeName : ps1 }]];
+                }
+                if (!ln.secondaryText.empty()) {
+                    NSMutableParagraphStyle* ps2 = [[NSMutableParagraphStyle alloc] init];
+                    ps2.lineSpacing = 2.0;
+                    ps2.lineBreakMode = NSLineBreakByWordWrapping;
+                    [attr appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:macui::nsFromUtf8("\n" + ln.secondaryText)
+                            attributes:@{ NSFontAttributeName : secDefFont,
+                                          NSForegroundColorAttributeName : subCol,
+                                          NSParagraphStyleAttributeName : ps2 }]];
+                }
+                if (isLastLine && inlineSourceOnLastLine) {
+                    [attr appendAttributedString:[[NSAttributedString alloc]
+                        initWithString:macui::nsFromUtf8("  \xC2\xB7  " + metaCaption)
+                            attributes:@{ NSFontAttributeName : metaFont,
+                                          NSForegroundColorAttributeName : mutedCol,
+                                          NSParagraphStyleAttributeName : ps1 }]];
+                }
+                pl.textLayout.buildAttributed(attr, availW);
+                pl.rowH = std::max<CGFloat>(!ln.pos.empty() ? (kPosPillH + 1.5) : 16.0, pl.textLayout.size.height);
+                by += pl.rowH + ((nextIsChild && !inAppendix) ? 3.2 : 5.0);
                 bl.lines.push_back(std::move(pl));
+            }
+
+            // Pre-build uniform single-line collapsed sense-reel rows inside locked viewport [reelViewportTop, reelViewportBottom]
+            if (!vb.expanded && vb.canExpand && vb.reelLines.size() > vb.lines.size() && !bl.lines.empty()) {
+                bl.useReel = true;
+                bl.reelViewportTop = bl.lines.front().y;
+                bl.reelViewportBottom = bl.lines.back().y + bl.lines.back().rowH;
+                CGFloat ry = 0.0;
+                for (size_t ri = 0; ri < vb.reelLines.size(); ++ri) {
+                    PopupLineLayout rl;
+                    buildCollapsedAttrRow(vb.reelLines[ri], ry, rl);
+                    ry += rl.rowH;
+                    if (ri + 1 < vb.reelLines.size()) ry += 3.5;
+                    bl.reelLines.push_back(std::move(rl));
+                }
+                bl.reelTotalH = ry;
             }
 
             // When expandable, render ONE compact inline footer row: source label (left) + "More ▾" / "Show less ▴" (right)
@@ -1057,6 +1323,7 @@ struct MacPopupPresenter::Impl {
         }
 
         if (!dictBlockLayouts.empty()) {
+            applySenseMatchesToBlockLayouts(model, /*snapImmediate=*/true);
             hasOfflineContent = true;
             offlineBodyH = by + kPadBottom;
             onlineStartBodyY = by + 10.0;
@@ -1447,17 +1714,108 @@ struct MacPopupPresenter::Impl {
                 ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.055f }
                 : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.032f };
 
-            auto drawPosPill = [&](const std::string& pos, CGFloat x, CGFloat pillTop, CGFloat pillW) {
+            auto drawPosPill = [&](const std::string& pos, CGFloat x, CGFloat pillTop, CGFloat pillW, float alphaMul = 1.0f) {
+                if (alphaMul <= 0.02f) return;
                 macui::MacPosStyle st = macui::posBadgeStyle(pos, dark);
                 CGRect pill = CGRectMake(x, pillTop, pillW, kPosPillH);
-                macui::fillRoundedRect(ctx, pill, ui::kRadiusPill, st.bg);
-                macui::strokeRoundedRect(ctx, CGRectInset(pill, 0.4, 0.4), ui::kRadiusPill, 0.7, st.border);
+                macui::fillRoundedRect(ctx, pill, ui::kRadiusPill, st.bg, alphaMul);
+                macui::strokeRoundedRect(ctx, CGRectInset(pill, 0.4, 0.4), ui::kRadiusPill, 0.7, st.border.withAlpha(alphaMul));
                 NSString* ps = macui::nsFromUtf8(pos);
                 NSSize pSz = [ps sizeWithAttributes:@{ NSFontAttributeName : posFont }];
                 [ps drawAtPoint:NSMakePoint(pill.origin.x + (pill.size.width - pSz.width) * 0.5,
                                             pill.origin.y + (pill.size.height - pSz.height) * 0.5)
                  withAttributes:@{ NSFontAttributeName : posFont,
-                                   NSForegroundColorAttributeName : macui::toNsColor(st.fg) }];
+                                   NSForegroundColorAttributeName : [macui::toNsColor(st.fg) colorWithAlphaComponent:(st.fg.a * alphaMul)] }];
+            };
+
+            const float matchAlpha = (hasAi && ai.ok) ? easeOutCubic(aiRevealProgress) : 0.0f;
+            const float reelDimMul = 1.0f - (dark ? 0.42f : 0.40f) * matchAlpha;
+            const float expDimMul  = 1.0f - (dark ? 0.26f : 0.24f) * matchAlpha;
+
+            auto isInMatchedSenseGroup = [](const std::vector<PopupLineLayout>& list, size_t idx, int matchedIdx) -> bool {
+                if (matchedIdx < 0 || static_cast<size_t>(matchedIdx) >= list.size()) return false;
+                const size_t m = static_cast<size_t>(matchedIdx);
+                if (idx == m) return true;
+                if (idx < m) return false;
+                for (size_t k = m + 1; k <= idx; ++k) {
+                    if (list[k].kind != ui::DictLineKind::Example && list[k].kind != ui::DictLineKind::SubSense) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            NSFont* numFont = macui::uiFont(kFontBadge, NSFontWeightSemibold);
+            NSFont* numActiveFont = macui::uiFont(kFontBadge, NSFontWeightBold);
+            auto drawPopupSenseRow = [&](const PopupDictBlockLayout& bl, const PopupLineLayout& ln,
+                                         CGFloat rowY, float posAlpha, float textAlpha,
+                                         bool keepPosBright, bool isExactMatch, bool isMatchedGroup) {
+                if (ln.drawTopRule) {
+                    const CGFloat padX = bl.drawCardBg ? 10.0 : 0.0;
+                    const CGFloat ruleY = std::round((rowY - 5.5) * 2.0) * 0.5;
+                    CGContextSetRGBStrokeColor(ctx, pal.divider.r, pal.divider.g, pal.divider.b, pal.divider.a);
+                    CGContextSetLineWidth(ctx, 0.75);
+                    CGContextMoveToPoint(ctx, bl.cardRect.origin.x + padX, ruleY);
+                    CGContextAddLineToPoint(ctx, CGRectGetMaxX(bl.cardRect) - padX, ruleY);
+                    CGContextStrokePath(ctx);
+                }
+
+                const float pillAlpha = (textAlpha < 0.99f && !keepPosBright) ? (posAlpha * textAlpha) : posAlpha;
+                if (!ln.pos.empty() && ln.pillW > 0.0) {
+                    drawPosPill(ln.pos, ln.posX, rowY + 0.5, ln.pillW, pillAlpha);
+                    if (isExactMatch && ln.senseNum.empty() && matchAlpha > 0.01f) {
+                        CGRect pill = CGRectMake(ln.posX, rowY + 0.5, ln.pillW, kPosPillH);
+                        macui::strokeRoundedRect(ctx, CGRectInset(pill, 0.3, 0.3), ui::kRadiusPill, 1.1,
+                                                 pal.senseMatchBar.withAlpha(matchAlpha));
+                    }
+                } else if (isExactMatch && ln.senseNum.empty() && ln.pillW > 0.0 && matchAlpha > 0.01f) {
+                    const ui::RgbaColor dotCol = pal.senseMatchBar.withAlpha(matchAlpha);
+                    CGContextSetRGBFillColor(ctx, dotCol.r, dotCol.g, dotCol.b, dotCol.a);
+                    CGContextFillEllipseInRect(ctx, CGRectMake(ln.posX + ln.pillW * 0.5 - 2.2,
+                                                               rowY + 0.5 + kPosPillH * 0.5 - 2.2, 4.4, 4.4));
+                }
+
+                if (!ln.senseNum.empty()) {
+                    constexpr CGFloat kNumBox = 16.0;
+                    const CGFloat bx = ln.numX;
+                    const CGFloat by = rowY + 1.0;
+                    NSString* nsNum = macui::nsFromUtf8(ln.senseNum);
+                    if (isExactMatch && matchAlpha > 0.01f) {
+                        CGRect nbox = CGRectMake(bx, by, kNumBox, kNumBox);
+                        macui::fillRoundedRect(ctx, nbox, 4.5, pal.accentSoft.withAlpha(std::min(1.0f, pal.accentSoft.a * 1.25f * matchAlpha)));
+                        macui::strokeRoundedRect(ctx, CGRectInset(nbox, 0.3, 0.3), 4.5, 0.85,
+                                                 pal.senseMatchBar.withAlpha(0.55f * matchAlpha));
+                        NSSize nsz = [nsNum sizeWithAttributes:@{ NSFontAttributeName : numActiveFont }];
+                        [nsNum drawAtPoint:NSMakePoint(bx + (kNumBox - nsz.width) * 0.5, by + (kNumBox - nsz.height) * 0.5 - 0.2)
+                            withAttributes:@{ NSFontAttributeName : numActiveFont,
+                                              NSForegroundColorAttributeName : macui::toNsColor(pal.accentText) }];
+                    } else {
+                        NSSize nsz = [nsNum sizeWithAttributes:@{ NSFontAttributeName : numFont }];
+                        NSColor* nc = [macui::toNsColor(pal.textMuted) colorWithAlphaComponent:(pal.textMuted.a * textAlpha)];
+                        [nsNum drawAtPoint:NSMakePoint(bx + (kNumBox - nsz.width) * 0.5, by + (kNumBox - nsz.height) * 0.5 - 0.2)
+                            withAttributes:@{ NSFontAttributeName : numFont,
+                                              NSForegroundColorAttributeName : nc }];
+                    }
+                }
+
+                if (ln.hasExampleBar) {
+                    const CGFloat bt = rowY + 2.0;
+                    const CGFloat bh = std::max<CGFloat>(8.0, ln.rowH - 4.0);
+                    ui::RgbaColor barCol = (isMatchedGroup && matchAlpha > 0.01f)
+                        ? pal.senseMatchBar.withAlpha(0.72f * matchAlpha)
+                        : (dark ? ui::RgbaColor(0.62f, 0.70f, 0.82f, 0.28f * textAlpha)
+                                : ui::RgbaColor(0.35f, 0.44f, 0.56f, 0.24f * textAlpha));
+                    macui::fillRoundedRect(ctx, CGRectMake(ln.exBarX, bt, 1.6, bh), 0.8, barCol);
+                }
+
+                if (textAlpha < 0.99f) {
+                    CGContextSaveGState(ctx);
+                    CGContextSetAlpha(ctx, textAlpha);
+                    ln.textLayout.drawAt(NSMakePoint(ln.x, rowY));
+                    CGContextRestoreGState(ctx);
+                } else {
+                    ln.textLayout.drawAt(NSMakePoint(ln.x, rowY));
+                }
             };
 
             for (const auto& bl : dictBlockLayouts) {
@@ -1465,12 +1823,48 @@ struct MacPopupPresenter::Impl {
                 if (bl.drawCardBg) {
                     macui::fillRoundedRect(ctx, bl.cardRect, kInsetRadius, softCardBg);
                 }
-                for (const auto& ln : bl.lines) {
-                    if (ln.y + ln.rowH < visTop || ln.y > visBot) continue;
-                    if (!ln.pos.empty() && ln.pillW > 0.0) {
-                        drawPosPill(ln.pos, ln.posX, ln.y + 0.5, ln.pillW);
+                if (bl.useReel && !bl.reelLines.empty() && (bl.reelScrollY > 0.05 || bl.matchedReelIdx >= 0)) {
+                    CGContextSaveGState(ctx);
+                    CGContextClipToRect(ctx, CGRectMake(bl.cardRect.origin.x - 2.0,
+                                                        bl.reelViewportTop - 2.0,
+                                                        bl.cardRect.size.width + 6.0,
+                                                        (bl.reelViewportBottom - bl.reelViewportTop) + 4.0));
+                    const bool hasReelMatch = (bl.matchedReelIdx >= 0 && matchAlpha > 0.01f);
+                    const std::string matchedPos = (hasReelMatch && static_cast<size_t>(bl.matchedReelIdx) < bl.reelLines.size())
+                        ? bl.reelLines[static_cast<size_t>(bl.matchedReelIdx)].pos : std::string{};
+                    for (size_t ri = 0; ri < bl.reelLines.size(); ++ri) {
+                        const auto& ln = bl.reelLines[ri];
+                        const CGFloat y = bl.reelViewportTop + ln.y - bl.reelScrollY;
+                        if (y + ln.rowH < bl.reelViewportTop - 3.0 || y > bl.reelViewportBottom + 3.0) continue;
+                        float posAlpha = 1.0f;
+                        if (ri > 0 && !ln.pos.empty() && ln.pos == bl.reelLines[ri - 1].pos) {
+                            posAlpha = static_cast<float>(std::clamp<CGFloat>((bl.reelScrollY - bl.reelLines[ri - 1].y) / 10.0, 0.0, 1.0));
+                        }
+                        const bool isMatch = hasReelMatch && (static_cast<int>(ri) == bl.matchedReelIdx);
+                        const bool isHeaderForMatch = hasReelMatch && !isMatch && !ln.pos.empty() && ln.pos == matchedPos &&
+                                                      static_cast<int>(ri) < bl.matchedReelIdx;
+                        const float textAlpha = (hasReelMatch && !isMatch) ? reelDimMul : 1.0f;
+                        drawPopupSenseRow(bl, ln, y, posAlpha, textAlpha, isHeaderForMatch, isMatch, isMatch);
                     }
-                    ln.textLayout.drawAt(NSMakePoint(ln.x, ln.y));
+                    CGContextRestoreGState(ctx);
+                } else {
+                    const bool hasLineMatch = (bl.matchedLineIdx >= 0 && matchAlpha > 0.01f);
+                    int owningPosIdx = -1;
+                    if (hasLineMatch && static_cast<size_t>(bl.matchedLineIdx) < bl.lines.size()) {
+                        for (int k = bl.matchedLineIdx; k >= 0; --k) {
+                            if (bl.lines[static_cast<size_t>(k)].kind == ui::DictLineKind::AppendixHeading) break;
+                            if (!bl.lines[static_cast<size_t>(k)].pos.empty()) { owningPosIdx = k; break; }
+                        }
+                    }
+                    for (size_t li = 0; li < bl.lines.size(); ++li) {
+                        const auto& ln = bl.lines[li];
+                        if (ln.y + ln.rowH < visTop - 8.0 || ln.y > visBot) continue;
+                        const bool isExact = hasLineMatch && (static_cast<int>(li) == bl.matchedLineIdx);
+                        const bool inGroup = hasLineMatch && isInMatchedSenseGroup(bl.lines, li, bl.matchedLineIdx);
+                        const bool inFocus = !hasLineMatch || inGroup;
+                        const bool keepPosBright = (static_cast<int>(li) == owningPosIdx);
+                        drawPopupSenseRow(bl, ln, ln.y, 1.0f, inFocus ? 1.0f : expDimMul, keepPosBright, isExact, inGroup);
+                    }
                 }
                 if (bl.hasFooterBar) {
                     if (bl.footerSourceLayout.valid()) {
@@ -2118,6 +2512,7 @@ void MacPopupPresenter::applyAiResult(uint64_t requestId, const AiExplainResult&
         }
 
         if (dictChanged) impl_->buildOfflineLayouts();
+        else impl_->syncOfflineSenseMatches(/*snapImmediate=*/false);
         impl_->buildOnlineLayouts();
         impl_->syncSubviewFrames(impl_->placement.cardWidthDip, impl_->currentCardH, true);
 
@@ -2160,7 +2555,11 @@ void MacPopupPresenter::updateAiAlignments(uint64_t requestId, const std::vector
                                                        impl_->ai.alignments, &impl_->ai.contextMeaning)) {
             impl_->trHlRanges = impl_->laySentTr.rangesFromUtf8Spans(impl_->ai.translation.highlights);
         }
-        if (!hadCtx && !impl_->ai.contextMeaning.empty()) impl_->buildOnlineLayouts();
+        if (!hadCtx && !impl_->ai.contextMeaning.empty()) {
+            impl_->syncOfflineSenseMatches(/*snapImmediate=*/false);
+            impl_->buildOnlineLayouts();
+            impl_->ensureAnimTimer();
+        }
         impl_->rebuildAlignmentRanges();
         if (impl_->bodyView && impl_->panel) {
             NSPoint winPt = [impl_->panel mouseLocationOutsideOfEventStream];

@@ -235,7 +235,7 @@ public:
         };
         if (!hotkeys_.start(std::move(postHookEventToCtrl), cfg_)) { logErr("Global hook installation failed"); return false; }
 
-        services_.enqueueBgDictLoad(cfg_.dictionaries, false, cfg_.ttsAccent);
+        services_.enqueueBgDictLoad(cfg_.dictionaries, false, cfg_.ttsAccent, cfg_.dictMatchMode == "first");
         if (!isQaMode_) {
             bool launchAtStartup = cfg_.launchAtStartup;
             services_.bgWorker().submit([launchAtStartup](const std::atomic<bool>&) {
@@ -564,7 +564,8 @@ private:
                 }
             });
         }
-        if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, false, cfg_.ttsAccent);
+        services_.dictMgr().setFirstMatchOnly(cfg_.dictMatchMode == "first");
+        if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, false, cfg_.ttsAccent, cfg_.dictMatchMode == "first");
         if (aiChanged) startManagedAiOrProbe();
     }
 

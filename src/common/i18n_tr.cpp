@@ -237,7 +237,6 @@ static constexpr StrOverride kTrTable[] = {
     { StrId::DlgDictShowAllBtn, "Tümünü Göster" },
     { StrId::DlgDictImportLocalBtn, "Yerel Dosya İçe Aktar..." },
     { StrId::SetBtnBrowseDicts, "Sözlük İndir..." },
-    { StrId::SetDictBrowseCardSub, "Kaynak ve hedef dile göre 300+ açık kaynaklı sözlüğe göz atın (ECDICT, CC-CEDICT, FreeDict)." },
     { StrId::DictStageDownloading, "İndiriliyor..." },
     { StrId::DictStageExtracting, "Çıkarılıyor..." },
     { StrId::DictStageIndexing, "Dizin oluşturuluyor..." },
@@ -506,6 +505,9 @@ static constexpr StrOverride kTrTable[] = {
     { StrId::CueExtTtsModel, "örn. kokoro, tts-1" },
     { StrId::CueExtTtsVoice, "örn. af_heart, alloy" },
     { StrId::SetLibInUseSpeech, "Kullanımda (Konuşma)" },
+    { StrId::SetLblDictMatchMode, "Birden Fazla Sözlük Eşleştiğinde" },
+    { StrId::SetDictMatchFirst, "İlk Eşleşme" },
+    { StrId::SetDictMatchAll, "Tümünü Göster" },
 };
 
 const StrOverride* trTableData() { return kTrTable; }

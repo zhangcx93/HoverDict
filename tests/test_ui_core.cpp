@@ -4,6 +4,7 @@
 #include "common/i18n.h"
 #include "common/types.h"
 #include "platform/platform.h"
+#include "ui/dict_sense_match.h"
 #include "ui/dict_view_model.h"
 #include "ui/layout.h"
 #include "ui/popup_layout.h"
@@ -233,6 +234,127 @@ void testDictCardViewModelInvariants() {
     }
     EXPECT_EQ(full.blocks[0].lines.size(), static_cast<size_t>(3));
     EXPECT_EQ(full.blocks[1].lines.size(), static_cast<size_t>(8));
+
+    // 4. Offline dictionary content is rendered complete as authored, independent of AI targetLanguage
+    const auto enTargetModel = ui::buildDictCardModel(
+        combined, "English", UiLang::En, {}, ui::DictCollapsePolicy::CompactPopup);
+    const auto jaTargetModel = ui::buildDictCardModel(
+        combined, "Japanese", UiLang::Ja, {}, ui::DictCollapsePolicy::CompactPopup);
+    EXPECT_EQ(enTargetModel.blocks[2].lines[0].text, std::string("\xE8\x8B\xB9\xE6\x9E\x9C"));
+    EXPECT_EQ(jaTargetModel.blocks[2].lines[0].text, std::string("\xE8\x8B\xB9\xE6\x9E\x9C"));
+}
+
+void testContextSenseMatchAndReelInvariants() {
+    DictEntry rec;
+    rec.found = true;
+    rec.headword = "record";
+    rec.phonetic = "\xCB\x88rek\xC9\x99rd";
+    rec.source = "Open Learner Dict";
+
+    DictSourceBlock blk;
+    blk.source = rec.source;
+    blk.headword = "record";
+    blk.phonetic = rec.phonetic;
+    blk.fullSections.push_back({ "n.", {
+        "1. [C] \xE8\xAE\xB0\xE5\xBD\x95\xEF\xBC\x9B\xE8\xAE\xB0\xE8\xBD\xBD  \xC2\xB7  a written account kept for the future",
+        "\xE2\x96\xB8 keep a record  \xE4\xBD\x9C\xE8\xAE\xB0\xE5\xBD\x95",
+        "2. [C] \xE5\x94\xB1\xE7\x89\x87  \xC2\xB7  a thin round plastic disc carrying recorded music",
+        "3. [C] \xEF\xBC\x88\xE5\xB0\xA4\xE6\x8C\x87\xE4\xBD\x93\xE8\x82\xB2\xE8\xBF\x90\xE5\x8A\xA8\xE4\xB8\xAD\xE7\x9A\x84\xEF\xBC\x89\xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xAA\xE5\xBD\x95  \xC2\xB7  the best result ever reached"
+    }, false });
+    blk.fullSections.push_back({ "v.", {
+        "1. [vt.] \xE8\xAE\xB0\xE5\xBD\x95\xEF\xBC\x9B\xE5\xBD\x95\xE4\xB8\x8B  \xC2\xB7  to keep a permanent account of facts",
+        "2. [vt., vi.] \xE5\xBD\x95\xE5\x88\xB6\xEF\xBC\x9B\xE5\xBD\x95\xEF\xBC\x88\xE9\x9F\xB3\xEF\xBC\x89  \xC2\xB7  to store sounds or moving pictures electronically",
+        "\xE2\x96\xB8 record an album  \xE5\xBD\x95\xE5\x88\xB6\xE4\xB8\x93\xE8\xBE\x91"
+    }, false });
+    blk.fullSections.push_back({ "PHRASES", {
+        "\xE2\x80\xA2 off the record \xE2\x80\x94 \xE7\xA7\x81\xE4\xB8\x8B\xE5\x9C\xB0"
+    }, true });
+    rec.dictBlocks.push_back(blk);
+
+    // 1. Collapsed popup builds a 5-sense primary reel (carrying active POS badges & tabular senseNum, omitting grammar sub-tags)
+    auto collapsedVerb = ui::buildDictCardModel(rec, "Simplified Chinese", UiLang::ZhHans, {}, ui::DictCollapsePolicy::CompactPopup);
+    EXPECT_EQ(collapsedVerb.blocks.size(), static_cast<size_t>(1));
+    EXPECT_TRUE(collapsedVerb.blocks[0].hasSenseNumbers);
+    EXPECT_EQ(collapsedVerb.blocks[0].lines.size(), static_cast<size_t>(2));
+    EXPECT_EQ(collapsedVerb.blocks[0].lines[0].senseNum, std::string("1"));
+    EXPECT_TRUE(collapsedVerb.blocks[0].lines[0].metaTag.empty());
+    EXPECT_TRUE(collapsedVerb.blocks[0].lines[0].text.find("[C]") == std::string::npos);
+    EXPECT_TRUE(!collapsedVerb.blocks[0].lines[0].secondaryText.empty());
+    EXPECT_EQ(collapsedVerb.blocks[0].reelLines.size(), static_cast<size_t>(5));
+    EXPECT_EQ(collapsedVerb.blocks[0].reelLines[2].pos, std::string("n."));
+    EXPECT_EQ(collapsedVerb.blocks[0].reelLines[3].pos, std::string("v."));
+    EXPECT_EQ(collapsedVerb.blocks[0].reelLines[4].pos, std::string("v."));
+    EXPECT_EQ(collapsedVerb.blocks[0].reelLines[4].senseNum, std::string("2"));
+
+    // 2. Verb audio-recording context selects reel index 4 ("录制；录（音）") when collapsed, and exact full line when expanded
+    AiExplainResult aiVerb;
+    aiVerb.ok = true;
+    aiVerb.word = "record";
+    aiVerb.contextMeaning = "v. \xE5\xBD\x95\xE5\x88\xB6\xEF\xBC\x9B\xE5\xBD\x95\xE9\x9F\xB3";
+    aiVerb.sentence = { "They plan to record a live album tonight.", { { 13, 6 } } };
+    aiVerb.translation = { "\xE4\xBB\x96\xE4\xBB\xAC\xE8\xAE\xA1\xE5\x88\x92\xE4\xBB\x8A\xE6\x99\x9A\xE5\xBD\x95\xE5\x88\xB6\xE4\xB8\x80\xE5\xBC\xA0\xE7\x8E\xB0\xE5\x9C\xBA\xE4\xB8\x93\xE8\xBE\x91\xE3\x80\x82", { { 18, 6 } } };
+
+    ui::applyAiSenseMatchesToCardModel(collapsedVerb, rec, aiVerb, "Simplified Chinese");
+    EXPECT_EQ(collapsedVerb.blocks[0].matchedReelIdx, 4);
+
+    auto expandedVerb = ui::buildDictCardModel(rec, "Simplified Chinese", UiLang::ZhHans, { true }, ui::DictCollapsePolicy::CompactPopup);
+    ui::applyAiSenseMatchesToCardModel(expandedVerb, rec, aiVerb, "Simplified Chinese");
+    EXPECT_TRUE(expandedVerb.blocks[0].matchedLineIdx >= 0);
+    EXPECT_EQ(static_cast<size_t>(expandedVerb.blocks[0].matchedLineIdx), collapsedVerb.blocks[0].reelFullLineIndices[4]);
+    const auto& expLines = expandedVerb.blocks[0].lines;
+    const auto& matchedExpLn = expLines[static_cast<size_t>(expandedVerb.blocks[0].matchedLineIdx)];
+    EXPECT_TRUE(matchedExpLn.text.find("\xE5\xBD\x95\xE5\x88\xB6") != std::string::npos);
+    EXPECT_EQ(matchedExpLn.senseNum, std::string("2"));
+    // Redundant "[vt., vi.]" under "v." is stripped completely, while informative "[vt.]" on v. 1 becomes quiet unbracketed "vt."
+    EXPECT_TRUE(matchedExpLn.metaTag.empty());
+    EXPECT_EQ(expLines[4].metaTag, std::string("vt."));
+    // Bilingual example is split cleanly into source phrase + translation without "▸" triangle
+    EXPECT_EQ(expLines[6].kind, ui::DictLineKind::Example);
+    EXPECT_EQ(expLines[6].text, std::string("record an album"));
+    EXPECT_EQ(expLines[6].secondaryText, std::string("\xE5\xBD\x95\xE5\x88\xB6\xE4\xB8\x93\xE8\xBE\x91"));
+    // Appendix phrase item splits head phrase and gloss cleanly without "•" or "—"
+    EXPECT_EQ(expLines.back().kind, ui::DictLineKind::SubSense);
+    EXPECT_EQ(expLines.back().text, std::string("off the record"));
+    EXPECT_EQ(expLines.back().secondaryText, std::string("\xE7\xA7\x81\xE4\xB8\x8B\xE5\x9C\xB0"));
+
+    // 3. Sports world-record context selects reel index 2 ("（尤指体育运动中的）最高纪录")
+    AiExplainResult aiSport;
+    aiSport.ok = true;
+    aiSport.word = "record";
+    aiSport.contextMeaning = "n. \xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xAA\xE5\xBD\x95";
+    aiSport.sentence = { "She broke the world record.", { { 20, 6 } } };
+    auto collapsedSport = ui::buildDictCardModel(rec, "Simplified Chinese", UiLang::ZhHans, {}, ui::DictCollapsePolicy::CompactPopup);
+    ui::applyAiSenseMatchesToCardModel(collapsedSport, rec, aiSport, "Simplified Chinese");
+    EXPECT_EQ(collapsedSport.blocks[0].matchedReelIdx, 2);
+
+    // 4. Single-sense dictionary entries stay unhighlighted (-1) to avoid redundant noise
+    DictEntry single;
+    single.found = true;
+    single.headword = "software";
+    single.senses.push_back({ "n.", "\xE8\xBD\xAF\xE4\xBB\xB6", "software" });
+    auto singleModel = ui::buildDictCardModel(single, "Simplified Chinese", UiLang::ZhHans, {}, ui::DictCollapsePolicy::CompactPopup);
+    AiExplainResult aiSw;
+    aiSw.ok = true;
+    aiSw.word = "software";
+    aiSw.contextMeaning = "n. \xE8\xBD\xAF\xE4\xBB\xB6";
+    ui::applyAiSenseMatchesToCardModel(singleModel, single, aiSw, "Simplified Chinese");
+    EXPECT_EQ(singleModel.blocks[0].matchedLineIdx, -1);
+    EXPECT_EQ(singleModel.blocks[0].matchedReelIdx, -1);
+
+    // 5. Same-POS unrelated sense sharing only CJK function particle "的" must NOT false-match
+    DictEntry leftEntry;
+    leftEntry.found = true;
+    leftEntry.headword = "left";
+    leftEntry.senses.push_back({ "adj.", "\xE5\xB7\xA6\xE8\xBE\xB9\xE7\x9A\x84, \xE5\xB7\xA6\xE4\xBE\xA7\xE7\x9A\x84", "" });
+    leftEntry.senses.push_back({ "n.", "\xE5\xB7\xA6\xE6\xB4\xBE, \xE5\xB7\xA6\xE7\xBF\xBC", "" });
+    auto leftModel = ui::buildDictCardModel(leftEntry, "Simplified Chinese", UiLang::ZhHans, {}, ui::DictCollapsePolicy::CompactPopup);
+    AiExplainResult aiRemaining;
+    aiRemaining.ok = true;
+    aiRemaining.word = "left";
+    aiRemaining.contextMeaning = "adj. \xE5\x89\xA9\xE4\xBD\x99\xE7\x9A\x84\xEF\xBC\x9B\xE5\x89\xA9\xE4\xB8\x8B\xE7\x9A\x84";
+    ui::applyAiSenseMatchesToCardModel(leftModel, leftEntry, aiRemaining, "Simplified Chinese");
+    EXPECT_EQ(leftModel.blocks[0].matchedLineIdx, -1);
+    EXPECT_EQ(leftModel.blocks[0].matchedReelIdx, -1);
 }
 
 void testWordHighlightCoreAndContentLoss() {
@@ -419,6 +541,29 @@ void testCaptureAndVlmEncoderInvariants() {
     EXPECT_EQ(fp16BitsToSrgb8(0x7E00u), static_cast<uint8_t>(0));   // NaN
     EXPECT_EQ(fp16BitsToSrgb8(0x3C00u), static_cast<uint8_t>(255)); // +1.0
     EXPECT_EQ(fp16BitsToSrgb8(0x4400u), static_cast<uint8_t>(255)); // +4.0 HDR shoulder
+
+    // 4. Per-monitor SDRWhiteLevel HDR tone-mapping: preserves 1.0x reference & separates 120-nit scene from 240-nit subtitles
+    int hdrIdentityMismatches = 0, hdr3xLutMismatches = 0;
+    const uint8_t* lut3x = fp16ToSrgb8HdrLut(3.0f);
+    uint8_t prevHdrVal = 0;
+    bool hdrMonotonic = true;
+    for (uint32_t bits = 0; bits < 65536u; ++bits) {
+        const uint16_t h = static_cast<uint16_t>(bits);
+        if (fp16BitsToSrgb8Hdr(h, 1.0f) != fp16BitsToSrgb8Reference(h)) ++hdrIdentityMismatches;
+        const uint8_t mapped3 = fp16BitsToSrgb8Hdr(h, 3.0f);
+        if (lut3x[h] != mapped3) ++hdr3xLutMismatches;
+        if (bits <= 0x7BFFu) { // Positive finite IEEE-754 binary16 encodings are ordered monotonically by raw bits
+            if (mapped3 < prevHdrVal) hdrMonotonic = false;
+            prevHdrVal = mapped3;
+        }
+    }
+    EXPECT_EQ(hdrIdentityMismatches, 0);
+    EXPECT_EQ(hdr3xLutMismatches, 0);
+    EXPECT_TRUE(hdrMonotonic);
+    const uint8_t srgb80Nit  = fp16BitsToSrgb8Hdr(0x3C00u, 3.0f); // 1.0 (80 nits) @ 240-nit paper white
+    const uint8_t srgb120Nit = fp16BitsToSrgb8Hdr(0x3E00u, 3.0f); // 1.5 (120 nits sunlit 3D backdrop)
+    const uint8_t srgb240Nit = fp16BitsToSrgb8Hdr(0x4200u, 3.0f); // 3.0 (240 nits game subtitle white)
+    EXPECT_TRUE(srgb80Nit < 180 && srgb240Nit >= 240 && (srgb240Nit - srgb120Nit) >= 45);
 }
 
 void testWin32ScrollAndVsyncPacer() {

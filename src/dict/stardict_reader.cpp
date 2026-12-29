@@ -1,5 +1,6 @@
 #include "dict/stardict_reader.h"
 #include "dict/dict_codec.h"
+#include "dict/dict_html_parser.h"
 #include "dict/hdict_reader.h"
 #include "common/fs_utils.h"
 #include "common/log.h"
@@ -23,8 +24,9 @@ void StarDictReader::close() {
     chunkCache_.clear();
 }
 
-bool StarDictReader::open(const std::wstring& ifoPath) {
+bool StarDictReader::open(const std::wstring& ifoPath, const std::string& accent) {
     close();
+    accent_ = accent.empty() ? "us" : accent;
 
     std::ifstream f(fsPathFromWide(ifoPath));
     if (!f.is_open()) return false;
@@ -271,8 +273,10 @@ bool StarDictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntr
     std::string raw;
     if (!readRawRecord(it->offset, it->size, raw)) return false;
 
-    // Extract text payload based on sametypesequence (or fallback raw text)
+    // Extract text or rich HTML/XDXF payload based on sametypesequence (or fallback raw text)
     std::string text;
+    std::string richMarkup;
+    std::string explicitPhonetic;
     if (!sameTypeSeq_.empty()) {
         size_t pos = 0;
         for (size_t ti = 0; ti < sameTypeSeq_.size() && pos < raw.size(); ++ti) {
@@ -288,21 +292,40 @@ bool StarDictReader::lookupExact(const std::string& lowerKey, DictEntry& outEntr
                 field = raw.substr(pos, nul - pos);
                 pos = nul + 1;
             }
-            if (t == 'm' || t == 'l' || t == 't') {
+            if (t == 't' || t == 'y') {
+                if (explicitPhonetic.empty()) explicitPhonetic = trimAscii(field);
+            } else if (t == 'm' || t == 'l') {
                 if (!text.empty()) text += "\n";
                 text += field;
             } else if (t == 'g' || t == 'h' || t == 'x') {
-                if (!text.empty()) text += "\n";
-                text += stripDictHtml(field, false);
+                if (!richMarkup.empty()) richMarkup += "\n";
+                richMarkup += field;
             }
         }
+    } else if (raw.find('<') != std::string::npos) {
+        richMarkup = raw;
     } else {
-        text = stripDictHtml(raw, false);
+        text = raw;
+    }
+
+    if (!richMarkup.empty() &&
+        parseRichDictHtml(lowerKey, it->headword, bookName_, richMarkup, accent_, outEntry)) {
+        if (outEntry.phonetic.empty() && !explicitPhonetic.empty()) {
+            outEntry.phonetic = explicitPhonetic;
+            for (auto& blk : outEntry.dictBlocks) {
+                if (blk.phonetic.empty()) blk.phonetic = explicitPhonetic;
+            }
+        }
+        return true;
+    }
+    if (text.empty() && !richMarkup.empty()) {
+        text = stripDictHtml(richMarkup, false);
     }
 
     outEntry = DictEntry{};
     outEntry.found = true;
     outEntry.headword = it->headword;
+    outEntry.phonetic = std::move(explicitPhonetic);
     outEntry.source = bookName_;
     outEntry.senses = parseEcdictSenses(text, "");
     if (outEntry.senses.empty()) {

@@ -160,7 +160,6 @@ const std::vector<MacShortcutPreset>& macSnipPresets() {
         { "Option + Shift + T",  { KeyCode::Alt, KeyCode::Shift, 'T' } },
         { "Ctrl + Shift + X",    { KeyCode::Control, KeyCode::Shift, 'X' } },
         { "Option + Q",          { KeyCode::Alt, 'Q' } },
-        { "F8",                  { KeyCode::F8 } },
         { "F9",                  { KeyCode::F9 } },
         { "",                    {} }
     };
@@ -1815,6 +1814,13 @@ struct MacSettingsWindow::Impl {
 
         // Section 2: Effective Priority Ordered Dictionary List
         NSStackView* prioCard = beginSection(stack, trUtf8(lang, StrId::SetSecDictPriority));
+        NSSegmentedControl* matchSeg = [NSSegmentedControl segmentedControlWithLabels:@[
+            macui::nsFromUtf8(trUtf8(lang, StrId::SetDictMatchFirst)),
+            macui::nsFromUtf8(trUtf8(lang, StrId::SetDictMatchAll))
+        ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onDictMatchModeChanged:)];
+        matchSeg.selectedSegment = (toLowerAscii(trimAscii(draft.dictMatchMode)) == "first") ? 0 : 1;
+        addControlRow(prioCard, trUtf8(lang, StrId::SetLblDictMatchMode), "", matchSeg, false);
+
         auto effList = effectiveDictPriorityList();
         if (effList.empty()) {
             NSStackView* emptyRow = [[NSStackView alloc] init];
@@ -1826,7 +1832,7 @@ struct MacSettingsWindow::Impl {
             emptyLbl.font = macui::uiFont(12.5, NSFontWeightRegular);
             emptyLbl.textColor = [NSColor secondaryLabelColor];
             [emptyRow addArrangedSubview:emptyLbl];
-            appendCardRowView(prioCard, emptyRow, false);
+            appendCardRowView(prioCard, emptyRow, true);
         } else {
             for (size_t i = 0; i < effList.size(); ++i) {
                 const std::string& d = effList[i];
@@ -1875,7 +1881,7 @@ struct MacSettingsWindow::Impl {
                 [acts addArrangedSubview:upBtn];
                 [acts addArrangedSubview:dnBtn];
                 [acts addArrangedSubview:rmBtn];
-                addControlRow(prioCard, title, sub, macui::makeGlassContainer(4.0, acts), i > 0);
+                addControlRow(prioCard, title, sub, macui::makeGlassContainer(4.0, acts), true);
             }
         }
 
@@ -3442,6 +3448,13 @@ struct MacSettingsWindow::Impl {
     }
     self.owner->applyDraftIfChanged();
     self.owner->rebuildActiveTab(false);
+}
+
+- (void)onDictMatchModeChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
+    self.owner->draft.dictMatchMode = (seg == 0) ? "first" : "all";
+    self.owner->applyDraftIfChanged();
 }
 
 - (void)onAddDictFile:(id)sender {

@@ -108,6 +108,8 @@ UiPalette getPalette(bool dark) {
     p.hlHoverBg         = toD2d(t.hlHoverBg);
     p.hlHoverUnderline  = toD2d(t.hlHoverUnderline);
     p.hlHoverText       = toD2d(t.hlHoverText);
+    p.senseMatchBg      = toD2d(t.senseMatchBg);
+    p.senseMatchBar     = toD2d(t.senseMatchBar);
     p.lemmaBg           = toD2d(t.lemmaBg);
     p.lemmaBorder       = toD2d(t.lemmaBorder);
     p.lemmaText         = toD2d(t.lemmaText);

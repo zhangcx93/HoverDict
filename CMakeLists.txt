@@ -135,6 +135,8 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/common/updater.cpp
     src/dict/lemmatizer.cpp
     src/dict/phonetic_utils.cpp
+    src/dict/dict_html_dom.cpp
+    src/dict/dict_html_parser.cpp
     src/dict/hdict_reader.cpp
     src/dict/stardict_reader.cpp
     src/dict/mdx_reader.cpp
@@ -204,6 +206,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/app/lookup_orchestrator.cpp
     src/app/app_services.cpp
     src/ui/dict_view_model.cpp
+    src/ui/dict_sense_match.cpp
     src/ui/caption_animator.cpp
     src/ui/caption_presentation.cpp
     src/ui/caption_layout.cpp
@@ -337,6 +340,7 @@ if(HOVERDICT_BUILD_APP)
             src/ui/win/d2d_surface.cpp
             src/ui/win/d2d_widgets.cpp
             src/ui/win/dict_card_primitives.cpp
+            src/ui/win/dict_sense_block.cpp
             src/ui/win/bilingual_sentence_block.cpp
             src/ui/win/window_chrome.cpp
             src/ui/win/popup_window.cpp

@@ -2,6 +2,7 @@
 #include "common/log.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
+#include "ui/dict_sense_match.h"
 
 #include <algorithm>
 #include <cmath>
@@ -183,6 +184,9 @@ void PopupWindow::buildOfflineLayouts() {
     ui::DictCardModel model = ui::buildDictCardModel(
         dict_, targetLang_, uiLang_, expandedBlocks_, ui::DictCollapsePolicy::CompactPopup);
     if (expandedBlocks_.size() < model.blocks.size()) expandedBlocks_.resize(model.blocks.size(), false);
+    if (hasAi_ && ai_.ok) {
+        ui::applyAiSenseMatchesToCardModel(model, dict_, ai_, targetLang_);
+    }
     if (senseBlock_.buildFromModel(dw, model, dictFmt_.badge.Get(), dictFmt_.def.Get(), dictFmt_.meta.Get(),
                                    contentW, kPosGap, kSenseRowGap, kLineDef, 24.0f, 46.0f, 11.0f)) {
         hasOfflineContent_ = true;
@@ -198,6 +202,16 @@ void PopupWindow::buildOfflineLayouts() {
         onlineStartY_ = emptyHintY_ + 2.0f;
     }
     totalContentH_ = offlineContentH_;
+}
+
+void PopupWindow::syncOfflineSenseMatches(bool snapImmediate) {
+    if (!hasOfflineContent_ || senseBlock_.empty()) return;
+    ui::DictCardModel model = ui::buildDictCardModel(
+        dict_, targetLang_, uiLang_, expandedBlocks_, ui::DictCollapsePolicy::CompactPopup);
+    if (hasAi_ && ai_.ok) {
+        ui::applyAiSenseMatchesToCardModel(model, dict_, ai_, targetLang_);
+    }
+    senseBlock_.applySenseMatches(model, snapImmediate);
 }
 
 void PopupWindow::buildOnlineLayouts() {
@@ -537,7 +551,9 @@ void PopupWindow::renderFrame(bool isRetry) {
     rt->SetTransform(D2D1::Matrix3x2F::Translation(pad, cardTop - effScrollY));
 
     if (hasOfflineContent_) {
-        senseBlock_.draw(rt, kPadX, 0.0f, kFontBadge, kFontDef, kPosPillH, 24.0f, 11.0f, dark_, pal, hoveredToggleBlock_);
+        const float matchAlpha = (hasAi_ && ai_.ok) ? easeOutCubic(aiRevealProgress_) : 0.0f;
+        senseBlock_.draw(rt, kPadX, 0.0f, kFontBadge, kFontDef, kPosPillH, 24.0f, 11.0f,
+                         dark_, pal, hoveredToggleBlock_, matchAlpha);
     } else if (layEmptyHint_ && (!hasAi_ || !ai_.ok || replacingEmptyHint_)) {
         float hintAlpha = (hasAi_ && ai_.ok && replacingEmptyHint_) ? std::max(0.0f, 1.0f - aiRevealProgress_ * 2.4f) : 1.0f;
         float hintSlideY = (hasAi_ && ai_.ok && replacingEmptyHint_) ? snapPx(-4.0f * std::min(1.0f, aiRevealProgress_ * 2.0f)) : 0.0f;

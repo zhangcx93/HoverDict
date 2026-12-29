@@ -279,7 +279,6 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::DlgDictShowAllBtn, "显示全部", "顯示全部" },
     { StrId::DlgDictImportLocalBtn, "导入本地词典...", "匯入本機詞典..." },
     { StrId::SetBtnBrowseDicts, "下载在线词典...", "下載線上詞典..." },
-    { StrId::SetDictBrowseCardSub, "按源语言与目标语言浏览 300+ 开源双语词典（ECDICT、CC-CEDICT、FreeDict）。", nullptr },
     { StrId::DictStageDownloading, "正在下载...", nullptr },
     { StrId::DictStageExtracting, "正在解压...", nullptr },
     { StrId::DictStageIndexing, "正在构建索引...", nullptr },
@@ -548,6 +547,9 @@ static constexpr ZhOverride kZhTable[] = {
     { StrId::CueExtTtsModel, "例如 kokoro、tts-1", "例如 kokoro、tts-1" },
     { StrId::CueExtTtsVoice, "例如 af_heart、alloy", "例如 af_heart、alloy" },
     { StrId::SetLibInUseSpeech, "使用中（语音识别）", "使用中（語音辨識）" },
+    { StrId::SetLblDictMatchMode, "多词典同时命中时", "多詞典同時命中時" },
+    { StrId::SetDictMatchFirst, "主词典优先", "主詞典優先" },
+    { StrId::SetDictMatchAll, "全部显示", "全部顯示" },
 };
 
 const ZhOverride* zhTableData() { return kZhTable; }

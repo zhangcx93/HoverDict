@@ -412,6 +412,7 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
         aiRevealStart_ = std::chrono::steady_clock::now();
     }
     sentenceHover_ = {};
+    syncOfflineSenseMatches(/*snapImmediate=*/false);
     buildOnlineLayouts();
 
     auto decision = decideOnlineTransition(placement_, currentCardH_, totalContentH_);
@@ -523,6 +524,8 @@ void PopupWindow::updateAiAlignments(uint64_t requestId, const std::vector<WordA
     ai_.alignments = alignments;
     backfillTranslationHighlightFromAlignments(ai_.sentence, ai_.translation, ai_.alignments, &ai_.contextMeaning);
     sentenceHover_ = {};
+    syncOfflineSenseMatches(/*snapImmediate=*/false);
+    if (senseBlock_.isReelAnimating(scrollConvergenceEpsDip())) startAnimTimer();
     buildOnlineLayouts();
     if (hwnd_) {
         POINT pt{};
@@ -717,6 +720,7 @@ void PopupWindow::finishAnimationsNow() {
         notifyStateChanged();
     }
     aiRevealProgress_ = 1.0f;
+    senseBlock_.snapReelScrollToTarget();
     scrollY_ = targetScrollY_;
     scrollCueAlpha_ = (maxScrollY_ > 1.0f && scrollY_ < maxScrollY_ - 4.0f) ? 1.0f : 0.0f;
     stopAnimTimer();
@@ -876,6 +880,9 @@ void PopupWindow::tickAnimation() {
         if (aiRevealProgress_ < 1.0f) keepRunning = true;
     }
     const float scrollEps = scrollConvergenceEpsDip();
+    if (senseBlock_.advanceReelScroll(dt, scrollEps)) {
+        keepRunning = true;
+    }
     if (std::fabs(targetScrollY_ - scrollY_) > scrollEps) {
         scrollY_ += (targetScrollY_ - scrollY_) * (1.0f - std::exp(-scrollSmoothRate_ * dt));
         if (std::fabs(targetScrollY_ - scrollY_) > scrollEps) {

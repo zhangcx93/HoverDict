@@ -100,6 +100,10 @@ struct ThemePalette {
     RgbaColor hlHoverUnderline;
     RgbaColor hlHoverText;
 
+    // Subtle context-matched dictionary sense highlight (cool sapphire wash + left margin indicator; non-yellow)
+    RgbaColor senseMatchBg;
+    RgbaColor senseMatchBar;
+
     // Lemma chip & tag pill
     RgbaColor lemmaBg;
     RgbaColor lemmaBorder;
@@ -175,6 +179,8 @@ inline ThemePalette getThemePalette(bool dark) {
         p.hlHoverBg         = rgb(251, 191, 36, 0.20f);
         p.hlHoverUnderline  = rgb(251, 191, 36, 0.88f);
         p.hlHoverText       = rgb(253, 224, 116);
+        p.senseMatchBg      = rgb(56, 152, 255, 0.075f);
+        p.senseMatchBar     = rgb(82, 178, 255, 0.76f);
         p.lemmaBg           = rgb(51, 143, 255, 0.12f);
         p.lemmaBorder       = rgb(51, 143, 255, 0.28f);
         p.lemmaText         = rgb(122, 192, 255);
@@ -236,6 +242,8 @@ inline ThemePalette getThemePalette(bool dark) {
     p.hlHoverBg         = rgb(254, 232, 174);
     p.hlHoverUnderline  = rgb(217, 119, 6, 0.85f);
     p.hlHoverText       = rgb(124, 58, 4);
+    p.senseMatchBg      = rgb(26, 95, 226, 0.056f);
+    p.senseMatchBar     = rgb(26, 95, 226, 0.68f);
     p.lemmaBg           = rgb(234, 244, 253);
     p.lemmaBorder       = rgb(189, 217, 244);
     p.lemmaText         = rgb(21, 82, 199);

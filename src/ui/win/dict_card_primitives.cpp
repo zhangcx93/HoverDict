@@ -23,14 +23,24 @@ D2D1_COLOR_F toD2dColor(RgbaColor c) {
     return D2D1::ColorF(c.r, c.g, c.b, c.a);
 }
 
+float firstLineBaseline(IDWriteTextLayout* layout, float fallback) {
+    if (!layout) return fallback;
+    DWRITE_LINE_METRICS lms[8]{};
+    UINT32 cnt = 0;
+    const HRESULT hr = layout->GetLineMetrics(lms, 8, &cnt);
+    if (SUCCEEDED(hr) && cnt >= 1) return lms[0].baseline;
+    if (hr == E_NOT_SUFFICIENT_BUFFER && cnt > 8) {
+        std::vector<DWRITE_LINE_METRICS> all(cnt);
+        if (SUCCEEDED(layout->GetLineMetrics(all.data(), cnt, &cnt)) && cnt >= 1) return all[0].baseline;
+    }
+    return fallback;
+}
+
 } // namespace
 
 float getOpticalMidOffset(IDWriteTextLayout* layout, float fontSize, float factor) {
     if (!layout) return fontSize * 0.55f;
-    DWRITE_LINE_METRICS lm{};
-    UINT32 cnt = 0;
-    if (SUCCEEDED(layout->GetLineMetrics(&lm, 1, &cnt)) && cnt >= 1) return lm.baseline - fontSize * factor;
-    return fontSize * 0.55f;
+    return firstLineBaseline(layout, fontSize * (0.55f + factor)) - fontSize * factor;
 }
 
 std::vector<HighlightRange16> buildCleanHighlightRanges16(const std::string& utf8Text,
@@ -55,21 +65,13 @@ void drawAlignedPosBadge(ID2D1RenderTarget* rt, const std::string& pos, IDWriteT
                          float x, float defY, float pillW, float pillH, bool dark, float alpha) {
     if (!rt || !posLayout || pos.empty()) return;
 
-    float defBaseline = defFontSize * 1.12f;
-    if (defLayout) {
-        DWRITE_LINE_METRICS dl{};
-        UINT32 cnt = 0;
-        if (SUCCEEDED(defLayout->GetLineMetrics(&dl, 1, &cnt)) && cnt >= 1) defBaseline = dl.baseline;
-    }
+    const float defBaseline = firstLineBaseline(defLayout, defFontSize * 1.12f);
     float defOpticalMidY = defY + defBaseline - defFontSize * 0.35f;
     float pillTop = std::round((defOpticalMidY - pillH * 0.5f) * 2.0f) * 0.5f;
 
     DWRITE_TEXT_METRICS pm{};
     posLayout->GetMetrics(&pm);
-    float posBaseline = posFontSize * 0.85f;
-    DWRITE_LINE_METRICS pl{};
-    UINT32 cnt = 0;
-    if (SUCCEEDED(posLayout->GetLineMetrics(&pl, 1, &cnt)) && cnt >= 1) posBaseline = pl.baseline;
+    const float posBaseline = firstLineBaseline(posLayout, posFontSize * 0.85f);
 
     const PosBadgeColors st = posBadgeColors(pos, dark);
     ComPtr<ID2D1SolidColorBrush> bgBr, bdBr, fgBr;
@@ -318,10 +320,7 @@ void drawLemmaChip(ID2D1Factory* factory, ID2D1RenderTarget* rt, IDWriteFactory*
     wchar_t famBuf[128]{};
     wordLayout->GetFontFamilyName(famBuf, 128);
     FontMetricsDip fm = queryFontMetricsDip(dwrite, famBuf[0] ? famBuf : L"Segoe UI", wordLayout->GetFontWeight(), fontSize);
-    float baseline = fm.baseline;
-    DWRITE_LINE_METRICS lm{};
-    UINT32 cnt = 0;
-    if (SUCCEEDED(wordLayout->GetLineMetrics(&lm, 1, &cnt)) && cnt >= 1) baseline = lm.baseline;
+    const float baseline = firstLineBaseline(wordLayout, fm.baseline);
 
     bool hasUpperOrWide = false;
     for (wchar_t ch : wordText) {
@@ -383,222 +382,6 @@ void DictTextFormats::reset() {
     headword.Reset(); phonetic.Reset(); badge.Reset(); meta.Reset();
     def.Reset(); section.Reset(); sentEn.Reset(); sentZh.Reset();
     built = false;
-}
-
-bool DictSenseBlock::buildFromModel(IDWriteFactory* dwrite,
-                                    const DictCardModel& model,
-                                    IDWriteTextFormat* fmtBadge,
-                                    IDWriteTextFormat* fmtDef,
-                                    IDWriteTextFormat* fmtMeta,
-                                    float availW,
-                                    float posGap,
-                                    float rowGap,
-                                    float lineDef,
-                                    float minPosW,
-                                    float maxPosW,
-                                    float posPad) {
-    clear();
-    if (!dwrite || !fmtDef || model.blocks.empty()) return false;
-
-    IDWriteTextFormat* metaFmt = fmtMeta ? fmtMeta : fmtBadge;
-    const bool multiCards = model.hasMultipleDicts;
-    const float cardPadX = multiCards ? 10.0f : 0.0f;
-    const float cardPadY = multiCards ? 7.5f : 0.0f;
-    const float innerW = std::max(100.0f, availW - cardPadX * 2.0f);
-
-    float y = 0.0f;
-    for (size_t bi = 0; bi < model.blocks.size(); ++bi) {
-        const auto& vb = model.blocks[bi];
-        if (bi > 0) y += 6.0f;
-
-        DictBlockVisual bv;
-        bv.blockIndex = vb.blockIndex;
-        bv.drawCardBg = multiCards;
-        bv.canExpand = vb.canExpand;
-
-        const float cardTop = y;
-        y += cardPadY;
-
-        float widestPos = 0.0f;
-        for (const auto& ln : vb.lines) {
-            if (!ln.pos.empty() && fmtBadge) {
-                float w = measureTextWidth(dwrite, fmtBadge, utf8ToWide(ln.pos), 56.0f);
-                if (w > 0.0f) widestPos = std::max(widestPos, w + posPad);
-            }
-        }
-        bv.posColW = (widestPos > 0.0f) ? std::max(minPosW, std::min(maxPosW, widestPos)) : 0.0f;
-        posColW = std::max(posColW, bv.posColW);
-
-        const std::string metaCaption = formatDictBlockMeta(vb);
-        const bool inlineSourceOnLastLine = !model.fullExpanded && !vb.canExpand && !metaCaption.empty();
-
-        for (size_t li = 0; li < vb.lines.size(); ++li) {
-            const auto& ln = vb.lines[li];
-            const bool isLast = (li + 1 == vb.lines.size());
-            SenseRowLayout r;
-            r.kind = ln.kind;
-            r.pos = ln.pos;
-            r.posX = cardPadX;
-
-            if (ln.kind == DictLineKind::AppendixHeading) {
-                if (li > 0) y += 4.0f;
-                r.relX = cardPadX;
-                r.relY = y;
-                std::wstring hw = utf8ToWide(ln.text);
-                dwrite->CreateTextLayout(hw.c_str(), static_cast<UINT32>(hw.size()),
-                                         metaFmt ? metaFmt : fmtDef, innerW, 30.0f, &r.defLay);
-                DWRITE_TEXT_METRICS dm{};
-                if (r.defLay) r.defLay->GetMetrics(&dm);
-                r.h = std::max(14.0f, dm.height);
-                y += r.h + 2.5f;
-            } else {
-                const bool isIndented = (ln.kind == DictLineKind::Example || ln.kind == DictLineKind::SubSense);
-                if (!ln.pos.empty() && fmtBadge) {
-                    std::wstring pw = utf8ToWide(ln.pos);
-                    dwrite->CreateTextLayout(pw.c_str(), static_cast<UINT32>(pw.size()), fmtBadge, 56.0f, 22.0f, &r.posLay);
-                    r.relX = cardPadX + bv.posColW + posGap;
-                } else if (isIndented) {
-                    r.relX = cardPadX + 8.0f;
-                } else {
-                    r.relX = cardPadX;
-                }
-                r.relY = y;
-                const float colW = std::max(80.0f, (cardPadX + innerW) - r.relX);
-                std::string lineTxt = ln.text;
-                if (isLast && inlineSourceOnLastLine) lineTxt += "  \xC2\xB7  " + metaCaption;
-                std::wstring dw = utf8ToWide(lineTxt);
-                dwrite->CreateTextLayout(dw.c_str(), static_cast<UINT32>(dw.size()), fmtDef, colW, 2000.0f, &r.defLay);
-                DWRITE_TEXT_METRICS dm{};
-                if (r.defLay) r.defLay->GetMetrics(&dm);
-                r.h = std::max(!ln.pos.empty() ? lineDef : 16.0f, dm.height);
-                y += r.h + (isIndented ? std::max(2.5f, rowGap * 0.6f) : rowGap);
-            }
-            bv.rows.push_back(std::move(r));
-        }
-
-        auto makeTrimmedSource = [&](float maxW) {
-            if (metaCaption.empty() || !metaFmt) return;
-            std::wstring srcW = utf8ToWide(metaCaption);
-            dwrite->CreateTextLayout(srcW.c_str(), static_cast<UINT32>(srcW.size()), metaFmt, maxW, 18.0f, &bv.sourceLay);
-            applyEllipsisTrimming(dwrite, metaFmt, bv.sourceLay.Get());
-        };
-
-        if (vb.canExpand) {
-            y += 1.5f;
-            bv.hasFooter = true;
-            bv.footerY = y;
-            std::wstring togW = utf8ToWide(vb.toggleLabel + (vb.expanded ? " \xE2\x96\xB4" : " \xE2\x96\xBE"));
-            if (metaFmt) {
-                dwrite->CreateTextLayout(togW.c_str(), static_cast<UINT32>(togW.size()), metaFmt, 140.0f, 20.0f, &bv.toggleLay);
-            }
-            float btnW = 54.0f;
-            if (bv.toggleLay) {
-                DWRITE_TEXT_METRICS tm{};
-                bv.toggleLay->GetMetrics(&tm);
-                btnW = std::ceil(tm.width) + 12.0f;
-            }
-            constexpr float kToggleH = 18.0f;
-            bv.toggleRect = { cardPadX + innerW - btnW, y - 1.0f, cardPadX + innerW, y - 1.0f + kToggleH };
-            makeTrimmedSource(std::max(60.0f, innerW - btnW - 8.0f));
-            y += kToggleH;
-        } else if (model.fullExpanded && !metaCaption.empty() && metaFmt) {
-            y += 1.5f;
-            bv.hasFooter = true;
-            bv.footerY = y;
-            makeTrimmedSource(innerW);
-            y += 18.0f;
-        } else if (!bv.rows.empty()) {
-            y = std::max(cardTop + cardPadY, y - rowGap);
-        }
-
-        y += cardPadY;
-        bv.cardRect = { 0.0f, cardTop, availW, y };
-        blocks.push_back(std::move(bv));
-    }
-
-    totalH = y;
-    return !blocks.empty();
-}
-
-void DictSenseBlock::offsetY(float dy) {
-    for (auto& b : blocks) {
-        b.cardRect.top += dy;
-        b.cardRect.bottom += dy;
-        b.footerY += dy;
-        b.toggleRect.top += dy;
-        b.toggleRect.bottom += dy;
-        for (auto& r : b.rows) r.relY += dy;
-    }
-}
-
-int DictSenseBlock::hitTestToggle(float relX, float relY) const {
-    for (const auto& b : blocks) {
-        if (b.canExpand && !b.toggleRect.empty() && b.toggleRect.contains(relX, relY)) {
-            return static_cast<int>(b.blockIndex);
-        }
-    }
-    return -1;
-}
-
-void DictSenseBlock::draw(ID2D1RenderTarget* rt, float originX, float originY,
-                          float fontBadge, float fontDef, float pillH,
-                          float minPosW, float posPad, bool dark,
-                          const UiPalette& pal, int hoveredToggleBlock) const {
-    if (!rt) return;
-    ComPtr<ID2D1SolidColorBrush> primaryBr, secBr, mutedBr, accentTxtBr, accentSoftBr, softCardBr;
-    rt->CreateSolidColorBrush(pal.textPrimary, &primaryBr);
-    rt->CreateSolidColorBrush(pal.textSecondary, &secBr);
-    rt->CreateSolidColorBrush(pal.textMuted, &mutedBr);
-    rt->CreateSolidColorBrush(pal.accentText, &accentTxtBr);
-    rt->CreateSolidColorBrush(pal.accentSoft, &accentSoftBr);
-    D2D1_COLOR_F cardCol = dark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.055f) : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.032f);
-    rt->CreateSolidColorBrush(cardCol, &softCardBr);
-
-    for (const auto& b : blocks) {
-        if (b.drawCardBg && !b.cardRect.empty()) {
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
-                D2D1::RectF(originX + b.cardRect.left, originY + b.cardRect.top,
-                            originX + b.cardRect.right, originY + b.cardRect.bottom),
-                9.0f, 9.0f);
-            rt->FillRoundedRectangle(rr, softCardBr.Get());
-        }
-        for (const auto& r : b.rows) {
-            float y = originY + r.relY;
-            if (!r.pos.empty() && r.posLay) {
-                DWRITE_TEXT_METRICS pm{};
-                r.posLay->GetMetrics(&pm);
-                float pw = std::min(b.posColW, std::max(minPosW, std::ceil(pm.width) + posPad));
-                drawAlignedPosBadge(rt, r.pos, r.posLay.Get(), fontBadge, r.defLay.Get(), fontDef,
-                                    originX + r.posX, y, pw, pillH, dark, 1.0f);
-            }
-            if (r.defLay) {
-                ID2D1Brush* useBr = primaryBr.Get();
-                if (r.kind == DictLineKind::Example || r.kind == DictLineKind::SubSense) useBr = secBr.Get();
-                else if (r.kind == DictLineKind::AppendixHeading || r.kind == DictLineKind::MetaNote) useBr = mutedBr.Get();
-                rt->DrawTextLayout(D2D1::Point2F(originX + r.relX, y), r.defLay.Get(), useBr);
-            }
-        }
-        if (b.hasFooter) {
-            float fx = originX + (b.drawCardBg ? 10.0f : 0.0f);
-            if (b.sourceLay) {
-                rt->DrawTextLayout(D2D1::Point2F(fx, originY + b.footerY), b.sourceLay.Get(), mutedBr.Get());
-            }
-            if (b.canExpand && !b.toggleRect.empty()) {
-                D2D1_RECT_F tr = D2D1::RectF(originX + b.toggleRect.left, originY + b.toggleRect.top,
-                                             originX + b.toggleRect.right, originY + b.toggleRect.bottom);
-                if (hoveredToggleBlock == static_cast<int>(b.blockIndex)) {
-                    rt->FillRoundedRectangle(D2D1::RoundedRect(tr, kRadiusPill, kRadiusPill), accentSoftBr.Get());
-                }
-                if (b.toggleLay) {
-                    DWRITE_TEXT_METRICS tm{};
-                    b.toggleLay->GetMetrics(&tm);
-                    float tx = tr.left + ((tr.right - tr.left) - tm.width) * 0.5f;
-                    float ty = tr.top + ((tr.bottom - tr.top) - tm.height) * 0.5f;
-                    rt->DrawTextLayout(D2D1::Point2F(tx, ty), b.toggleLay.Get(), accentTxtBr.Get());
-                }
-            }
-        }
-    }
 }
 
 } // namespace ui

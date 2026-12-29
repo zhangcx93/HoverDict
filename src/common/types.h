@@ -168,6 +168,7 @@ struct DictSense {
 struct DictRichSection {
     std::string heading;             // e.g. "adj.", "n.", "PHRASES", "DERIVATIVES", "ORIGIN", or ""
     std::vector<std::string> lines;  // Full formatted lines (numbered senses, ▸ examples, • sub-senses, notes)
+    bool isAppendix = false;         // True for supplementary sections (phrases, collocations, notes, derivatives, origin)
 };
 
 struct DictSourceBlock {
@@ -233,6 +234,7 @@ struct AiExplainResult {
     double elapsedMs = 0.0;
     bool isPartial = false;             // True for early progressive stage updates (e.g. fast sense before translation)
     bool hasLlmAlignments = false;      // True when `alignments` came from an explicit LLM alignment array (not auto-seed)
+    int matchedSenseIdx = -1;           // Optional 0-based index into extracted offline SenseCandidates when disambiguated
 
     bool hasSentence() const {
         return !sentence.text.empty() || !translation.text.empty();
@@ -579,6 +581,8 @@ struct AppConfig {
 
     // Local dictionaries (relative to exe dir or absolute path)
     std::vector<std::string> dictionaries = { "dicts/ecdict.hdict" };
+    // Multi-dictionary match policy: "first" (primary + backup fallback) or "all" (show all matching dictionaries)
+    std::string dictMatchMode = "all";
     // Include host OS built-in dictionary when available (macOS DictionaryServices: Oxford EN-ZH, Oxford EN, Apple Dict)
     bool useSystemDictionary = true;
 
@@ -627,7 +631,7 @@ struct AppConfig {
                             c.autoDismissOnLeave, c.highlightPickedWord,
                             c.autoReadOnHover, c.ttsAccent, c.ttsVoiceHint,
                             c.ttsProvider, c.ttsCloudEndpoint, c.ttsCloudModel, c.ttsCloudApiKey, c.ttsCloudVoice,
-                            c.dictionaries, c.useSystemDictionary, c.trackpadLookupGesture,
+                            c.dictionaries, c.dictMatchMode, c.useSystemDictionary, c.trackpadLookupGesture,
                             c.uiLanguage, c.sourceLanguages, c.targetLanguage,
                             c.onboardingCompleted, c.onboardingStep,
                             c.launchAtStartup, c.startMinimized, c.historyEnabled,

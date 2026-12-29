@@ -16,7 +16,7 @@ public:
     StarDictReader() = default;
     ~StarDictReader() override { close(); }
 
-    bool open(const std::wstring& ifoPath);
+    bool open(const std::wstring& ifoPath, const std::string& accent = "us");
     void close();
     const std::string& name() const override { return bookName_; }
     size_t entryCount() const override { return entries_.size(); }
@@ -39,6 +39,7 @@ private:
 
     bool loaded_ = false;
     std::string bookName_ = "StarDict";
+    std::string accent_ = "us";
     std::string sameTypeSeq_;
     std::vector<EntryRef> entries_;
 

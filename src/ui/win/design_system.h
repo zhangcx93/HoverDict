@@ -96,6 +96,10 @@ struct UiPalette {
     D2D1_COLOR_F hlHoverUnderline;
     D2D1_COLOR_F hlHoverText;
 
+    // Subtle context-matched dictionary sense highlight (cool sapphire wash + left margin indicator)
+    D2D1_COLOR_F senseMatchBg;
+    D2D1_COLOR_F senseMatchBar;
+
     // Lemma chip & tag pill
     D2D1_COLOR_F lemmaBg;
     D2D1_COLOR_F lemmaBorder;
