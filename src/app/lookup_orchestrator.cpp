@@ -34,7 +34,7 @@ void LookupOrchestrator::start() {
         if (job.cancelFlag && job.cancelFlag->load(std::memory_order_acquire)) return;
         if (job.isParagraphRegion) executeParagraphJob(job);
         else executeLookupJob(job);
-    }, /*comMta=*/true);
+    }, /*comMta=*/true, /*lazy=*/true, /*idleTimeoutMs=*/30000);
 }
 
 void LookupOrchestrator::stop() {
@@ -373,6 +373,10 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     };
 
     const auto tJob0 = std::chrono::steady_clock::now();
+    OcrPickupOptions ocrOpts{ cfgSnap.sourceLanguages, cancelFlag.get() };
+    auto isKnownWord = [this](const std::string& w) {
+        return deps_.dictMgr->containsWord(w);
+    };
     CapturedImage img;
     if (job.hasDirectHit) {
         // Direct in-memory hit on HoverDict's Live Caption overlay: zero DXGI/BitBlt screen capture,
@@ -384,10 +388,13 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         img.monitorRect = disp.monitorRect;
         img.workRect = disp.workRect;
         img.context.surfaceKind = "caption_overlay";
-    } else if (!deps_.capture->captureAroundCursor(job.cursorX, job.cursorY, img)) {
-        logWarn("ScreenCapture failed at (" + std::to_string(job.cursorX) + ", " + std::to_string(job.cursorY) + ")");
-        postMissed(true);
-        return;
+    } else {
+        deps_.ocr->beginDirectPickupAtCursor(job.cursorX, job.cursorY, isKnownWord, ocrOpts);
+        if (!deps_.capture->captureAroundCursor(job.cursorX, job.cursorY, img)) {
+            logWarn("ScreenCapture failed at (" + std::to_string(job.cursorX) + ", " + std::to_string(job.cursorY) + ")");
+            postMissed(true);
+            return;
+        }
     }
     if (cancelFlag->load(std::memory_order_acquire)) return;
     const auto tCapDone = std::chrono::steady_clock::now();
@@ -396,10 +403,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     if (job.hasDirectHit) {
         hit = job.directHit;
     } else {
-        OcrPickupOptions ocrOpts{ cfgSnap.sourceLanguages, cancelFlag.get() };
-        hit = deps_.ocr->recognizeAtCursor(img, [this](const std::string& w) {
-            return deps_.dictMgr->containsWord(w);
-        }, ocrOpts);
+        hit = deps_.ocr->recognizeAtCursor(img, isKnownWord, ocrOpts);
     }
     if (cancelFlag->load(std::memory_order_acquire)) return;
     const auto tOcrDone = std::chrono::steady_clock::now();

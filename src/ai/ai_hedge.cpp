@@ -156,6 +156,58 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
     const int initRem = remMs();
     const int hedgeDelayMs = AdaptiveHedgeTracker::instance().computeDelayMs(
         hedgeKey, p.hasImage, p.isSlowReasoning, false, p.isLocal, initRem);
+    bool specHedgeExhausted = !AdaptiveHedgeTracker::instance().hasToken(hedgeKey);
+
+    // Direct calling-thread fast path when speculative concurrent hedging cannot fire:
+    // 0 child std::threads spawned and 0 15ms wait_for wakeups.
+    if (specHedgeExhausted || initRem < hedgeDelayMs + 1500) {
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+            HttpResponse cancelled;
+            cancelled.error = "Cancelled";
+            return cancelled;
+        }
+        const uint64_t t0Ms = platform::monotonicMs();
+        HttpResponse resp0 = httpPostJson(p.targetUrl, p.bodyStr, p.bearerTok, std::max(500, initRem),
+                                          p.cancelFlag, p.extraHdrs, false);
+        const int dur0 = static_cast<int>(platform::monotonicMs() - t0Ms);
+        if (resp0.ok()) {
+            AdaptiveHedgeTracker::instance().recordSuccess(hedgeKey, dur0);
+            return resp0;
+        }
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+            HttpResponse cancelled;
+            cancelled.error = "Cancelled";
+            return cancelled;
+        }
+        if (!isHedgeTransientFailure(resp0, p.cancelFlag) || remMs() < 2000) {
+            return resp0;
+        }
+        const int sc = resp0.statusCode;
+        logInfo("AI transient failure (" + (sc > 0 ? ("HTTP " + std::to_string(sc)) : resp0.error) + "); retrying once...");
+        if (sc > 0 && !sleepInterruptibleHedgeMs(280, p.cancelFlag)) {
+            HttpResponse cancelled;
+            cancelled.error = "Cancelled";
+            return cancelled;
+        }
+        const int rem1 = remMs();
+        if (rem1 < 1500) {
+            return resp0;
+        }
+        const uint64_t t1Ms = platform::monotonicMs();
+        HttpResponse resp1 = httpPostJson(p.targetUrl, p.bodyStr, p.bearerTok, std::max(500, rem1),
+                                          p.cancelFlag, p.extraHdrs, false);
+        const int dur1 = static_cast<int>(platform::monotonicMs() - t1Ms);
+        if (resp1.ok()) {
+            AdaptiveHedgeTracker::instance().recordSuccess(hedgeKey, dur1);
+            return resp1;
+        }
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+            HttpResponse cancelled;
+            cancelled.error = "Cancelled";
+            return cancelled;
+        }
+        return (resp1.statusCode > 0 || resp0.error == "Cancelled") ? std::move(resp1) : std::move(resp0);
+    }
 
     auto st = std::make_shared<PostRaceState>();
     std::thread t0, t1;
@@ -180,7 +232,6 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
     };
 
     const uint64_t raceStart = platform::monotonicMs();
-    bool specHedgeExhausted = !AdaptiveHedgeTracker::instance().hasToken(hedgeKey);
     launch(0, false, initRem);
 
     int chosen = -1;
@@ -194,13 +245,23 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
             return cancelled;
         }
         std::unique_lock<std::mutex> lk(st->mu);
-        st->cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
+        auto wakePred = [&]() {
             return (!st->started[1] && st->done[0]) ||
                    (st->done[0] && st->resp[0].ok()) ||
                    (st->started[1] && st->done[1] && st->resp[1].ok()) ||
                    (st->done[0] && st->started[1] && st->done[1]) ||
                    (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed));
-        });
+        };
+        if (!p.cancelFlag && (specHedgeExhausted || st->started[1])) {
+            st->cv.wait(lk, wakePred);
+        } else {
+            const uint64_t now = platform::monotonicMs();
+            const uint64_t elapsedBeforeWait = (now >= raceStart) ? (now - raceStart) : 0ULL;
+            const uint64_t untilHedge = (static_cast<uint64_t>(hedgeDelayMs) > elapsedBeforeWait)
+                ? (static_cast<uint64_t>(hedgeDelayMs) - elapsedBeforeWait) : 1ULL;
+            const uint64_t waitMs = p.cancelFlag ? std::min<uint64_t>(15ULL, untilHedge) : untilHedge;
+            st->cv.wait_for(lk, std::chrono::milliseconds(waitMs), wakePred);
+        }
         if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) continue;
 
         const bool d0 = st->done[0];
@@ -294,6 +355,90 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
     const int initRem = remMs();
     const int hedgeDelayMs = AdaptiveHedgeTracker::instance().computeDelayMs(
         hedgeKey, p.hasImage, p.isSlowReasoning, true, p.isLocal, initRem);
+    bool specHedgeExhausted = !AdaptiveHedgeTracker::instance().hasToken(hedgeKey);
+
+    // Direct calling-thread fast path when speculative concurrent hedging cannot fire:
+    // 0 child std::threads spawned and 0 15ms wait_for wakeups.
+    if (specHedgeExhausted || initRem < hedgeDelayMs + 1500) {
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+            out.resp.error = "Cancelled";
+            out.resp.statusCode = 0;
+            return out;
+        }
+        auto runDirectAttempt = [&](int callTimeoutMs, bool& outReceivedBytes) -> HedgedStreamResult {
+            HedgedStreamResult att;
+            outReceivedBytes = false;
+            const uint64_t startMs = platform::monotonicMs();
+            int firstByteMs = -1;
+            SseDeltaExtractor extractor(kind);
+            auto emitChunk = [&](const std::string& delta) {
+                if (delta.empty()) return;
+                att.emittedAny = true;
+                att.accumulated += delta;
+                if (onDelta) onDelta(delta);
+            };
+            att.resp = httpPostJsonStream(
+                p.targetUrl, p.bodyStr, p.bearerTok, std::max(1000, callTimeoutMs),
+                [&](const char* data, size_t len) -> bool {
+                    if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) return false;
+                    if (len > 0) {
+                        if (!outReceivedBytes) {
+                            outReceivedBytes = true;
+                            firstByteMs = static_cast<int>(platform::monotonicMs() - startMs);
+                        }
+                        extractor.feed(data, len, emitChunk);
+                    }
+                    return true;
+                },
+                p.cancelFlag, p.extraHdrs, false);
+            if (att.resp.ok() && !(p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed))) {
+                if (firstByteMs < 0) {
+                    firstByteMs = static_cast<int>(platform::monotonicMs() - startMs);
+                }
+                extractor.finish(emitChunk);
+                att.usageSummary = extractor.usageSummary();
+                att.streamErr = extractor.streamError();
+                att.finishReason = extractor.finishReason();
+                att.truncated = extractor.truncated();
+                AdaptiveHedgeTracker::instance().recordSuccess(hedgeKey, firstByteMs);
+            }
+            return att;
+        };
+
+        bool receivedBytes0 = false;
+        HedgedStreamResult att0 = runDirectAttempt(initRem, receivedBytes0);
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+            out.resp.error = "Cancelled";
+            out.resp.statusCode = 0;
+            return out;
+        }
+        if (att0.resp.ok() || receivedBytes0 ||
+            !isHedgeTransientFailure(att0.resp, p.cancelFlag) || remMs() < 2000) {
+            return att0;
+        }
+        const int sc = att0.resp.statusCode;
+        logInfo("AI stream transient failure (" + (sc > 0 ? ("HTTP " + std::to_string(sc)) : att0.resp.error) + "); retrying once...");
+        if (sc > 0 && !sleepInterruptibleHedgeMs(280, p.cancelFlag)) {
+            out.resp.error = "Cancelled";
+            out.resp.statusCode = 0;
+            return out;
+        }
+        const int rem1 = remMs();
+        if (rem1 < 1500) {
+            return att0;
+        }
+        bool receivedBytes1 = false;
+        HedgedStreamResult att1 = runDirectAttempt(rem1, receivedBytes1);
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+            out.resp.error = "Cancelled";
+            out.resp.statusCode = 0;
+            return out;
+        }
+        if (att1.resp.ok() || receivedBytes1 || att1.resp.statusCode > 0 || att0.resp.error == "Cancelled") {
+            return att1;
+        }
+        return att0;
+    }
 
     auto st = std::make_shared<StreamRaceState>();
     std::thread t0, t1;
@@ -364,7 +509,6 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
     };
 
     const uint64_t raceStart = platform::monotonicMs();
-    bool specHedgeExhausted = !AdaptiveHedgeTracker::instance().hasToken(hedgeKey);
     launch(0, false, initRem);
 
     int chosen = -1;
@@ -378,12 +522,22 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
             return out;
         }
         std::unique_lock<std::mutex> lk(st->mu);
-        st->cv.wait_for(lk, std::chrono::milliseconds(15), [&]() {
+        auto wakePred = [&]() {
             return (st->winner >= 0 && st->slots[st->winner].done) ||
                    (st->winner == -1 && !st->slots[1].started && st->slots[0].done) ||
                    (st->winner == -1 && st->slots[0].done && st->slots[1].started && st->slots[1].done) ||
                    (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed));
-        });
+        };
+        if (!p.cancelFlag && (specHedgeExhausted || st->slots[1].started)) {
+            st->cv.wait(lk, wakePred);
+        } else {
+            const uint64_t now = platform::monotonicMs();
+            const uint64_t elapsedBeforeWait = (now >= raceStart) ? (now - raceStart) : 0ULL;
+            const uint64_t untilHedge = (static_cast<uint64_t>(hedgeDelayMs) > elapsedBeforeWait)
+                ? (static_cast<uint64_t>(hedgeDelayMs) - elapsedBeforeWait) : 1ULL;
+            const uint64_t waitMs = p.cancelFlag ? std::min<uint64_t>(15ULL, untilHedge) : untilHedge;
+            st->cv.wait_for(lk, std::chrono::milliseconds(waitMs), wakePred);
+        }
         if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) continue;
         if (st->winner >= 0) {
             if (st->slots[st->winner].done) { chosen = st->winner; break; }

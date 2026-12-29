@@ -588,19 +588,18 @@ HttpResponse executeRequest(const std::string& method,
                     break;
                 }
                 const uint64_t now = platform::monotonicMs();
-                bool timedOut = false;
-                if (!ctx->headersReceived) {
-                    timedOut = (now >= hdrDeadline);
-                } else if (streamMode) {
-                    timedOut = (now >= hardDeadline) || (now >= ctx->lastActivityMs + idleBudgetMs);
-                } else {
-                    timedOut = (now >= hdrDeadline);
-                }
-                if (timedOut) {
+                const uint64_t activeDeadline = (!ctx->headersReceived || !streamMode)
+                    ? hdrDeadline
+                    : std::min(hardDeadline, ctx->lastActivityMs + idleBudgetMs);
+                if (now >= activeDeadline) {
                     ctx->error = "timed out";
                     break;
                 }
-                ctx->cv.wait_for(lk, std::chrono::milliseconds(15));
+                const uint64_t remainingMs = activeDeadline - now;
+                const uint64_t waitMs = cancelFlag
+                    ? std::min<uint64_t>(remainingMs, 35ULL)
+                    : remainingMs;
+                ctx->cv.wait_for(lk, std::chrono::milliseconds(waitMs));
             }
             const bool needAbortTask = !ctx->done;
             // Detach caller-owned callback/cancel pointers and wait for any in-flight chunk callback
@@ -750,7 +749,11 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
                     lk.lock();
                     break;
                 }
-                ctx->cv.wait_for(lk, std::chrono::milliseconds(30));
+                if (cancelFlag) {
+                    ctx->cv.wait_for(lk, std::chrono::milliseconds(35));
+                } else {
+                    ctx->cv.wait(lk, [&]() { return ctx->done; });
+                }
             }
             // Detach caller-owned pointers and close file under ctx->mu so any late
             // NSURLSession delegate callback cannot touch them after we return.

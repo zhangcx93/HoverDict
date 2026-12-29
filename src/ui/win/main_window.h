@@ -63,6 +63,7 @@ public:
     bool aiReady() const { return aiReady_; }
     void applyAiResult(uint64_t reqId, const AiExplainResult& ai,
                        const DictEntry* correctedDict = nullptr, uint64_t resolvedHistoryId = 0);
+    void cancelPendingAiLoading();
     std::string displayedHeadword() const { return !dict_.headword.empty() ? dict_.headword : currentQuery_; }
     const std::string& displayedTypoOriginal() const { return dict_.typoOriginal; }
     void onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart);

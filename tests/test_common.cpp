@@ -10,6 +10,8 @@
 #include "common/i18n_internal.h"
 #include "common/json_lite.h"
 #include "common/key_codes.h"
+#include "common/latest_worker.h"
+#include "common/log.h"
 #include "common/startup.h"
 #include "common/types.h"
 #include "common/updater.h"
@@ -160,6 +162,166 @@ void testPlatformAndAsyncPrimitives() {
     EXPECT_TRUE(u1 != 0 && u2 != 0 && u1 != u2);
     upd.removeObserver(u2);
     upd.removeObserver(u1);
+
+    auto waitUntil = [](const std::function<bool()>& pred, uint64_t timeoutMs = 2500ULL) {
+        const uint64_t deadline = platform::monotonicMs() + timeoutMs;
+        while (platform::monotonicMs() < deadline) {
+            if (pred()) return true;
+            platform::sleepMs(5);
+        }
+        return pred();
+    };
+
+    // AsyncDownloadSlot: thread-safe assignment + opportunistic reap of finished worker
+    {
+        std::atomic<bool> doneFlag{ false };
+        EXPECT_TRUE(slot.start(nullptr,
+            [](TestSnap& s) { s.progress = 10; },
+            [&](std::atomic<bool>&) {
+                slot.update([](TestSnap& s) { s.progress = 100; s.active = false; });
+                doneFlag.store(true, std::memory_order_release);
+            }));
+        EXPECT_TRUE(waitUntil([&]() { return doneFlag.load(std::memory_order_acquire) && !slot.isActive(); }));
+        EXPECT_EQ(slot.snapshot().progress, 100);
+        slot.cancelAndJoin();
+    }
+
+    // LatestSlotWorker: lazy start, latest-slot coalescing, 40ms auto-retirement, respawn, and flushAndStop()
+    {
+        LatestSlotWorker<int> worker;
+        std::mutex m;
+        std::condition_variable cv;
+        bool holdGate = true;
+        bool inFirstJob = false;
+        std::vector<int> executed;
+
+        worker.start([&](int& job, const std::atomic<bool>&) {
+            std::unique_lock<std::mutex> lk(m);
+            if (job == 0) {
+                inFirstJob = true;
+                cv.notify_all();
+                cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return !holdGate; });
+            }
+            executed.push_back(job);
+            cv.notify_all();
+        }, false, true, 40);
+        EXPECT_TRUE(worker.isRunning() && !worker.isWorkerActiveForTest());
+
+        worker.submit(0);
+        {
+            std::unique_lock<std::mutex> lk(m);
+            EXPECT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return inFirstJob; }));
+        }
+        EXPECT_TRUE(worker.isWorkerActiveForTest());
+        for (int v = 1; v <= 5; ++v) worker.submit(v);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            holdGate = false;
+        }
+        cv.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(m);
+            EXPECT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return executed.size() == 2; }));
+        }
+        EXPECT_EQ(executed, (std::vector<int>{ 0, 5 }));
+        EXPECT_TRUE(waitUntil([&]() { return !worker.isWorkerActiveForTest(); }));
+        EXPECT_TRUE(worker.isRunning());
+
+        // Respawn seamlessly after idle retirement
+        worker.submit(42);
+        {
+            std::unique_lock<std::mutex> lk(m);
+            EXPECT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return executed.size() == 3; }));
+        }
+        EXPECT_EQ(executed.back(), 42);
+
+        // flushAndStop() guarantees pending job runs before stop completes
+        {
+            std::lock_guard<std::mutex> lk(m);
+            holdGate = true;
+            inFirstJob = false;
+        }
+        worker.submit(0);
+        {
+            std::unique_lock<std::mutex> lk(m);
+            EXPECT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return inFirstJob; }));
+        }
+        worker.submit(99);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            holdGate = false;
+        }
+        cv.notify_all();
+        worker.flushAndStop();
+        EXPECT_FALSE(worker.isRunning() || worker.isWorkerActiveForTest());
+        EXPECT_EQ(executed.back(), 99);
+    }
+
+    // BoundedTaskWorker: lazy start, chained task submission, 40ms auto-retirement, and respawn
+    {
+        BoundedTaskWorker bw(8);
+        bw.start(40);
+        EXPECT_FALSE(bw.isWorkerActiveForTest());
+
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<int> order;
+        auto pushVal = [&](int v) {
+            std::lock_guard<std::mutex> lk(m);
+            order.push_back(v);
+            cv.notify_all();
+        };
+
+        bw.submit([&](const std::atomic<bool>&) {
+            pushVal(1);
+            bw.submit([&](const std::atomic<bool>&) { pushVal(2); });
+        });
+        {
+            std::unique_lock<std::mutex> lk(m);
+            EXPECT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return order.size() == 2; }));
+        }
+        EXPECT_EQ(order, (std::vector<int>{ 1, 2 }));
+        EXPECT_TRUE(waitUntil([&]() { return !bw.isWorkerActiveForTest(); }));
+
+        bw.submit([&](const std::atomic<bool>&) { pushVal(3); });
+        {
+            std::unique_lock<std::mutex> lk(m);
+            EXPECT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return order.size() == 3; }));
+        }
+        EXPECT_EQ(order.back(), 3);
+        bw.stop();
+        EXPECT_FALSE(bw.isWorkerActiveForTest());
+    }
+
+    // Logger: lazy writer start, 40ms idle auto-retirement, respawn on subsequent log(), and post-shutdown guard
+    {
+        const std::wstring tmpLog = tempTestDirW() + L"hoverdict_test_lazy_logger.log";
+        removeFileIfExistsW(tmpLog);
+        Logger testLog;
+        testLog.setIdleTimeoutForTest(40);
+        testLog.init(tmpLog);
+        EXPECT_FALSE(testLog.isWriterActiveForTest());
+
+        testLog.log("INFO", "first-lazy-entry");
+        EXPECT_TRUE(waitUntil([&]() { return !testLog.isWriterActiveForTest(); }));
+
+        auto readLog = [&]() {
+            std::ifstream ifs(fsPathFromWide(tmpLog), std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        };
+        EXPECT_TRUE(readLog().find("first-lazy-entry") != std::string::npos);
+
+        testLog.log("INFO", "respawned-entry");
+        EXPECT_TRUE(waitUntil([&]() { return !testLog.isWriterActiveForTest(); }));
+        testLog.shutdown();
+        testLog.log("WARN", "ignored-after-shutdown");
+        EXPECT_FALSE(testLog.isWriterActiveForTest());
+
+        const std::string finalLog = readLog();
+        EXPECT_TRUE(finalLog.find("respawned-entry") != std::string::npos);
+        EXPECT_TRUE(finalLog.find("ignored-after-shutdown") == std::string::npos);
+        removeFileIfExistsW(tmpLog);
+    }
 }
 
 void testI18nFullCatalogInvariants() {

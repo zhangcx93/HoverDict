@@ -867,8 +867,87 @@ void testMacSystemDictParser() {
     EXPECT_EQ(e4.headword, std::string("macOS"));
     EXPECT_TRUE(!e4.senses.empty() && e4.senses[0].zh.find("operating system") != std::string::npos);
 
+    // Heteronym pre-pipe & mid-body POS + phonetics ("record A. noun | ... | ... B. transitive verb | ... | ...")
+    DictEntry eHetZh, eHetOde, eNoadRec, eNoadApple;
+    const std::string oxRecord =
+        "record A. noun | BrE \xCB\x88r\xC9\x9Bk\xC9\x94\xCB\x90""d, AmE \xCB\x88r\xC9\x9Bk\xC9\x99rd | "
+        "\xE2\x91\xA0 (of facts) \xE8\xAE\xB0\xE5\xBD\x95 j\xC3\xAC""l\xC3\xB9 "
+        "\xE2\x91\xA1 Sport \xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xAA\xE5\xBD\x95 "
+        "B. transitive verb | BrE r\xC9\xAA\xCB\x88k\xC9\x94\xCB\x90""d, AmE r\xC9\x99\xCB\x88k\xC9\x94rd | "
+        "\xE2\x91\xA0 (keep account of) \xE8\xAE\xB0\xE5\xBD\x95 j\xC3\xAC""l\xC3\xB9 "
+        "\xE2\x91\xA1 (on tape, video, CD) \xE5\xBD\x95\xE5\x88\xB6 l\xC3\xB9""zh\xC3\xAC \xE2\x80\xB9music, film\xE2\x80\xBA";
+    EXPECT_TRUE(parseMacSystemDictDefinition("record", oxRecord, "us", eHetZh, "Oxford EN-ZH"));
+    EXPECT_EQ(eHetZh.headword, std::string("record"));
+    EXPECT_TRUE(eHetZh.lemma.empty());
+    EXPECT_EQ(eHetZh.dictBlocks[0].fullSections.size(), static_cast<size_t>(2));
+    EXPECT_EQ(eHetZh.dictBlocks[0].fullSections[0].heading, std::string("n."));
+    EXPECT_EQ(eHetZh.dictBlocks[0].fullSections[0].lines.size(), static_cast<size_t>(2));
+    EXPECT_EQ(eHetZh.dictBlocks[0].fullSections[1].heading, std::string("vt."));
+    EXPECT_EQ(eHetZh.dictBlocks[0].fullSections[1].lines.size(), static_cast<size_t>(2));
+    EXPECT_TRUE(eHetZh.dictBlocks[0].fullSections[1].lines[0].find("/r\xC9\x99\xCB\x88k\xC9\x94rd/") != std::string::npos);
+
+    const std::string odeRecord =
+        "record noun | \xCB\x88r\xC9\x9Bk\xC9\x94\xCB\x90""d | 1 a piece of evidence about the past. "
+        "2 the best performance of its kind: he held the world record. "
+        "verb [with object] | r\xC9\xAA\xCB\x88k\xC9\x94\xCB\x90""d | 1 set down in writing for later reference. "
+        "2 convert (sound or a performance) into a permanent form for reproduction.";
+    EXPECT_TRUE(parseMacSystemDictDefinition("record", odeRecord, "uk", eHetOde, "Oxford Dictionary of English"));
+    EXPECT_EQ(eHetOde.headword, std::string("record"));
+    EXPECT_TRUE(eHetOde.lemma.empty());
+    EXPECT_EQ(eHetOde.dictBlocks[0].fullSections.size(), static_cast<size_t>(2));
+    EXPECT_EQ(eHetOde.dictBlocks[0].fullSections[0].heading, std::string("n."));
+    EXPECT_EQ(eHetOde.dictBlocks[0].fullSections[0].lines.size(), static_cast<size_t>(2));
+    EXPECT_EQ(eHetOde.dictBlocks[0].fullSections[1].heading, std::string("v."));
+    EXPECT_EQ(eHetOde.dictBlocks[0].fullSections[1].lines.size(), static_cast<size_t>(2));
+
+    // NOAD syllable-dot headwords ("apple ap·ple", "record rec·ordnoun") & homograph merging ("bank 1" + "bank 2")
+    EXPECT_TRUE(parseMacSystemDictDefinition("apple", "apple ap\xC2\xB7ple | \xCB\x88""ap(\xC9\x99)l | noun 1 the round fruit of a tree.", "us", eNoadApple, "NOAD"));
+    EXPECT_EQ(eNoadApple.headword, std::string("apple"));
+    EXPECT_TRUE(eNoadApple.lemma.empty());
+
+    EXPECT_TRUE(parseMacSystemDictDefinition("record", "record rec\xC2\xB7ordnoun | \xCB\x88rek\xC9\x99rd | 1 a piece of evidence.", "us", eNoadRec, "NOAD"));
+    EXPECT_EQ(eNoadRec.headword, std::string("record"));
+    EXPECT_TRUE(eNoadRec.lemma.empty());
+    EXPECT_EQ(eNoadRec.dictBlocks[0].fullSections[0].heading, std::string("n."));
+
+    DictEntry b1, b2, goEntry, wentStub;
+    EXPECT_TRUE(parseMacSystemDictDefinition("bank", "bank 1 | ba\xC5\x8Bk | noun 1 the land alongside a river. ORIGIN Old Norse.", "us", b1, "ODE"));
+    EXPECT_TRUE(parseMacSystemDictDefinition("bank", "bank 2 | ba\xC5\x8Bk | noun 1 a financial establishment that uses money deposited by customers.", "us", b2, "ODE"));
+    mergeMacSystemDictHomograph(b1, std::move(b2));
+    EXPECT_EQ(b1.dictBlocks[0].fullSections.size(), static_cast<size_t>(3));
+    EXPECT_EQ(b1.dictBlocks[0].fullSections[0].heading, std::string("n."));
+    EXPECT_EQ(b1.dictBlocks[0].fullSections[1].heading, std::string("n."));
+    EXPECT_EQ(b1.dictBlocks[0].fullSections[2].heading, std::string("ORIGIN"));
+
+    EXPECT_TRUE(parseMacSystemDictDefinition("went", "go | AmE \xC9\xA1o\xCA\x8A | intransitive verb \xE2\x91\xA0 (move) \xE5\x8E\xBB q\xC3\xB9", "us", goEntry, "Oxford EN-ZH"));
+    EXPECT_TRUE(parseMacSystemDictDefinition("went", "went | AmE w\xC9\x9Bnt | past tense \xE2\x86\x92 go A, B", "us", wentStub, "Oxford EN-ZH"));
+    mergeMacSystemDictHomograph(goEntry, std::move(wentStub), /*extraMatchesExactQuery=*/true);
+    EXPECT_EQ(goEntry.lemma, std::string("go"));
+    EXPECT_EQ(goEntry.phonetic, std::string("w\xC9\x9Bnt"));
+    EXPECT_EQ(goEntry.dictBlocks[0].fullSections.size(), static_cast<size_t>(1));
+
 #ifdef __APPLE__
     EXPECT_TRUE(isSystemDictAvailable());
+    const auto activeSys = listActiveSystemDictionaries();
+    const auto installedSys = listInstalledSystemDictionaries();
+    EXPECT_TRUE(installedSys.size() >= activeSys.size());
+
+    if (!activeSys.empty()) {
+        AppConfig migCfg;
+        migCfg.useSystemDictionary = true;
+        migCfg.dictionaries = { "dicts/ecdict.hdict" };
+        normalizeSystemDictionariesInConfig(migCfg);
+        EXPECT_TRUE(migCfg.useSystemDictionary);
+        EXPECT_TRUE(isMacSystemDictItemToken(migCfg.dictionaries.front()));
+        EXPECT_EQ(migCfg.dictionaries.back(), std::string("dicts/ecdict.hdict"));
+
+        DictManager dmSingle;
+        dmSingle.loadFromPaths({ activeSys[0].token }, /*includeSystemDict=*/false, "us");
+        EXPECT_TRUE(dmSingle.hasSystemDictionary());
+        EXPECT_EQ(dmSingle.loadedInfo().size(), static_cast<size_t>(1));
+        EXPECT_EQ(dmSingle.loadedInfo()[0].path, activeSys[0].token);
+    }
+
     DictManager dmSys;
     dmSys.loadFromPaths({}, /*includeSystemDict=*/true, "us");
     EXPECT_TRUE(dmSys.hasSystemDictionary());
@@ -879,6 +958,8 @@ void testMacSystemDictParser() {
         const DictEntry cachedHit = dmSys.lookup("ephemeral");
         EXPECT_TRUE(cachedHit.found && cachedHit.dictBlocks.size() == liveHit.dictBlocks.size());
         EXPECT_TRUE(dmSys.containsWord("ephemeral"));
+        const DictEntry bankHit = dmSys.lookup("bank");
+        EXPECT_TRUE(bankHit.found && !bankHit.dictBlocks.empty());
         const auto activeNames = listActiveSystemDictionaryNames();
         if (activeNames.size() >= 2) {
             const DictEntry multiLive = dmSys.lookup("apple");

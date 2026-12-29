@@ -210,12 +210,6 @@ CjkGlyphMatcher::~CjkGlyphMatcher() {
 
 void CjkGlyphMatcher::stop() {
     stopFlag_.store(true, std::memory_order_release);
-    std::thread toJoin;
-    {
-        std::lock_guard<std::mutex> lock(threadMu_);
-        toJoin = std::move(buildThread_);
-    }
-    if (toJoin.joinable()) toJoin.join();
 }
 
 size_t CjkGlyphMatcher::indexedCharCount() const {
@@ -319,6 +313,7 @@ void CjkGlyphMatcher::saveCache(const std::wstring& cachePath, const IndexData& 
 
 bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& codepoints,
                                                const std::atomic<bool>& stopFlag,
+                                               const std::atomic<bool>* cancelFlag,
                                                IndexData& out) {
     if (codepoints.empty()) return false;
 
@@ -347,7 +342,9 @@ bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& code
         if (!rasterizer.hasFont(f)) continue;
 
         for (size_t i = 0; i < n; ++i) {
-            if ((i & 255) == 0 && stopFlag.load(std::memory_order_acquire)) {
+            if ((i & 255) == 0 &&
+                (stopFlag.load(std::memory_order_acquire) ||
+                 (cancelFlag && cancelFlag->load(std::memory_order_acquire)))) {
                 cancelled = true;
                 break;
             }
@@ -372,14 +369,13 @@ bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& code
 
 void CjkGlyphMatcher::buildSync(const std::function<bool(const std::string&)>& isKnownChar,
                                 const std::wstring& cachePath) {
-    stop();
     stopFlag_.store(false, std::memory_order_release);
     auto cps = collectCodepoints(isKnownChar);
     const uint64_t hash = computePoolHash(cps);
 
     auto data = std::make_shared<IndexData>();
     if (!loadCacheLocked(cachePath, hash, *data)) {
-        if (!buildIndexFromCodepoints(cps, stopFlag_, *data)) return;
+        if (!buildIndexFromCodepoints(cps, stopFlag_, nullptr, *data)) return;
         saveCache(cachePath, *data);
     }
     {
@@ -389,38 +385,41 @@ void CjkGlyphMatcher::buildSync(const std::function<bool(const std::string&)>& i
     ready_.store(true, std::memory_order_release);
 }
 
-void CjkGlyphMatcher::warmupAsync(std::vector<uint32_t> codepoints, std::wstring cachePath) {
+void CjkGlyphMatcher::warmup(std::vector<uint32_t> codepoints,
+                             std::wstring cachePath,
+                             const std::atomic<bool>* cancelFlag) {
     if (codepoints.empty()) return;
+    auto isCancelled = [&]() {
+        return stopFlag_.load(std::memory_order_acquire) ||
+               (cancelFlag && cancelFlag->load(std::memory_order_acquire));
+    };
+    stopFlag_.store(false, std::memory_order_release);
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return;
+
     const uint64_t hash = computePoolHash(codepoints);
     {
         std::lock_guard<std::mutex> lock(dataMu_);
         if (index_ && index_->poolHash == hash) return; // Already built for this exact pool
     }
 
-    stop();
-    stopFlag_.store(false, std::memory_order_release);
-    std::lock_guard<std::mutex> tLock(threadMu_);
-    buildThread_ = std::thread([this, cps = std::move(codepoints), path = std::move(cachePath), hash]() {
-        platform::setCurrentThreadLowPriority();
-        auto t0 = std::chrono::steady_clock::now();
-        auto data = std::make_shared<IndexData>();
-        bool fromCache = loadCacheLocked(path, hash, *data);
-        if (!fromCache) {
-            if (!buildIndexFromCodepoints(cps, stopFlag_, *data)) return;
-            if (stopFlag_.load(std::memory_order_acquire)) return;
-            saveCache(path, *data);
-        }
-        if (stopFlag_.load(std::memory_order_acquire)) return;
-        {
-            std::lock_guard<std::mutex> lock(dataMu_);
-            index_ = std::move(data);
-        }
-        ready_.store(true, std::memory_order_release);
-        const int ms = static_cast<int>(
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        logInfo("CJK pixel-stroke glyph index ready (" + std::to_string(cps.size()) +
-                " chars, " + (fromCache ? "cache" : "built") + " in " + std::to_string(ms) + "ms)");
-    });
+    auto t0 = std::chrono::steady_clock::now();
+    auto data = std::make_shared<IndexData>();
+    const bool fromCache = loadCacheLocked(cachePath, hash, *data);
+    if (!fromCache) {
+        if (!buildIndexFromCodepoints(codepoints, stopFlag_, cancelFlag, *data)) return;
+        if (isCancelled()) return;
+        saveCache(cachePath, *data);
+    }
+    if (isCancelled()) return;
+    {
+        std::lock_guard<std::mutex> lock(dataMu_);
+        index_ = std::move(data);
+    }
+    ready_.store(true, std::memory_order_release);
+    const int ms = static_cast<int>(
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    logInfo("CJK pixel-stroke glyph index ready (" + std::to_string(codepoints.size()) +
+            " chars, " + (fromCache ? "cache" : "built") + " in " + std::to_string(ms) + "ms)");
 }
 
 CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,

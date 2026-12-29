@@ -149,6 +149,7 @@ int main(int argc, char** argv) {
         HOVERDICT_SUITE(testGeminiLiveRolloverAndTokenInvariants),
         HOVERDICT_SUITE(testOpenAiRealtimeSessionInvariants),
         HOVERDICT_SUITE(testCaptionTranslationPoolConcurrencyAndInvariants),
+        HOVERDICT_SUITE(testCaptionWorkerLifecycleAndZeroIdleThreads),
         HOVERDICT_SUITE(testLocalSpeechStreamAndFallbackPipeline),
     };
 

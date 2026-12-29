@@ -8,7 +8,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace hoverdict {
@@ -49,7 +48,9 @@ public:
     // quantized DEF index synchronously (for unit tests) or asynchronously on a background thread.
     void buildSync(const std::function<bool(const std::string&)>& isKnownChar,
                    const std::wstring& cachePath = {});
-    void warmupAsync(std::vector<uint32_t> codepoints, std::wstring cachePath = {});
+    void warmup(std::vector<uint32_t> codepoints,
+                std::wstring cachePath = {},
+                const std::atomic<bool>* cancelFlag = nullptr);
     void stop();
 
     bool isReady() const { return ready_.load(std::memory_order_acquire); }
@@ -91,14 +92,13 @@ private:
     void saveCache(const std::wstring& cachePath, const IndexData& data) const;
     static bool buildIndexFromCodepoints(const std::vector<uint32_t>& codepoints,
                                          const std::atomic<bool>& stopFlag,
+                                         const std::atomic<bool>* cancelFlag,
                                          IndexData& out);
 
     std::atomic<bool> ready_{ false };
     std::atomic<bool> stopFlag_{ false };
     mutable std::mutex dataMu_;
     std::shared_ptr<const IndexData> index_;
-    std::mutex threadMu_;
-    std::thread buildThread_;
 };
 
 } // namespace hoverdict

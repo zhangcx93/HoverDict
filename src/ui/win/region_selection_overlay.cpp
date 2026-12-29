@@ -123,6 +123,7 @@ void RegionSelectionOverlay::stopSnipModeInternal() {
     if (veilHwnd_ && GetCapture() == veilHwnd_) ReleaseCapture();
     if (hintHwnd_) ShowWindow(hintHwnd_, SW_HIDE);
     if (veilHwnd_) ShowWindow(veilHwnd_, SW_HIDE);
+    if (onSnipHidden_) onSnipHidden_();
 }
 
 void RegionSelectionOverlay::hideImmediate() {

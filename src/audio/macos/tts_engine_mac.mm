@@ -166,6 +166,16 @@ struct MacTtsRuntime {
     NSArray<AVSpeechSynthesisVoice*>* cachedVoices = nil;
     uint64_t voicesCachedAtMs = 0;
     NSMutableDictionary<NSString*, AVSpeechSynthesisVoice*>* voiceCache = nil;
+
+    dispatch_queue_t ensureStreamQueue() {
+        std::lock_guard<std::mutex> lk(cancelMu);
+        if (!streamQueue) {
+            dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+            streamQueue = dispatch_queue_create("com.hoverdict.tts.stream", attr);
+        }
+        return streamQueue;
+    }
 };
 
 std::mutex& registryMu() {
@@ -360,9 +370,6 @@ void TtsEngine::start(StateCallback onStateChanged) {
     stop();
     auto rt = std::make_shared<MacTtsRuntime>();
     rt->onState = std::move(onStateChanged);
-    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
-        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
-    rt->streamQueue = dispatch_queue_create("com.hoverdict.tts.stream", attr);
     {
         std::lock_guard<std::mutex> lock(mu_);
         onState_ = rt->onState;
@@ -372,8 +379,8 @@ void TtsEngine::start(StateCallback onStateChanged) {
         std::lock_guard<std::mutex> lk(registryMu());
         runtimeRegistry()[this] = rt;
     }
-    // Defer AVSpeechSynthesizer initialization until the first speakAsync() call so standby
-    // never spawns macOS's MauiAUSP XPC helper or opens an idle audiomxd audio session.
+    // Defer both AVSpeechSynthesizer and streamQueue initialization until actual playback so standby
+    // never spawns macOS's MauiAUSP XPC helper, opens an idle audiomxd session, or creates idle GCD queues.
 }
 
 void TtsEngine::stop() {
@@ -471,6 +478,10 @@ void TtsEngine::unloadLocalRuntimeBlocking() {
     if (localRuntime_) localRuntime_->stopImmediate();
 }
 
+bool TtsEngine::isLocalRuntimeRunning() const {
+    return localRuntime_ && localRuntime_->isRunning();
+}
+
 uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langHint) {
     std::string trimmed = trimAscii(text);
     if (trimmed.empty()) return 0;
@@ -551,7 +562,7 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
         std::function<TtsStreamResult(TtsPcmChunkCallback)> synthFn,
         const char* kindLabel,
         std::string modelLabel) {
-        dispatch_async(rt->streamQueue, ^{
+        dispatch_async(rt->ensureStreamQueue(), ^{
             auto isSuperseded = [&]() -> bool {
                 return !rt->alive.load(std::memory_order_acquire) ||
                        rt->latestGen.load(std::memory_order_acquire) != gen ||

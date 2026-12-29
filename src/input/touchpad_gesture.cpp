@@ -83,6 +83,9 @@ TouchpadGestureEvent TouchpadGestureRecognizer::processFrame(const TouchpadFrame
     if (frame.timestampMs >= sessionStartMs_ && (frame.timestampMs - sessionStartMs_) > (kMaxTapDurationMs + 40ULL)) {
         invalidated_ = true;
     }
+    if (invalidated_) {
+        return TouchpadGestureEvent::None;
+    }
 
     constexpr float kMaxMoveSq = kMaxTapMoveNorm * kMaxTapMoveNorm;
     for (const auto& c : frame.contacts) {

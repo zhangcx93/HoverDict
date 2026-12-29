@@ -3,8 +3,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 namespace hoverdict {
 namespace platform {
@@ -110,21 +114,219 @@ uint32_t queryMonitorRefreshHzAtPoint(POINT ptScreen) {
     return queryMonitorRefreshHzCached(hMon);
 }
 
-struct VsyncFramePacer::State {
+namespace {
+
+struct PacerSlot {
     HWND targetHwnd = nullptr;
     UINT tickMsg = 0;
-    HANDLE wakeEvent = nullptr;
-    HANDLE interruptEvent = nullptr;
-    HANDLE ackEvent = nullptr;
-    std::atomic<bool> stop{ false };
     std::atomic<bool> active{ false };
     std::atomic<bool> singleFrame{ false };
     std::atomic<bool> tickQueued{ false };
     std::atomic<uint32_t> fallbackWaitMs{ 16 };
     std::atomic<HMONITOR> lastMonitor{ nullptr };
     std::atomic<uint32_t> lastMonitorEpoch{ 0 };
-    std::thread worker;
 };
+
+// Process-wide compositor VBlank multiplexer across all VsyncFramePacer windows:
+// spawns at most 1 worker thread on demand, auto-retires after 2000ms with 0 active slots,
+// and stops immediately when the last registered slot shuts down.
+class CompositorClockCoordinator {
+public:
+    static CompositorClockCoordinator& instance() {
+        static CompositorClockCoordinator* s = new CompositorClockCoordinator();
+        return *s;
+    }
+
+    bool registerSlot(PacerSlot* slot) {
+        if (!slot) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!interruptEvent_) {
+            interruptEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!interruptEvent_) return false;
+        }
+        slots_.push_back(slot);
+        return true;
+    }
+
+    void unregisterSlot(PacerSlot* slot) {
+        if (!slot) return;
+        std::thread toJoin;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            slots_.erase(std::remove(slots_.begin(), slots_.end(), slot), slots_.end());
+            if (!slots_.empty()) {
+                if (!hasAnyWorkLocked() && interruptEvent_) SetEvent(interruptEvent_);
+                cv_.notify_all();
+                return;
+            }
+            if (interruptEvent_) SetEvent(interruptEvent_);
+            cv_.notify_all();
+            doneCv_.wait(lk, [this]() { return !workerActive_ || !slots_.empty(); });
+            if (!workerActive_ && slots_.empty()) {
+                toJoin = std::move(worker_);
+            }
+        }
+        if (toJoin.joinable()) toJoin.join();
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slots_.empty() && !workerActive_ && !worker_.joinable() && interruptEvent_) {
+            CloseHandle(interruptEvent_);
+            interruptEvent_ = nullptr;
+        }
+    }
+
+    void notifySlotChanged(bool mayNeedWorker) {
+        std::thread retired;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const bool anyWork = hasAnyWorkLocked();
+            if (mayNeedWorker && anyWork && !workerActive_ && !slots_.empty() && interruptEvent_) {
+                retired = std::move(worker_);
+                HANDLE ev = interruptEvent_;
+                worker_ = std::thread([this, ev]() { workerLoop(ev); });
+                workerActive_ = true;
+            } else if (!anyWork && interruptEvent_) {
+                SetEvent(interruptEvent_);
+            }
+        }
+        cv_.notify_all();
+        if (retired.joinable()) retired.join();
+    }
+
+private:
+    bool hasAnyWorkLocked() const {
+        for (const PacerSlot* s : slots_) {
+            if (s->active.load(std::memory_order_acquire) ||
+                s->singleFrame.load(std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool hasAnyReadyForVblankLocked() const {
+        for (const PacerSlot* s : slots_) {
+            if ((s->active.load(std::memory_order_acquire) ||
+                 s->singleFrame.load(std::memory_order_acquire)) &&
+                !s->tickQueued.load(std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void workerLoop(HANDLE interruptEv) {
+        const auto& dcomp = getDCompClockApi();
+        bool boosted = false;
+        auto setBoost = [&](bool want) {
+            if (boosted == want) return;
+            if (dcomp.boostClock) dcomp.boostClock(want ? TRUE : FALSE);
+            boosted = want;
+        };
+
+        while (true) {
+            bool anyContinuous = false;
+            bool anyWork = false;
+            bool anyReady = false;
+            DWORD minFbMs = 33u;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (slots_.empty()) {
+                    workerActive_ = false;
+                    doneCv_.notify_all();
+                    lk.unlock();
+                    setBoost(false);
+                    return;
+                }
+                for (const PacerSlot* s : slots_) {
+                    const bool act = s->active.load(std::memory_order_acquire);
+                    const bool one = s->singleFrame.load(std::memory_order_acquire);
+                    if (!act && !one) continue;
+                    anyWork = true;
+                    if (act) anyContinuous = true;
+                    if (!s->tickQueued.load(std::memory_order_acquire)) {
+                        anyReady = true;
+                        const DWORD fb = std::clamp<DWORD>(
+                            s->fallbackWaitMs.load(std::memory_order_relaxed), 2u, 33u);
+                        if (fb < minFbMs) minFbMs = fb;
+                    }
+                }
+
+                if (!anyWork) {
+                    setBoost(false);
+                    if (!cv_.wait_for(lk, std::chrono::milliseconds(2000),
+                                      [this]() { return slots_.empty() || hasAnyWorkLocked(); })) {
+                        if (slots_.empty() || !hasAnyWorkLocked()) {
+                            workerActive_ = false;
+                            doneCv_.notify_all();
+                            lk.unlock();
+                            return;
+                        }
+                    }
+                    continue;
+                }
+
+                if (!anyReady) {
+                    setBoost(anyContinuous);
+                    cv_.wait_for(lk, std::chrono::milliseconds(250), [this]() {
+                        return slots_.empty() || !hasAnyWorkLocked() || hasAnyReadyForVblankLocked();
+                    });
+                    continue;
+                }
+
+                ResetEvent(interruptEv);
+            }
+
+            setBoost(anyContinuous);
+
+            if (dcomp.waitForClock) {
+                const DWORD clockTimeoutMs = std::clamp<DWORD>(minFbMs + 6u, 8u, 25u);
+                const DWORD rc = dcomp.waitForClock(1, &interruptEv, clockTimeoutMs);
+                if (rc == WAIT_OBJECT_0) {
+                    continue;
+                }
+                if (rc != WAIT_OBJECT_0 + 1 && rc != WAIT_TIMEOUT) {
+                    if (WaitForSingleObject(interruptEv, minFbMs) == WAIT_OBJECT_0) continue;
+                }
+            } else {
+                if (FAILED(DwmFlush())) {
+                    if (WaitForSingleObject(interruptEv, minFbMs) == WAIT_OBJECT_0) continue;
+                }
+            }
+
+            std::lock_guard<std::mutex> postLk(mu_);
+            for (PacerSlot* st : slots_) {
+                if (!st->active.load(std::memory_order_acquire) &&
+                    !st->singleFrame.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                // Only consume singleFrame once tickQueued transitions false -> true so a single-frame
+                // request arriving while a previous tick is still unacknowledged is never dropped.
+                if (!st->tickQueued.exchange(true, std::memory_order_acq_rel)) {
+                    const bool consumedOne = st->singleFrame.exchange(false, std::memory_order_acq_rel);
+                    if (!st->active.load(std::memory_order_acquire) && !consumedOne) {
+                        st->tickQueued.store(false, std::memory_order_release);
+                        continue;
+                    }
+                    if (!PostMessageW(st->targetHwnd, st->tickMsg, 0, 0)) {
+                        st->tickQueued.store(false, std::memory_order_release);
+                    }
+                }
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable doneCv_;
+    HANDLE interruptEvent_ = nullptr;
+    std::vector<PacerSlot*> slots_;
+    bool workerActive_ = false;
+    std::thread worker_;
+};
+
+} // namespace
+
+struct VsyncFramePacer::State : PacerSlot {};
 
 bool VsyncFramePacer::start(HWND targetHwnd, UINT tickMessage) {
     shutdown();
@@ -133,88 +335,13 @@ bool VsyncFramePacer::start(HWND targetHwnd, UINT tickMessage) {
     auto* st = new State();
     st->targetHwnd = targetHwnd;
     st->tickMsg = tickMessage;
-    st->wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    st->interruptEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    st->ackEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!st->wakeEvent || !st->interruptEvent || !st->ackEvent) {
-        if (st->wakeEvent) CloseHandle(st->wakeEvent);
-        if (st->interruptEvent) CloseHandle(st->interruptEvent);
-        if (st->ackEvent) CloseHandle(st->ackEvent);
+    if (!CompositorClockCoordinator::instance().registerSlot(st)) {
         delete st;
         return false;
     }
 
     state_ = st;
     updateTargetMonitor(targetHwnd);
-    st->worker = std::thread([st]() {
-        const auto& dcomp = getDCompClockApi();
-        bool boosted = false;
-
-        auto setBoost = [&](bool want) {
-            if (boosted == want) return;
-            if (dcomp.boostClock) dcomp.boostClock(want ? TRUE : FALSE);
-            boosted = want;
-        };
-
-        while (!st->stop.load(std::memory_order_acquire)) {
-            const bool isAct = st->active.load(std::memory_order_acquire);
-            const bool wantOne = st->singleFrame.load(std::memory_order_acquire);
-            if (!isAct && !wantOne) {
-                setBoost(false);
-                WaitForSingleObject(st->wakeEvent, INFINITE);
-                continue;
-            }
-
-            setBoost(isAct);
-
-            // Never spin on VBlank while the previous frame is still rendering on the UI thread;
-            // sleep cleanly until acknowledgeTick() signals ackEvent (or state/shutdown interrupts).
-            if (st->tickQueued.load(std::memory_order_acquire)) {
-                HANDLE waitHandles[2] = { st->interruptEvent, st->ackEvent };
-                WaitForMultipleObjects(2, waitHandles, FALSE, 250);
-                continue;
-            }
-
-            const DWORD fbMs = std::clamp<DWORD>(st->fallbackWaitMs.load(std::memory_order_relaxed), 2u, 33u);
-
-            if (dcomp.waitForClock) {
-                // With count=1: WAIT_OBJECT_0 => interruptEvent signaled; WAIT_OBJECT_0 + 1 => compositor VBlank tick.
-                const DWORD clockTimeoutMs = std::clamp<DWORD>(fbMs + 6u, 8u, 25u);
-                const DWORD rc = dcomp.waitForClock(1, &st->interruptEvent, clockTimeoutMs);
-                if (rc == WAIT_OBJECT_0) {
-                    continue;
-                }
-                if (rc != WAIT_OBJECT_0 + 1 && rc != WAIT_TIMEOUT) {
-                    if (WaitForSingleObject(st->interruptEvent, fbMs) == WAIT_OBJECT_0) continue;
-                }
-            } else {
-                if (FAILED(DwmFlush())) {
-                    if (WaitForSingleObject(st->interruptEvent, fbMs) == WAIT_OBJECT_0) continue;
-                }
-            }
-
-            if (st->stop.load(std::memory_order_acquire)) break;
-            if (!st->active.load(std::memory_order_acquire) &&
-                !st->singleFrame.load(std::memory_order_acquire)) {
-                continue;
-            }
-
-            // Only consume singleFrame once tickQueued transitions false -> true so a single-frame
-            // request arriving while a previous tick is still unacknowledged is never dropped.
-            if (!st->tickQueued.exchange(true, std::memory_order_acq_rel)) {
-                const bool consumedOne = st->singleFrame.exchange(false, std::memory_order_acq_rel);
-                if (!st->active.load(std::memory_order_acquire) && !consumedOne) {
-                    st->tickQueued.store(false, std::memory_order_release);
-                    continue;
-                }
-                if (!PostMessageW(st->targetHwnd, st->tickMsg, 0, 0)) {
-                    st->tickQueued.store(false, std::memory_order_release);
-                }
-            }
-        }
-
-        setBoost(false);
-    });
     return true;
 }
 
@@ -223,16 +350,9 @@ void VsyncFramePacer::shutdown() {
     State* st = state_;
     state_ = nullptr;
 
-    st->stop.store(true, std::memory_order_release);
     st->active.store(false, std::memory_order_release);
     st->singleFrame.store(false, std::memory_order_release);
-    if (st->interruptEvent) SetEvent(st->interruptEvent);
-    if (st->ackEvent) SetEvent(st->ackEvent);
-    if (st->wakeEvent) SetEvent(st->wakeEvent);
-    if (st->worker.joinable()) st->worker.join();
-    if (st->wakeEvent) CloseHandle(st->wakeEvent);
-    if (st->interruptEvent) CloseHandle(st->interruptEvent);
-    if (st->ackEvent) CloseHandle(st->ackEvent);
+    CompositorClockCoordinator::instance().unregisterSlot(st);
     delete st;
 }
 
@@ -240,12 +360,12 @@ void VsyncFramePacer::setActive(bool active) {
     if (!state_) return;
     const bool prev = state_->active.exchange(active, std::memory_order_acq_rel);
     if (active) {
-        if (!prev) SetEvent(state_->wakeEvent);
+        if (!prev) CompositorClockCoordinator::instance().notifySlotChanged(true);
     } else {
         state_->tickQueued.store(false, std::memory_order_release);
-        SetEvent(state_->ackEvent);
-        if (prev && !state_->singleFrame.load(std::memory_order_acquire)) {
-            SetEvent(state_->interruptEvent);
+        if (prev) {
+            CompositorClockCoordinator::instance().notifySlotChanged(
+                state_->singleFrame.load(std::memory_order_acquire));
         }
     }
 }
@@ -258,14 +378,17 @@ void VsyncFramePacer::requestSingleFrame() {
     if (!state_) return;
     const bool wasSet = state_->singleFrame.exchange(true, std::memory_order_acq_rel);
     if (!wasSet && !state_->active.load(std::memory_order_acquire)) {
-        SetEvent(state_->wakeEvent);
+        CompositorClockCoordinator::instance().notifySlotChanged(true);
     }
 }
 
 void VsyncFramePacer::acknowledgeTick() {
     if (!state_) return;
     state_->tickQueued.store(false, std::memory_order_release);
-    SetEvent(state_->ackEvent);
+    if (state_->active.load(std::memory_order_acquire) ||
+        state_->singleFrame.load(std::memory_order_acquire)) {
+        CompositorClockCoordinator::instance().notifySlotChanged(true);
+    }
 }
 
 void VsyncFramePacer::applyTargetMonitor(HMONITOR hMon) {

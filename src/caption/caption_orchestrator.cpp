@@ -42,10 +42,52 @@ std::vector<RealtimeSegmentAction> collectAndMarkBackfill(CaptionReconciler& rec
 CaptionOrchestrator::CaptionOrchestrator() {
     sessionCancel_ = std::make_shared<std::atomic<bool>>(false);
     clearCancel_ = std::make_shared<std::atomic<bool>>(false);
+    wireWorkerRetirementCallbacks();
     wireFallbackCallbacks();
     wireLocalSpeechCallbacks();
 }
 
+void CaptionOrchestrator::wireWorkerRetirementCallbacks() {
+    auto onRetire = [this]() {
+        subEngineRetireSeq_.fetch_add(1, std::memory_order_acq_rel);
+        { std::lock_guard<std::mutex> clk(ctrlMu_); }
+        ctrlCv_.notify_all();
+    };
+    translationPool_.setOnWorkerRetired(onRetire); contextAccumulator_.setOnWorkerRetired(onRetire);
+    localSpeechStream_.setOnWorkerRetired(onRetire); fallbackPipeline_.setOnWorkerRetired(onRetire);
+}
+void CaptionOrchestrator::reapCtrlRetired() { reapRetiredCaptionThreads(ctrlMu_, ctrlRetired_); }
+void CaptionOrchestrator::reapAllSubEngines() {
+    translationPool_.reapRetiredThreads(); contextAccumulator_.reapRetiredThreads();
+    localSpeechStream_.reapRetiredThreads(); fallbackPipeline_.reapRetiredThreads();
+}
+bool CaptionOrchestrator::hasLiveSubEngineWorkers() const {
+    return translationPool_.liveWorkerCount() > 0 || contextAccumulator_.hasLiveWorkers() ||
+           localSpeechStream_.hasLiveWorkers() || fallbackPipeline_.hasLiveWorkers();
+}
+bool CaptionOrchestrator::hasUnreapedSubEngineWorkers() const {
+    return translationPool_.hasUnreapedWorkers() || contextAccumulator_.hasUnreapedWorkers() ||
+           localSpeechStream_.hasUnreapedWorkers() || fallbackPipeline_.hasUnreapedWorkers();
+}
+size_t CaptionOrchestrator::debugTotalLiveThreadsForTests() const {
+    size_t n = 0;
+    { std::lock_guard<std::mutex> clk(ctrlMu_); if (ctrlWorkerRunning_) ++n; }
+    return n + translationPool_.liveWorkerCount() + fallbackPipeline_.liveWorkerCount() +
+           (contextAccumulator_.hasLiveWorkers() ? 1u : 0u) +
+           (localSpeechStream_.hasLiveWorkers() ? 1u : 0u) + (realtimeSession_.isRunning() ? 1u : 0u);
+}
+void CaptionOrchestrator::routeCapturedPcm(const int16_t* pcm, size_t count) {
+    if (!pcm || count == 0 || !active_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) return;
+    const auto sink = static_cast<ActiveAudioSink>(audioSink_.load(std::memory_order_acquire));
+    if (sink == ActiveAudioSink::RealtimeWs) {
+        realtimeSession_.pushPcm16(pcm, count);
+        hearingSpeech_.store(realtimeSession_.isHearingSpeech(), std::memory_order_release);
+    } else if (sink == ActiveAudioSink::LocalSpeech) {
+        hearingSpeech_.store(localSpeechStream_.pushPcm16(pcm, count, true), std::memory_order_release);
+    } else if (sink == ActiveAudioSink::Fallback) {
+        hearingSpeech_.store(fallbackPipeline_.feedPcm16(pcm, count, true), std::memory_order_release);
+    }
+}
 void CaptionOrchestrator::rotateClearCancelLocked() {
     clearEpoch_.fetch_add(1, std::memory_order_acq_rel);
     if (clearCancel_) clearCancel_->store(true, std::memory_order_release);
@@ -53,14 +95,17 @@ void CaptionOrchestrator::rotateClearCancelLocked() {
 }
 
 bool CaptionOrchestrator::canAcceptTranslationCallback(uint64_t sessGen) const {
-    return !shuttingDown_.load(std::memory_order_acquire) &&
-           sessGen == sessionGen_.load(std::memory_order_acquire) &&
+    return !shuttingDown_.load(std::memory_order_acquire) && sessGen == sessionGen_.load(std::memory_order_acquire) &&
            active_.load(std::memory_order_acquire) &&
            static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire)) != CaptionDisplayMode::OriginalOnly;
 }
-
 bool CaptionOrchestrator::unloadIdleSpeechRuntime(uint64_t idleTimeoutMs) {
-    return localSpeechStream_.unloadIfIdle(idleTimeoutMs);
+    bool ctrlRunning = false;
+    { std::lock_guard<std::mutex> clk(ctrlMu_); ctrlRunning = ctrlWorkerRunning_; }
+    if (!ctrlRunning) { reapCtrlRetired(); reapAllSubEngines(); }
+    const bool triggered = localSpeechStream_.unloadIfIdle(idleTimeoutMs);
+    if (triggered && !active_.load(std::memory_order_acquire)) signalCtrlWorker(true);
+    return triggered;
 }
 
 CaptionOrchestrator::~CaptionOrchestrator() {
@@ -68,9 +113,14 @@ CaptionOrchestrator::~CaptionOrchestrator() {
     shutdownBlocking();
     { std::lock_guard<std::mutex> clk(ctrlMu_); ctrlExit_ = true; }
     ctrlCv_.notify_all();
+    { std::unique_lock<std::mutex> clk(ctrlMu_); ctrlDoneCv_.wait(clk, [&]() { return !ctrlWorkerRunning_; }); }
+    reapCtrlRetired();
     if (ctrlWorker_.joinable()) ctrlWorker_.join();
     fallbackPipeline_.shutdownWorkers();
     localSpeechStream_.shutdownWorker();
+    reapAllSubEngines();
+    translationPool_.setOnWorkerRetired({}); contextAccumulator_.setOnWorkerRetired({});
+    localSpeechStream_.setOnWorkerRetired({}); fallbackPipeline_.setOnWorkerRetired({});
     contextAccumulator_.attach(nullptr, {}, {}, {}, {});
     translationPool_.configure(AppConfig{}, {});
     { std::lock_guard<std::mutex> nlk(notifyCbMu_); onUpdated_ = {}; }
@@ -201,31 +251,23 @@ void CaptionOrchestrator::attach(ModelManager* modelMgr, PrepareLocalLlmFn prepa
         },
         [this]() {
             return !shuttingDown_.load(std::memory_order_acquire) &&
-                   (translationPool_.hasActiveWork() || fallbackPipeline_.hasActiveWork() ||
-                    localSpeechStream_.hasActiveWork());
+                   (translationPool_.hasActiveWork() || fallbackPipeline_.hasActiveWork() || localSpeechStream_.hasActiveWork());
         },
         [this](uint64_t sessGen, const CaptionSessionContext& ctx) {
-            if (!shuttingDown_.load(std::memory_order_acquire) &&
-                sessGen == sessionGen_.load(std::memory_order_acquire)) pushRealtimeContext(ctx);
+            if (!shuttingDown_.load(std::memory_order_acquire) && sessGen == sessionGen_.load(std::memory_order_acquire))
+                pushRealtimeContext(ctx);
         });
 }
 
 void CaptionOrchestrator::pushRealtimeContext(const CaptionSessionContext& ctx) {
     if (static_cast<ActiveAudioSink>(audioSink_.load(std::memory_order_acquire)) != ActiveAudioSink::RealtimeWs) return;
     bool isGemini = false, liveTrans = false;
-    {
-        std::lock_guard<std::mutex> lk(stateMu_);
-        isGemini = (cachedRoute_.kind == CaptionRouteKind::RealtimeGeminiLive);
-        liveTrans = cfgSnap_.captionUseLiveTranslate;
-    }
+    { std::lock_guard<std::mutex> lk(stateMu_); isGemini = (cachedRoute_.kind == CaptionRouteKind::RealtimeGeminiLive); liveTrans = cfgSnap_.captionUseLiveTranslate; }
     // Keep pre-speech VisualWarmup strictly in Stage-2 `<scene>`; bias Stage-1 ASR only once speech-grounded.
-    if (isGemini) {
-        realtimeSession_.updateSessionContext(
-            (ctx.speechGrounded || liveTrans) ? ctx.formatForCloudVocabulary() : std::string{},
-            {}, buildLiveTranslateContextInstruction(ctx));
-    } else if (ctx.speechGrounded) {
+    if (isGemini)
+        realtimeSession_.updateSessionContext((ctx.speechGrounded || liveTrans) ? ctx.formatForCloudVocabulary() : std::string{}, {}, buildLiveTranslateContextInstruction(ctx));
+    else if (ctx.speechGrounded)
         realtimeSession_.updateSessionContext(ctx.formatForAsrPrompt(), {});
-    }
 }
 
 void CaptionOrchestrator::configureTranslationPoolLocked() {
@@ -312,11 +354,14 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
 }
 
 uint64_t CaptionOrchestrator::signalCtrlWorker(bool spawnIfNeeded) {
+    reapCtrlRetired();
     uint64_t seq = 0;
     {
         std::lock_guard<std::mutex> clk(ctrlMu_);
-        if (!ctrlWorker_.joinable()) {
+        if (!ctrlWorkerRunning_) {
             if (!spawnIfNeeded || ctrlExit_) return ctrlAckSeq_;
+            if (ctrlWorker_.joinable()) ctrlRetired_.push_back(std::move(ctrlWorker_));
+            ctrlWorkerRunning_ = true;
             ctrlWorker_ = std::thread([this]() { ctrlWorkerLoop(); });
         }
         seq = ++ctrlReqSeq_;
@@ -520,7 +565,7 @@ void CaptionOrchestrator::stopAsync() {
     hearingSpeech_.store(false, std::memory_order_release);
     const uint64_t newGen = sessionGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     localSpeechStream_.requestStopAndUnload(newGen);
-    translationPool_.resetSession(newGen);
+    translationPool_.stopSession(newGen);
     contextAccumulator_.stopSession(newGen);
     {
         std::lock_guard<std::mutex> lk(stateMu_);
@@ -531,17 +576,23 @@ void CaptionOrchestrator::stopAsync() {
         reconciler_.sealSessionForStop(platform::monotonicMs());
         specGate_.clear(); mergeRetrySegIds_.clear();
     }
-    fallbackPipeline_.resetSession(newGen);
-    signalCtrlWorker(false);
+    fallbackPipeline_.stopSession(newGen);
+    bool ctrlRunning = false;
+    { std::lock_guard<std::mutex> clk(ctrlMu_); ctrlRunning = ctrlWorkerRunning_; }
+    const bool needCtrl = ctrlRunning || hasLiveSubEngineWorkers() || hasUnreapedSubEngineWorkers() ||
+                          capture_.isRunning() || realtimeSession_.isRunning();
+    signalCtrlWorker(needCtrl);
     if (wasActive) notifyUpdated();
 }
 
 void CaptionOrchestrator::shutdownBlocking() {
     stopAsync();
-    const uint64_t targetSeq = signalCtrlWorker(false);
-    { std::unique_lock<std::mutex> clk(ctrlMu_); ctrlDoneCv_.wait(clk, [&]() { return ctrlAckSeq_ >= targetSeq; }); }
+    { std::unique_lock<std::mutex> clk(ctrlMu_); ctrlDoneCv_.wait(clk, [&]() { return !ctrlWorkerRunning_; }); }
+    reapCtrlRetired();
     capture_.stop(); realtimeSession_.stop();
+    translationPool_.shutdownBlocking(); contextAccumulator_.shutdownBlocking();
     fallbackPipeline_.shutdownBlocking(); localSpeechStream_.shutdownBlocking();
+    reapAllSubEngines();
 }
 
 void CaptionOrchestrator::setPaused(bool paused, const AppConfig& cfg) {
@@ -626,7 +677,7 @@ void CaptionOrchestrator::setDisplayMode(CaptionDisplayMode mode, const AppConfi
             }
         }
     }
-    if (mode == CaptionDisplayMode::OriginalOnly) translationPool_.resetSession(gen);
+    if (mode == CaptionDisplayMode::OriginalOnly) translationPool_.stopSession(gen);
     else if (!backfill.empty()) submitTranslationActions(gen, cfgSnap, routeSnap, mode, backfill);
     if (isAct && routeSnap.kind == CaptionRouteKind::RealtimeGeminiLive && cfgSnap.captionUseLiveTranslate &&
         (prev == CaptionDisplayMode::OriginalOnly) != (mode == CaptionDisplayMode::OriginalOnly)) signalCtrlWorker();
@@ -942,21 +993,12 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
             }
 
             if (active_.load(std::memory_order_acquire) && gen == sessionGen_.load(std::memory_order_acquire)) {
-                if (!capRunning) {
+                if (disableHwCaptureForTests_.load(std::memory_order_acquire)) {
+                    capRunning = true; capSource = wantSource;
+                } else if (!capRunning) {
                     capRunning = capture_.start(
                         wantSource,
-                        [this](const int16_t* pcm, size_t count, float /*meter*/) {
-                            if (!active_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) return;
-                            const auto sink = static_cast<ActiveAudioSink>(audioSink_.load(std::memory_order_acquire));
-                            if (sink == ActiveAudioSink::RealtimeWs) {
-                                realtimeSession_.pushPcm16(pcm, count);
-                                hearingSpeech_.store(realtimeSession_.isHearingSpeech(), std::memory_order_release);
-                            } else if (sink == ActiveAudioSink::LocalSpeech) {
-                                hearingSpeech_.store(localSpeechStream_.pushPcm16(pcm, count, true), std::memory_order_release);
-                            } else if (sink == ActiveAudioSink::Fallback) {
-                                hearingSpeech_.store(fallbackPipeline_.feedPcm16(pcm, count, true), std::memory_order_release);
-                            }
-                        },
+                        [this](const int16_t* pcm, size_t count, float /*meter*/) { routeCapturedPcm(pcm, count); },
                         [this](const std::string& errMsg) {
                             { std::lock_guard<std::mutex> lk(stateMu_); errorState_.recordAsr(errMsg, false); statusText_ = errMsg; isErrorStatus_ = true; }
                             notifyUpdated();
@@ -968,11 +1010,33 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                 }
             }
         }
+        reapAllSubEngines();
         { std::lock_guard<std::mutex> clk(ctrlMu_); ctrlAckSeq_ = std::max(ctrlAckSeq_, targetSeq); }
         ctrlDoneCv_.notify_all();
+
+        while (!active_.load(std::memory_order_acquire) && !capRunning && !rtRunning) {
+            const uint64_t seenRetire = subEngineRetireSeq_.load(std::memory_order_acquire);
+            reapAllSubEngines();
+            const bool subBusy = hasLiveSubEngineWorkers() || hasUnreapedSubEngineWorkers();
+            std::unique_lock<std::mutex> clk(ctrlMu_);
+            if (ctrlExit_ || ctrlAckSeq_ < ctrlReqSeq_ || active_.load(std::memory_order_acquire)) break;
+            if (!subBusy) {
+                if (subEngineRetireSeq_.load(std::memory_order_acquire) != seenRetire ||
+                    hasLiveSubEngineWorkers() || hasUnreapedSubEngineWorkers()) continue;
+                ctrlWorkerRunning_ = false;
+                if (ctrlWorker_.joinable()) ctrlRetired_.push_back(std::move(ctrlWorker_));
+                ctrlDoneCv_.notify_all();
+                return;
+            }
+            ctrlCv_.wait(clk, [&]() { return ctrlExit_ || ctrlAckSeq_ < ctrlReqSeq_ || subEngineRetireSeq_.load(std::memory_order_acquire) != seenRetire; });
+            if (ctrlExit_ || ctrlAckSeq_ < ctrlReqSeq_) break;
+        }
     }
     if (capRunning) capture_.stop();
     if (rtRunning) realtimeSession_.stop();
+    reapAllSubEngines();
+    { std::lock_guard<std::mutex> clk(ctrlMu_); ctrlWorkerRunning_ = false; if (ctrlWorker_.joinable()) ctrlRetired_.push_back(std::move(ctrlWorker_)); }
+    ctrlDoneCv_.notify_all();
 }
 
 } // namespace hoverdict

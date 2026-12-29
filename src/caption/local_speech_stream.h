@@ -191,6 +191,10 @@ public:
     bool unloadIfIdle(uint64_t idleTimeoutMs = 0);
     void shutdownBlocking();
     void shutdownWorker();
+    void reapRetiredThreads();
+    bool hasLiveWorkers() const;
+    bool hasUnreapedWorkers() const;
+    void setOnWorkerRetired(std::function<void()> fn);
 
     bool isSpeechRuntimeRunning() const { return speechRuntime_.isRunning(); }
     bool hasActiveWork() const;
@@ -233,9 +237,12 @@ private:
     bool unloadRequested_ = false;
     bool workerExit_ = false;
     bool workerBusy_ = false;
+    bool workerRunning_ = false;
 
     std::atomic<bool> decoding_{ false };
     SpeechRuntimeRunner speechRuntime_;
+    std::vector<std::thread> retiredWorkers_;
+    std::function<void()> onWorkerRetired_;
     std::thread worker_;
 };
 

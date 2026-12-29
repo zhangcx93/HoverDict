@@ -172,6 +172,9 @@ public:
     bool checkIdleManagedLlamaUnload(const AppConfig& cfg,
                                      const std::function<void(const std::string&, bool)>& onStatus,
                                      uint64_t idleTimeoutMs = LocalRuntimeManager::kDefaultIdleUnloadMs);
+    bool hasLoadedLocalRuntimes() const {
+        return localRuntime_.isRunningOrStarting() || caption_.isSpeechRuntimeRunning();
+    }
     bool prepareLocalAiForRequest(const AppConfig& cfg,
                                   const std::atomic<bool>* cancelFlag,
                                   std::shared_ptr<void>& outGuard,

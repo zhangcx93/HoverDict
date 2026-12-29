@@ -50,6 +50,8 @@ private:
     std::atomic<bool> shutdown_{ false };
     std::mutex mu_;
     std::condition_variable cv_;
+    bool started_ = false;
+    bool workerActive_ = false;
     WatchJob job_{};
     std::thread thread_;
 };

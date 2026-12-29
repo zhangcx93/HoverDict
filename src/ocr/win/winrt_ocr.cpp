@@ -735,40 +735,6 @@ std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
     const RectI fullRect{ 0, 0, img.width, img.height };
     const int scale = (img.dpi <= 120 && img.width <= 1600 && img.height <= 1200) ? 2 : 1;
 
-    auto joinLinesToParagraphs = [](std::vector<OcrLineBox> lines) -> std::string {
-        if (lines.empty()) return {};
-        ocr_detail::sortOcrLinesByReadingOrder(lines);
-
-        // Median line height to distinguish wrapped lines vs. paragraph breaks
-        std::vector<int> heights;
-        heights.reserve(lines.size());
-        for (const auto& l : lines) heights.push_back(std::max(8, l.screenRect.height()));
-        std::nth_element(heights.begin(), heights.begin() + heights.size() / 2, heights.end());
-        const int medH = std::max(10, heights[heights.size() / 2]);
-
-        std::string out;
-        int prevBottom = lines[0].screenRect.bottom;
-        for (size_t i = 0; i < lines.size(); ++i) {
-            std::string lt = trimAscii(lines[i].text);
-            if (lt.empty()) continue;
-            if (!out.empty()) {
-                int gap = lines[i].screenRect.top - prevBottom;
-                if (gap > static_cast<int>(medH * 0.85f)) {
-                    out += "\n\n";
-                } else if (!out.empty() && out.back() == '-' && lt.size() > 1 &&
-                           static_cast<unsigned char>(lt[0]) >= 'a' && static_cast<unsigned char>(lt[0]) <= 'z') {
-                    out.pop_back(); // Rejoin hyphenated line break
-                } else {
-                    const bool unspacedJoin = isUnspacedDominantUtf8(lt) && isUnspacedDominantUtf8(out);
-                    if (!unspacedJoin) out.push_back(' ');
-                }
-            }
-            out += lt;
-            prevBottom = std::max(prevBottom, lines[i].screenRect.bottom);
-        }
-        return trimAscii(out);
-    };
-
     auto runRegionPass = [&](bool invertContrast) -> std::string {
         std::string best;
         try {
@@ -779,7 +745,7 @@ std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
                 if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) break;
                 OcrResult res = engSnap[idx].engine.RecognizeAsync(bmp).get();
                 auto lines = Impl::extractLines(res, img.screenX, img.screenY, sx, sy);
-                std::string text = joinLinesToParagraphs(std::move(lines));
+                std::string text = ocr_detail::joinOcrLinesToParagraphs(std::move(lines));
                 if (text.empty()) continue;
                 if (best.empty() || (!looksLikeGarbledOcrText(text) && looksLikeGarbledOcrText(best)) ||
                     (looksLikeGarbledOcrText(best) == looksLikeGarbledOcrText(text) && text.size() > best.size() + 8)) {

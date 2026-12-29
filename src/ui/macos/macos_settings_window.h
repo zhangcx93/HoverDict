@@ -31,6 +31,8 @@ public:
               int initialTab = -1);
 
     void close();
+    void setClosedCallback(std::function<void()> cb);
+    bool isOpen() const;
     bool isVisible() const;
     bool isMinimized() const;
     void bringToFront();

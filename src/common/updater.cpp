@@ -214,6 +214,10 @@ UpdateManager::UpdateManager() {
 }
 
 UpdateManager::~UpdateManager() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        shuttingDown_ = true;
+    }
     cancelAndJoin();
 }
 
@@ -242,11 +246,13 @@ void UpdateManager::removeObserver(uint64_t token) {
 }
 
 UpdateSnapshot UpdateManager::snapshot() const {
+    joinWorkerIfDone();
     std::lock_guard<std::mutex> lk(mu_);
     return state_;
 }
 
 bool UpdateManager::isBusy() const {
+    joinWorkerIfDone();
     std::lock_guard<std::mutex> lk(mu_);
     return state_.busy;
 }
@@ -260,11 +266,18 @@ void UpdateManager::cancelAndJoin() {
     std::thread t;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        ++cancellingCount_;
+        ++cancelEpoch_;
+        cancelFlag_.store(true, std::memory_order_release);
         if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
             t = std::move(worker_);
         }
     }
     if (t.joinable()) t.join();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cancellingCount_ > 0) --cancellingCount_;
+    }
 }
 
 void UpdateManager::notifyLocked(std::unique_lock<std::mutex>& lk) {
@@ -281,11 +294,12 @@ void UpdateManager::notifyLocked(std::unique_lock<std::mutex>& lk) {
     }
 }
 
-void UpdateManager::joinWorkerIfDone() {
+void UpdateManager::joinWorkerIfDone() const {
     std::thread old;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!state_.busy && worker_.joinable()) {
+        if (!state_.busy && worker_.joinable() &&
+            worker_.get_id() != std::this_thread::get_id()) {
             old = std::move(worker_);
         }
     }
@@ -296,10 +310,14 @@ bool UpdateManager::checkForUpdatesAsync(bool silentIfOffline,
                                          const std::string& manifestUrlOverride) {
     joinWorkerIfDone();
     std::thread oldThread;
+    uint64_t startEpoch = 0;
     {
         std::unique_lock<std::mutex> lk(mu_);
-        if (state_.busy) return false;
-        oldThread = std::move(worker_);
+        if (shuttingDown_ || cancellingCount_ > 0 || state_.busy) return false;
+        startEpoch = cancelEpoch_;
+        if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
+            oldThread = std::move(worker_);
+        }
         cancelFlag_.store(false, std::memory_order_release);
         state_.busy = true;
         state_.phase = UpdatePhase::Checking;
@@ -316,7 +334,16 @@ bool UpdateManager::checkForUpdatesAsync(bool silentIfOffline,
     const std::string platId = appVersionInfo().platformId;
     const std::string curVerStr = appVersionInfo().version;
 
-    std::thread t([this, silentIfOffline, url, platId, curVerStr]() {
+    std::unique_lock<std::mutex> spawnLk(mu_);
+    if (shuttingDown_ || cancellingCount_ > 0 || cancelEpoch_ != startEpoch ||
+        cancelFlag_.load(std::memory_order_acquire)) {
+        state_.busy = false;
+        state_.phase = state_.updateAvailable ? UpdatePhase::UpdateAvailable : UpdatePhase::Idle;
+        notifyLocked(spawnLk);
+        return false;
+    }
+
+    worker_ = std::thread([this, silentIfOffline, url, platId, curVerStr]() {
         HttpResponse resp = httpGet(url, "", 12000, &cancelFlag_);
         if (cancelFlag_.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lk(mu_);
@@ -389,11 +416,6 @@ bool UpdateManager::checkForUpdatesAsync(bool silentIfOffline,
                 (isNewer ? " (update available)" : " (up to date)"));
         notifyLocked(lk);
     });
-
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        worker_ = std::move(t);
-    }
     return true;
 }
 
@@ -402,10 +424,17 @@ bool UpdateManager::startDownloadAndStageUpdate() {
     UpdatePackageAsset pkg;
     std::string targetVer;
     std::thread oldThread;
+    uint64_t startEpoch = 0;
     {
         std::unique_lock<std::mutex> lk(mu_);
-        if (state_.busy || !state_.updateAvailable || !state_.updatePkg.valid()) return false;
-        oldThread = std::move(worker_);
+        if (shuttingDown_ || cancellingCount_ > 0 ||
+            state_.busy || !state_.updateAvailable || !state_.updatePkg.valid()) {
+            return false;
+        }
+        startEpoch = cancelEpoch_;
+        if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
+            oldThread = std::move(worker_);
+        }
         pkg = state_.updatePkg;
         targetVer = state_.latestVersion;
         cancelFlag_.store(false, std::memory_order_release);
@@ -421,7 +450,16 @@ bool UpdateManager::startDownloadAndStageUpdate() {
     }
     if (oldThread.joinable()) oldThread.join();
 
-    std::thread t([this, pkg, targetVer]() {
+    std::unique_lock<std::mutex> spawnLk(mu_);
+    if (shuttingDown_ || cancellingCount_ > 0 || cancelEpoch_ != startEpoch ||
+        cancelFlag_.load(std::memory_order_acquire)) {
+        state_.busy = false;
+        state_.phase = UpdatePhase::UpdateAvailable;
+        notifyLocked(spawnLk);
+        return false;
+    }
+
+    worker_ = std::thread([this, pkg, targetVer]() {
         auto failWith = [&](const std::string& msg, bool cancelled) {
             std::unique_lock<std::mutex> lk(mu_);
             state_.busy = false;
@@ -519,11 +557,6 @@ bool UpdateManager::startDownloadAndStageUpdate() {
         logInfo("Staged verified update v" + targetVer + " in " + state_.stagedDirUtf8);
         notifyLocked(lk);
     });
-
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        worker_ = std::move(t);
-    }
     return true;
 }
 

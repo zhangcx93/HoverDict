@@ -12,6 +12,13 @@ class IOcrEngine {
 public:
     virtual ~IOcrEngine() = default;
 
+    // Optional OS-neutral hook invoked right before screen capture begins so engines with
+    // IPC-based direct-text pickers (e.g. macOS Accessibility) can overlap direct-text pickup
+    // concurrently with screen capture instead of running them back-to-back.
+    virtual void beginDirectPickupAtCursor(int /*cursorX*/, int /*cursorY*/,
+                                           const WordExistsFn& /*isKnownWord*/ = nullptr,
+                                           const OcrPickupOptions& /*opts*/ = {}) {}
+
     // Runs fast local OCR on the captured ROI, prioritizing `opts.sourceLanguages`,
     // and extracts the hovered word, bounding box, paragraph rect, and containing sentence.
     virtual OcrHit recognizeAtCursor(const CapturedImage& img,

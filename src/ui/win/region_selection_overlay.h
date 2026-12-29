@@ -19,6 +19,7 @@ namespace hoverdict {
 class RegionSelectionOverlay {
 public:
     using SnipCommitCallback = std::function<void(const RectI& screenRect)>;
+    using SnipHiddenCallback = std::function<void()>;
 
     RegionSelectionOverlay();
     ~RegionSelectionOverlay();
@@ -30,6 +31,7 @@ public:
     void destroy();
 
     void setSnipCommitCallback(SnipCommitCallback cb) { onSnipCommit_ = std::move(cb); }
+    void setSnipHiddenCallback(SnipHiddenCallback cb) { onSnipHidden_ = std::move(cb); }
 
     // Direct mouse-drag updates (from global hook thread via controller HWND).
     void updateDragRect(const RectI& screenRect, bool dark);
@@ -66,6 +68,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> boxBrush_;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> draftDashStyle_;
     SnipCommitCallback onSnipCommit_;
+    SnipHiddenCallback onSnipHidden_;
 
     bool boxVisible_ = false;
     bool dark_ = true;

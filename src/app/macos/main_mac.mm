@@ -1,4 +1,5 @@
 #include "ai/ai_client.h"
+#include "ai/http_client.h"
 #include "app/app_services.h"
 #include "audio/tts_engine.h"
 #include "caption/caption_orchestrator.h"
@@ -9,6 +10,7 @@
 #include "common/key_codes.h"
 #include "common/log.h"
 #include "common/startup.h"
+#include "dict/system_dict.h"
 #include "input/hotkey_monitor.h"
 #include "ocr/macos/vision_ocr.h"
 #include "platform/display.h"
@@ -82,10 +84,12 @@ void syncMacBundleLanguagePreference(const std::string& uiLanguage) {
 class MacHoverDictController {
 public:
     using MenuRefreshFn = std::function<void()>;
+    using HealthTimerSyncFn = std::function<void()>;
 
-    bool init(const MacLaunchOptions& opts, MenuRefreshFn onMenuRefresh) {
+    bool init(const MacLaunchOptions& opts, MenuRefreshFn onMenuRefresh, HealthTimerSyncFn onSyncHealthTimer = {}) {
         auto t0 = std::chrono::steady_clock::now();
         onMenuRefresh_ = std::move(onMenuRefresh);
+        onSyncHealthTimer_ = std::move(onSyncHealthTimer);
 
         platform::refreshDisplayCache();
 
@@ -115,10 +119,18 @@ public:
             cfg_.ai.managedLlama.serverExe = platform::defaultLlamaServerRelPath();
             std::vector<std::string> existingDicts;
             for (const auto& d : cfg_.dictionaries) {
-                if (fileExistsUtf8(resolvePathUtf8(d))) existingDicts.push_back(d);
+                if (isMacSystemDictToken(d) || fileExistsUtf8(resolvePathUtf8(d))) existingDicts.push_back(d);
             }
             cfg_.dictionaries = std::move(existingDicts);
+            normalizeSystemDictionariesInConfig(cfg_);
             saveConfigUtf8(configPath_, cfg_);
+        } else {
+            const auto prevDicts = cfg_.dictionaries;
+            const bool prevUseSys = cfg_.useSystemDictionary;
+            normalizeSystemDictionariesInConfig(cfg_);
+            if (cfg_.dictionaries != prevDicts || cfg_.useSystemDictionary != prevUseSys) {
+                saveConfigUtf8(configPath_, cfg_);
+            }
         }
         syncMacBundleLanguagePreference(cfg_.uiLanguage);
 
@@ -196,7 +208,6 @@ public:
             };
             ccbs.onToggleTransparent = [this](bool transparent) {
                 cfg_.captionTransparent = transparent;
-                if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
                 persistConfigAsync();
             };
             ccbs.onToggleAlwaysOnTop = [this](bool alwaysOnTop) {
@@ -243,7 +254,11 @@ public:
         };
         mcbs.onDeleteHistory = [this](uint64_t id) { services_.deleteHistoryItem(id); };
         mcbs.onClearHistory = [this]() { services_.clearHistory(); };
+        mcbs.onWindowClosed = [this]() { scheduleDockPolicySync(); };
         mainWnd_.init(cfg_, 0, &services_.history(), std::move(mcbs), cfg_.useSystemDictionary);
+        settings_.setClosedCallback([this]() { scheduleDockPolicySync(); });
+        onboarding_.setClosedCallback([this]() { scheduleDockPolicySync(); });
+        captureFrontmostExternalApp();
 
         // Attach shared LookupOrchestrator (auto-records picked words + caches LLM output)
         services_.attachOrchestrator(
@@ -311,7 +326,7 @@ public:
             if (!cfg_.onboardingCompleted || opts.forceOnboarding) {
                 openOnboarding();
             } else {
-                mainWnd_.showAndFocus();
+                openMainWindow();
             }
         }
 
@@ -328,42 +343,62 @@ public:
     const AppConfig& config() const { return cfg_; }
     std::string configPath() const { return configPath_; }
     bool isHotkeysStarted() const { return hotkeysStarted_; }
+    bool hasInteractivePermissionUiOpen() const {
+        return onboarding_.isOpen() || mainWnd_.isVisible() || settings_.isOpen();
+    }
+    bool needsPeriodicIdleTimer() const {
+        return services_.hasLoadedLocalRuntimes() || tts_.isLocalRuntimeRunning();
+    }
 
-    bool onDockReopen(bool hasVisibleWindows) {
-        if (onboarding_.isVisible()) {
+    bool onDockReopen(bool /*hasVisibleWindows*/) {
+        if (onboarding_.isOpen()) {
             openOnboarding();
             return false;
         }
-        // Live Caption & Settings are independent normal windows: if any window is already
-        // on screen, bring it forward without ever reopening a closed Main Window.
+        // Live Caption & Settings are independent windows: if any user window is already
+        // on screen, bring it forward without reopening a closed Main Window.
+        // Ignore AppKit's raw hasVisibleWindows flag because transient non-activating
+        // overlay panels (hover popup / word highlight / status menu) can report visible.
         const bool mainOnScreen = mainWnd_.isVisible() && !mainWnd_.isMinimized();
         const bool settingsOnScreen = settings_.isVisible() && !settings_.isMinimized();
         const bool captionOnScreen = captionPanel_.isVisible() && !captionPanel_.isMinimized();
-        if (mainOnScreen || settingsOnScreen || captionOnScreen || hasVisibleWindows) {
+        if (mainOnScreen || settingsOnScreen || captionOnScreen) {
             if (!mainOnScreen && !settingsOnScreen && captionOnScreen) {
+                prepareDockWindowOpen();
                 captionPanel_.bringToFront();
             }
             return false;
         }
-        // No window is currently on screen; restore an existing minimized window
-        // independently rather than reopening a closed Main Window.
-        if (captionPanel_.isVisible() && captionPanel_.isMinimized()) {
-            captionPanel_.restore();
+        // No user window is currently on screen; restore an existing minimized or Cmd+H-hidden
+        // window independently rather than reopening a closed Main Window.
+        if (mainWnd_.isMinimized() || mainWnd_.isOpen()) {
+            openMainWindow();
             return false;
         }
-        if (settings_.isMinimized()) {
+        if (captionPanel_.isVisible()) {
+            prepareDockWindowOpen();
+            if (captionPanel_.isMinimized()) captionPanel_.restore();
+            else captionPanel_.bringToFront();
+            return false;
+        }
+        if (settings_.isMinimized() || settings_.isOpen()) {
+            const bool wasAccessory = prepareDockWindowOpen();
             settings_.bringToFront();
+            finishDockWindowOpen(wasAccessory);
             return false;
         }
         openMainWindow();
         return false;
     }
     void openMainWindow() {
-        if (onboarding_.isVisible()) {
+        if (onboarding_.isOpen()) {
             openOnboarding();
             return;
         }
+        const bool wasAccessory = prepareDockWindowOpen();
         mainWnd_.showAndFocus();
+        finishDockWindowOpen(wasAccessory);
+        syncHealthTimer();
     }
     void startSnipMode() {
         services_.lookup().cancelActive();
@@ -392,14 +427,21 @@ public:
     }
     void startLiveCaption() {
         if (captionPanel_.isVisible()) {
-            if (captionPanel_.isMinimized()) captionPanel_.restore();
+            if (captionPanel_.isMinimized()) {
+                const bool wasAccessory = prepareDockWindowOpen();
+                captionPanel_.restore();
+                finishDockWindowOpen(wasAccessory);
+            }
             return;
         }
+        const bool wasAccessory = prepareDockWindowOpen();
         services_.caption().start(cfg_);
         captionPanel_.show(cfg_, services_.caption().snapshot());
+        finishDockWindowOpen(wasAccessory);
         refreshOverlayWindowNumbersOnMain();
         mainWnd_.setLiveCaptionActive(true);
         if (onMenuRefresh_) onMenuRefresh_();
+        syncHealthTimer();
     }
     void stopLiveCaption() {
         if (!captionPanel_.isVisible() && !services_.caption().isActive()) return;
@@ -408,6 +450,8 @@ public:
         services_.caption().stopAsync();
         mainWnd_.setLiveCaptionActive(false);
         if (onMenuRefresh_) onMenuRefresh_();
+        scheduleDockPolicySync();
+        syncHealthTimer();
     }
     bool isLiveCaptionActive() const { return captionPanel_.isVisible(); }
 
@@ -470,12 +514,13 @@ public:
     }
 
     void openOnboarding() {
+        const bool wasAccessory = prepareDockWindowOpen();
         onboarding_.show(cfg_, &services_.dictDownloader(), &services_.modelMgr(),
                          [this](const AppConfig& updated, bool openSettingsAfter) {
                              applyNewConfig(updated);
                              if (AXIsProcessTrusted()) startHotkeyTapIfPossible();
                              mainWnd_.refreshPermissionsBanner();
-                             mainWnd_.showAndFocus();
+                             openMainWindow();
                              if (openSettingsAfter) openSettings(isAiEffectivelyConfigured(updated) ? -1 : 2);
                          },
                          [this]() {
@@ -495,9 +540,12 @@ public:
                              syncMacBundleLanguagePreference(cfg_.uiLanguage);
                              if (onMenuRefresh_) onMenuRefresh_();
                          });
+        finishDockWindowOpen(wasAccessory);
+        syncHealthTimer();
     }
 
     void openSettings(int initialTab = -1, bool triggerUpdateCheck = false) {
+        const bool wasAccessory = prepareDockWindowOpen();
         auto activeModels = std::make_shared<ActiveModelsGuard>();
         activeModels->update(cfg_);
 
@@ -526,6 +574,8 @@ public:
                 [NSApp terminate:nil];
             },
             initialTab);
+        finishDockWindowOpen(wasAccessory);
+        syncHealthTimer();
         if (triggerUpdateCheck && !services_.updateMgr().isBusy()) {
             services_.updateMgr().checkForUpdatesAsync(/*silentIfOffline=*/false);
         }
@@ -539,6 +589,8 @@ public:
         }
         services_.lookup().cancelActive();
         services_.cancelMainAi();
+        mainWnd_.cancelPendingAiLoading();
+        hotkeys_.setSnipActive(false);
         regionOverlay_.hideImmediate();
         wordHighlight_.hideImmediate();
         statusMenu_.hide();
@@ -549,23 +601,35 @@ public:
             cancelLlamaExitWatchers();
             mainWnd_.setAiServerStatus(text, ready);
         });
+        httpResetConnectionPool();
+        syncHealthTimer();
     }
 
     void onDisplayOrWakeChanged() {
         statusMenu_.hide();
         platform::refreshDisplayCache();
         capture_.invalidate();
+        hotkeys_.setSnipActive(false);
         regionOverlay_.hideImmediate();
+        hotkeys_.notifyWorkspaceChanged();
         if (AXIsProcessTrusted()) {
             if (!hotkeysStarted_) startHotkeyTapIfPossible();
             else hotkeys_.resetAndReinstall();
         }
         handleManagedLlamaCrashIfNeeded();
+        syncHealthTimer();
     }
 
-    void onWorkspaceAppOrSpaceChanged(bool invalidateCapture) {
+    void recordExternalActiveApp(pid_t pid) {
+        if (pid > 1 && pid != getpid()) {
+            lastExternalActivePid_ = pid;
+        }
+    }
+
+    void onWorkspaceAppOrSpaceChanged(bool invalidateCapture, int64_t frontPid = 0, const std::string& bundleIdUtf8 = {}) {
         statusMenu_.hide();
         if (invalidateCapture) capture_.invalidate();
+        hotkeys_.notifyWorkspaceChanged(frontPid, bundleIdUtf8);
         hotkeys_.resetKeyState();
     }
 
@@ -598,6 +662,7 @@ public:
         });
         tts_.checkLocalIdleUnload(platform::monotonicMs());
         handleManagedLlamaCrashIfNeeded();
+        syncHealthTimer();
     }
 
     void handleManagedLlamaCrashIfNeeded() {
@@ -627,6 +692,12 @@ public:
     }
 
 private:
+    void syncHealthTimer() {
+        if (!shutdownDone_.load(std::memory_order_acquire) && onSyncHealthTimer_) {
+            onSyncHealthTimer_();
+        }
+    }
+
     void startHotkeyTapIfPossible() {
         if (hotkeysStarted_ && hotkeys_.isHealthy()) return;
         if (!AXIsProcessTrusted()) return;
@@ -641,6 +712,7 @@ private:
         hotkeysStarted_ = ok;
         if (ok) {
             logInfo("macOS CGEventTap active (trackpad gesture=" + cfg_.trackpadLookupGesture + ")");
+            syncHealthTimer();
         }
     }
 
@@ -665,6 +737,7 @@ private:
             [this](const std::string& text, bool ready) {
                 mainWnd_.setAiServerStatus(text, ready);
             });
+        syncHealthTimer();
     }
 
     void syncTtsFromConfig() {
@@ -697,19 +770,44 @@ private:
         const bool dictsChanged = (cfg_.dictionaries != next.dictionaries) ||
                                   (cfg_.useSystemDictionary != next.useSystemDictionary) ||
                                   (cfg_.ttsAccent != next.ttsAccent);
+        const bool dictMatchChanged = (cfg_.dictMatchMode != next.dictMatchMode);
         const bool aiChanged = (cfg_.ai != next.ai);
         const bool langChanged = (cfg_.uiLanguage != next.uiLanguage);
+        const bool srcLangsChanged = (cfg_.sourceLanguages != next.sourceLanguages);
+        const bool hotkeysChanged = (cfg_.enabled != next.enabled) ||
+                                    (cfg_.shortcutVks != next.shortcutVks) ||
+                                    (cfg_.holdMs != next.holdMs) ||
+                                    (cfg_.autoDismissOnLeave != next.autoDismissOnLeave) ||
+                                    (cfg_.paragraphTranslateEnabled != next.paragraphTranslateEnabled) ||
+                                    (cfg_.paragraphDragVks != next.paragraphDragVks) ||
+                                    (cfg_.paragraphShortcutVks != next.paragraphShortcutVks) ||
+                                    (cfg_.captionShortcutVks != next.captionShortcutVks) ||
+                                    (cfg_.trackpadLookupGesture != next.trackpadLookupGesture) ||
+                                    (cfg_.prefetchMode != next.prefetchMode);
+        const bool ttsChanged = aiChanged ||
+                                (cfg_.ttsAccent != next.ttsAccent) ||
+                                (cfg_.ttsVoiceHint != next.ttsVoiceHint) ||
+                                (cfg_.ttsProvider != next.ttsProvider) ||
+                                (cfg_.ttsCloudModel != next.ttsCloudModel) ||
+                                (cfg_.ttsCloudVoice != next.ttsCloudVoice);
+        const bool captionUiChanged = (cfg_.theme != next.theme) ||
+                                      langChanged ||
+                                      (cfg_.captionFontSize != next.captionFontSize) ||
+                                      (cfg_.captionTransparent != next.captionTransparent) ||
+                                      (cfg_.captionAlwaysOnTop != next.captionAlwaysOnTop) ||
+                                      (cfg_.captionTransFontColor != next.captionTransFontColor) ||
+                                      (cfg_.captionTransBgStyle != next.captionTransBgStyle);
         const bool captionBackendChanged = aiChanged || langChanged ||
                                            (cfg_.captionUseLiveTranslate != next.captionUseLiveTranslate) ||
                                            (cfg_.targetLanguage != next.targetLanguage) ||
-                                           (cfg_.sourceLanguages != next.sourceLanguages) ||
+                                           srcLangsChanged ||
                                            (cfg_.captionSource != next.captionSource) ||
                                            (cfg_.captionDisplayMode != next.captionDisplayMode) ||
-                                           (cfg_.captionTransparent != next.captionTransparent) ||
                                            (cfg_.captionPosX != next.captionPosX) ||
-                                           (cfg_.captionPosY != next.captionPosY) ||
-                                           (cfg_.captionWidth != next.captionWidth) ||
-                                           (cfg_.captionHeight != next.captionHeight);
+                                           (cfg_.captionPosY != next.captionPosY);
+        const bool menuChanged = langChanged ||
+                                 (cfg_.enabled != next.enabled) ||
+                                 (cfg_.shortcutVks != next.shortcutVks);
         const bool startupChanged = (cfg_.launchAtStartup != next.launchAtStartup);
         const bool historyChanged = (cfg_.historyEnabled != next.historyEnabled);
         cfg_ = next;
@@ -717,23 +815,25 @@ private:
         if (langChanged) syncMacBundleLanguagePreference(cfg_.uiLanguage);
         if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
 
-        hotkeys_.updateConfig(cfg_);
-        syncTtsFromConfig();
+        if (hotkeysChanged) hotkeys_.updateConfig(cfg_);
+        if (ttsChanged) syncTtsFromConfig();
         if (!cfg_.highlightPickedWord) wordHighlight_.hideImmediate();
         if (langChanged || aiChanged) {
             auto st = aiChanged ? formatLocalizedAiStatus(cfg_) : services_.formatCurrentAiStatus(cfg_);
             mainWnd_.setAiServerStatus(st.text, st.ready);
         }
+        if (dictMatchChanged) {
+            services_.dictMgr().setFirstMatchOnly(cfg_.dictMatchMode == "first");
+        }
         mainWnd_.updateConfig(cfg_, services_.totalLoadedEntries(),
                               services_.dictMgr().hasSystemDictionary() || cfg_.useSystemDictionary);
-        captionPanel_.applyConfig(cfg_);
+        if (captionUiChanged) captionPanel_.applyConfig(cfg_);
         if (captionBackendChanged && services_.caption().isActive()) services_.caption().updateConfig(cfg_);
-        if (onMenuRefresh_) onMenuRefresh_();
+        if (menuChanged && onMenuRefresh_) onMenuRefresh_();
 
-        services_.dictMgr().setFirstMatchOnly(cfg_.dictMatchMode == "first");
         if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, cfg_.useSystemDictionary, cfg_.ttsAccent, cfg_.dictMatchMode == "first");
         if (aiChanged) startManagedAiOrProbe();
-        ocr_.warmupAsync(cfg_.sourceLanguages);
+        if (srcLangsChanged) ocr_.warmupAsync(cfg_.sourceLanguages);
         if (startupChanged) {
             bool enable = cfg_.launchAtStartup;
             services_.bgWorker().submit([enable](const std::atomic<bool>&) {
@@ -743,6 +843,7 @@ private:
                 }
             });
         }
+        syncHealthTimer();
     }
 
     void handleHookEvent(const HookEvent& ev) {
@@ -803,6 +904,14 @@ private:
             kind == UiEvent::Kind::ParagraphDone) {
             refreshOverlayWindowNumbersOnMain();
         }
+        if (kind == UiEvent::Kind::AiStatus ||
+            kind == UiEvent::Kind::TtsState ||
+            kind == UiEvent::Kind::CaptionUpdated ||
+            kind == UiEvent::Kind::MainAiResult ||
+            kind == UiEvent::Kind::AiDone ||
+            kind == UiEvent::Kind::ParagraphDone) {
+            syncHealthTimer();
+        }
     }
 
     void cancelLlamaExitWatchers() {
@@ -856,6 +965,89 @@ private:
         }
     }
 
+    bool hasAnyDockWindowOpen() const {
+        return mainWnd_.isOpen() || captionPanel_.isVisible() ||
+               settings_.isOpen() || onboarding_.isOpen();
+    }
+
+    void captureFrontmostExternalApp() {
+        @autoreleasepool {
+            NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+            if (front && front.processIdentifier != getpid() &&
+                front.activationPolicy == NSApplicationActivationPolicyRegular) {
+                lastExternalActivePid_ = front.processIdentifier;
+            }
+        }
+    }
+
+    bool prepareDockWindowOpen() {
+        captureFrontmostExternalApp();
+        ++dockPolicyGen_;
+        return [NSApp activationPolicy] != NSApplicationActivationPolicyRegular;
+    }
+
+    void finishDockWindowOpen(bool wasAccessory) {
+        if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        }
+        if (wasAccessory && onMenuRefresh_) {
+            onMenuRefresh_();
+        }
+    }
+
+    void restorePreviousExternalAppFocus() {
+        @autoreleasepool {
+            NSRunningApplication* prev = nil;
+            if (lastExternalActivePid_ > 1) {
+                prev = [NSRunningApplication runningApplicationWithProcessIdentifier:lastExternalActivePid_];
+                if (prev && (prev.isTerminated || prev.isHidden ||
+                             prev.activationPolicy != NSApplicationActivationPolicyRegular)) {
+                    prev = nil;
+                }
+            }
+            if (prev) {
+                if (@available(macOS 14.0, *)) {
+                    [NSApp yieldActivationToApplication:prev];
+                    [prev activateFromApplication:[NSRunningApplication currentApplication] options:0];
+                } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    [prev activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+                }
+            }
+            if ([NSApp isActive]) {
+                [NSApp deactivate];
+            }
+        }
+    }
+
+    void scheduleDockPolicySync() {
+        if (shutdownDone_.load(std::memory_order_acquire)) return;
+        const uint64_t gen = ++dockPolicyGen_;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (shutdownDone_.load(std::memory_order_acquire) || gen != dockPolicyGen_) return;
+            if (hasAnyDockWindowOpen()) {
+                if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular) {
+                    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+                    if (onMenuRefresh_) onMenuRefresh_();
+                }
+                return;
+            }
+            if ([NSApp activationPolicy] != NSApplicationActivationPolicyAccessory) {
+                const bool wasActive = ([NSApp isActive] == YES);
+                if (wasActive) {
+                    restorePreviousExternalAppFocus();
+                }
+                [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                if ([NSApp isHidden]) {
+                    [NSApp unhideWithoutActivation];
+                }
+            }
+            syncHealthTimer();
+        });
+    }
+
     void persistConfigAsync() {
         services_.saveConfigAsync(configPath_, cfg_);
     }
@@ -880,9 +1072,12 @@ private:
     AppConfig cfg_;
     HistoryUiSyncGate historyUiGate_;
     MenuRefreshFn onMenuRefresh_;
+    HealthTimerSyncFn onSyncHealthTimer_;
     bool hotkeysStarted_ = false;
     bool popupVisible_ = false;
     bool regionBoxVisible_ = false;
+    uint64_t dockPolicyGen_ = 0;
+    pid_t lastExternalActivePid_ = 0;
     std::atomic<bool> shutdownDone_{ false };
     std::atomic<bool> captionUpdateQueued_{ false };
     std::atomic<uint64_t> ttsCfgGen_{ 0 };
@@ -954,7 +1149,10 @@ static NSImage* buildMenuBarTemplateIcon() {
 - (void)scheduleAdaptiveHealthTimer;
 @end
 
-@implementation HoverDictAppDelegate
+@implementation HoverDictAppDelegate {
+    bool _mainMenuBuilt;
+    hoverdict::UiLang _lastMainMenuLang;
+}
 
 - (void)installSignalHandlers {
     signal(SIGTERM, SIG_IGN);
@@ -977,12 +1175,32 @@ static NSImage* buildMenuBarTemplateIcon() {
 }
 
 - (void)scheduleAdaptiveHealthTimer {
-    const bool ready = (self.controller != nullptr && self.controller->isHotkeysStarted());
-    // Poll every 3s (1s tolerance) ONLY while waiting for Accessibility permission; once active,
-    // back off to a coalesced 60s safety net (15s tolerance) since tap timeouts, wake events, and
-    // llama-server exit (DISPATCH_SOURCE_TYPE_PROC) are all handled event-driven with zero wakeups.
-    const NSTimeInterval desiredInterval = ready ? 60.0 : 3.0;
-    const NSTimeInterval desiredTolerance = ready ? 15.0 : 1.0;
+    NSTimeInterval desiredInterval = 0.0;
+    NSTimeInterval desiredTolerance = 0.0;
+    if (self.controller != nullptr) {
+        if (!self.controller->isHotkeysStarted()) {
+            // Poll every 3s (1s tolerance) ONLY while an interactive permission UI window is open;
+            // otherwise stay completely dormant until applicationDidBecomeActive: or window open.
+            if (self.controller->hasInteractivePermissionUiOpen()) {
+                desiredInterval = 3.0;
+                desiredTolerance = 1.0;
+            }
+        } else if (self.controller->needsPeriodicIdleTimer()) {
+            // Once CGEventTap is active, run the 60s (15s tolerance) idle-unload timer strictly
+            // while a local runtime (llama-server / Speech / Local TTS) is loaded -> 0 wakeups/hour at idle!
+            desiredInterval = 60.0;
+            desiredTolerance = 15.0;
+        }
+    }
+
+    if (desiredInterval <= 0.0) {
+        if (self.healthTimer) {
+            [self.healthTimer invalidate];
+            self.healthTimer = nil;
+        }
+        self.healthIntervalSec = 0.0;
+        return;
+    }
     if (self.healthTimer && self.healthIntervalSec == desiredInterval) return;
 
     if (self.healthTimer) {
@@ -1010,13 +1228,21 @@ static NSImage* buildMenuBarTemplateIcon() {
     self.statusItem.autosaveName = @"com.hoverdict.app.statusItem";
 
     HoverDictAppDelegate* __weak weakSelf = self;
-    self.controller->init(self.launchOpts, [weakSelf]() {
-        HoverDictAppDelegate* strongSelf = weakSelf;
-        if (strongSelf) {
-            [strongSelf rebuildMainMenu];
-            [strongSelf rebuildStatusMenu];
-        }
-    });
+    self.controller->init(
+        self.launchOpts,
+        [weakSelf]() {
+            HoverDictAppDelegate* strongSelf = weakSelf;
+            if (strongSelf) {
+                [strongSelf rebuildMainMenu];
+                [strongSelf rebuildStatusMenu];
+            }
+        },
+        [weakSelf]() {
+            HoverDictAppDelegate* strongSelf = weakSelf;
+            if (strongSelf) {
+                [strongSelf scheduleAdaptiveHealthTimer];
+            }
+        });
     [self rebuildMainMenu];
     [self rebuildStatusMenu];
 
@@ -1050,6 +1276,11 @@ static NSImage* buildMenuBarTemplateIcon() {
     if (!self.controller) return;
     const auto& cfg = self.controller->config();
     hoverdict::UiLang lang = hoverdict::resolveUiLanguage(cfg.uiLanguage);
+    if (_mainMenuBuilt && [NSApp mainMenu] != nil && _lastMainMenuLang == lang) {
+        return;
+    }
+    _mainMenuBuilt = true;
+    _lastMainMenuLang = lang;
     auto tr = [&](hoverdict::StrId id) -> NSString* {
         return hoverdict::macui::nsFromUtf8(hoverdict::trUtf8(lang, id));
     };
@@ -1150,7 +1381,7 @@ static NSImage* buildMenuBarTemplateIcon() {
 
     // Use a custom click handler + fullscreen-auxiliary Liquid Glass NSPanel instead of
     // statusItem.menu so the dropdown opens reliably over third-party Fullscreen Spaces
-    // while keeping NSApplicationActivationPolicyRegular for normal Desktop windows.
+    // even while NSApplicationActivationPolicyRegular is active for open Desktop windows.
     self.statusItem.menu = nil;
     self.statusItem.button.target = self;
     self.statusItem.button.action = @selector(onStatusItemClicked:);
@@ -1205,7 +1436,16 @@ static NSImage* buildMenuBarTemplateIcon() {
 - (void)onWorkspaceAppActivated:(NSNotification*)notification {
     NSRunningApplication* app = notification.userInfo[NSWorkspaceApplicationKey];
     const bool isSelf = (app != nil && app.processIdentifier == getpid());
-    if (self.controller) self.controller->onWorkspaceAppOrSpaceChanged(isSelf);
+    if (self.controller) {
+        if (app && !isSelf && app.activationPolicy == NSApplicationActivationPolicyRegular) {
+            self.controller->recordExternalActiveApp(app.processIdentifier);
+        }
+        const int64_t pid = app ? static_cast<int64_t>(app.processIdentifier) : 0;
+        const std::string bundleId = (app && app.bundleIdentifier)
+            ? hoverdict::macui::utf8FromNs(app.bundleIdentifier)
+            : std::string{};
+        self.controller->onWorkspaceAppOrSpaceChanged(isSelf, pid, bundleId);
+    }
 }
 
 - (void)onWorkspaceSpaceChanged:(NSNotification*)notification {
@@ -1244,10 +1484,11 @@ int main(int argc, const char* argv[]) {
 
     @autoreleasepool {
         NSApplication* app = [NSApplication sharedApplication];
-        // Regular macOS app policy: Main Window, Settings, and Onboarding behave as genuine
-        // Desktop-Space windows (never floating over fullscreen apps or glitching across displays),
-        // while the menu bar dropdown uses a FullScreenAuxiliary Liquid Glass NSPanel.
-        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        // Start in Accessory (menu-bar agent) policy matching LSUIElement=true in Info.plist;
+        // MacHoverDictController dynamically promotes to Regular whenever Main Window,
+        // Live Caption, Settings, or Onboarding is open, and demotes back to Accessory
+        // when all of them close.
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
 
         hoverdict::MacHoverDictController controller;
         HoverDictAppDelegate* delegate = [[HoverDictAppDelegate alloc] init];

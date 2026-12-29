@@ -235,6 +235,16 @@ std::string extractTokenAroundIndex(NSString* ns, int charIdx) {
     return trimAscii(macui::utf8FromNs([ns substringWithRange:NSMakeRange(s, e - s)]));
 }
 
+void stopProgressIndicatorsInView(NSView* view) {
+    if (!view) return;
+    if ([view isKindOfClass:[NSProgressIndicator class]]) {
+        [(NSProgressIndicator*)view stopAnimation:nil];
+    }
+    for (NSView* sub in view.subviews) {
+        stopProgressIndicatorsInView(sub);
+    }
+}
+
 } // namespace
 } // namespace hoverdict
 
@@ -369,7 +379,7 @@ std::string extractTokenAroundIndex(NSString* ns, int charIdx) {
     [super updateTrackingAreas];
     if (_trackArea) [self removeTrackingArea:_trackArea];
     _trackArea = [[NSTrackingArea alloc] initWithRect:self.bounds
-                                              options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                              options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect)
                                                 owner:self
                                              userInfo:nil];
     [self addTrackingArea:_trackArea];
@@ -1023,6 +1033,8 @@ struct MacHistoryPillEntry {
     NSRange _hoverFallbackRange;
     std::string _hoverSpeakText;
     BOOL _hoverSpeakIsTranslation;
+    NSPoint _lastMovePt;
+    BOOL _hasLastMovePt;
     NSTrackingArea* _trackArea;
 }
 
@@ -1152,7 +1164,7 @@ struct MacHistoryPillEntry {
     [super updateTrackingAreas];
     if (_trackArea) [self removeTrackingArea:_trackArea];
     _trackArea = [[NSTrackingArea alloc] initWithRect:self.bounds
-                                              options:(NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                              options:(NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect)
                                                 owner:self
                                              userInfo:nil];
     [self addTrackingArea:_trackArea];
@@ -1233,11 +1245,18 @@ struct MacHistoryPillEntry {
 }
 
 - (void)mouseMoved:(NSEvent*)event {
-    [self updateHoverAt:[self convertPoint:event.locationInWindow fromView:nil]];
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    if (_hasLastMovePt && std::fabs(pt.x - _lastMovePt.x) < 0.5 && std::fabs(pt.y - _lastMovePt.y) < 0.5) {
+        return;
+    }
+    _lastMovePt = pt;
+    _hasLastMovePt = YES;
+    [self updateHoverAt:pt];
 }
 
 - (void)mouseExited:(NSEvent*)event {
     (void)event;
+    _hasLastMovePt = NO;
     if (_hoverSpeaker || _hoverCopy || _hoverAlignIdx >= 0 || _hoverFallbackSide != 0) {
         _hoverSpeaker = NO;
         _hoverCopy = NO;
@@ -1370,6 +1389,7 @@ struct MacHistoryPillEntry {
 - (void)onCopyResultAction:(id)sender;
 - (void)onLemmaAction:(id)sender;
 - (void)onGenerateAiAction:(id)sender;
+- (void)applicationDidHide:(NSNotification*)notification;
 @end
 
 namespace hoverdict {
@@ -1377,6 +1397,7 @@ namespace hoverdict {
 struct MacMainWindow::Impl {
     NSWindow* window = nil;
     HoverDictMainDelegate* delegate = nil;
+    bool open = false;
 
     // Unified Liquid Glass toolbar items
     NSToolbar* toolbar = nil;
@@ -1461,6 +1482,12 @@ struct MacMainWindow::Impl {
         macui::applyWindowAppearanceForTheme(window, cfg.theme);
     }
 
+    void cleanupForHideOrMiniaturize(bool stopSpinners) {
+        if (window) [window makeFirstResponder:nil];
+        if (historyRailView) [historyRailView clearHover];
+        if (stopSpinners && detailStack) stopProgressIndicatorsInView(detailStack);
+    }
+
     void ensureWindow() {
         if (window) return;
         delegate = [[HoverDictMainDelegate alloc] init];
@@ -1480,12 +1507,15 @@ struct MacMainWindow::Impl {
         window.delegate = delegate;
         window.releasedWhenClosed = NO;
         [window center];
+        [[NSNotificationCenter defaultCenter] addObserver:delegate
+                                                 selector:@selector(applicationDidHide:)
+                                                     name:NSApplicationDidHideNotification
+                                                   object:NSApp];
 
         toolbar = [[NSToolbar alloc] initWithIdentifier:@"HoverDictMainToolbar"];
         toolbar.delegate = delegate;
         toolbar.displayMode = NSToolbarDisplayModeIconOnly;
         toolbar.allowsUserCustomization = NO;
-        toolbar.showsBaselineSeparator = NO;
         window.toolbar = toolbar;
 
         macui::installWindowBackdrop(window, NSVisualEffectMaterialUnderWindowBackground);
@@ -2130,6 +2160,7 @@ struct MacMainWindow::Impl {
 
     void rebuildDetailView() {
         if (!detailStack) return;
+        stopProgressIndicatorsInView(detailStack);
         for (NSView* v in [detailStack.arrangedSubviews copy]) {
             [detailStack removeArrangedSubview:v];
             [v removeFromSuperview];
@@ -2961,6 +2992,20 @@ struct MacMainWindow::Impl {
     }
 }
 
+- (void)windowDidMiniaturize:(NSNotification*)notification {
+    (void)notification;
+    if (self.owner) {
+        self.owner->cleanupForHideOrMiniaturize(false);
+    }
+}
+
+- (void)applicationDidHide:(NSNotification*)notification {
+    (void)notification;
+    if (self.owner) {
+        self.owner->cleanupForHideOrMiniaturize(false);
+    }
+}
+
 // ---- NSToolbarDelegate ----
 
 - (NSArray<NSToolbarItemIdentifier>*)toolbarDefaultItemIdentifiers:(NSToolbar*)toolbar {
@@ -3017,7 +3062,14 @@ willBeInsertedIntoToolbar:(BOOL)flag {
 }
 
 - (BOOL)windowShouldClose:(NSWindow*)sender {
+    if (self.owner) {
+        self.owner->open = false;
+        self.owner->cleanupForHideOrMiniaturize(true);
+    }
     [sender orderOut:nil];
+    if (self.owner && self.owner->cbs.onWindowClosed) {
+        self.owner->cbs.onWindowClosed();
+    }
     return NO;
 }
 
@@ -3046,7 +3098,8 @@ void MacMainWindow::init(const AppConfig& cfg, size_t totalDictEntries, const Lo
 
 void MacMainWindow::showAndFocus() {
     @autoreleasepool {
-        const bool wasOpen = (impl_->window != nil && (impl_->window.isVisible || impl_->window.isMiniaturized));
+        const bool wasOpen = (impl_->window != nil && (impl_->open || impl_->window.isVisible || impl_->window.isMiniaturized));
+        impl_->open = true;
         impl_->ensureWindow();
         impl_->refreshUiLabels();
         if (!wasOpen) {
@@ -3064,8 +3117,16 @@ void MacMainWindow::showAndFocus() {
 
 void MacMainWindow::close() {
     @autoreleasepool {
-        if (impl_ && impl_->window) [impl_->window orderOut:nil];
+        if (impl_) {
+            impl_->open = false;
+            impl_->cleanupForHideOrMiniaturize(true);
+            if (impl_->window) [impl_->window orderOut:nil];
+        }
     }
+}
+
+bool MacMainWindow::isOpen() const {
+    return impl_ && impl_->open;
 }
 
 bool MacMainWindow::isVisible() const {
@@ -3081,25 +3142,53 @@ bool MacMainWindow::isHistoryRailVisible() const {
 }
 
 void MacMainWindow::updateConfig(const AppConfig& cfg, size_t totalDictEntries, bool hasSystemDict) {
+    const AppConfig prev = impl_->cfg;
+    const size_t prevEntries = impl_->totalDictEntries;
+    const bool prevHasSys = impl_->hasSystemDict;
+
     impl_->cfg = cfg;
     impl_->totalDictEntries = totalDictEntries;
     impl_->hasSystemDict = hasSystemDict;
+
+    const bool themeChanged = (prev.theme != cfg.theme);
+    const bool langChanged = (prev.uiLanguage != cfg.uiLanguage);
+    const bool dictStateChanged = (prev.dictionaries != cfg.dictionaries) ||
+                                  (prev.useSystemDictionary != cfg.useSystemDictionary) ||
+                                  (prev.dictMatchMode != cfg.dictMatchMode) ||
+                                  (prev.ttsAccent != cfg.ttsAccent) ||
+                                  (prevEntries != totalDictEntries) ||
+                                  (prevHasSys != hasSystemDict);
+    const bool labelsChanged = langChanged ||
+                               (prev.enabled != cfg.enabled) ||
+                               (prev.shortcutVks != cfg.shortcutVks) ||
+                               (prev.holdMs != cfg.holdMs) ||
+                               (prev.ai != cfg.ai) ||
+                               (prevEntries != totalDictEntries) ||
+                               (prevHasSys != hasSystemDict);
+    const bool historyVisChanged = (prev.historyEnabled != cfg.historyEnabled) || langChanged;
+    const bool detailChanged = themeChanged || langChanged || dictStateChanged ||
+                               (prev.targetLanguage != cfg.targetLanguage);
+
     @autoreleasepool {
         if (impl_->window) {
+            bool clearedSelection = false;
             if (!impl_->cfg.historyEnabled && impl_->selectedHistoryId != 0) {
                 impl_->clearDisplayState();
+                clearedSelection = true;
             }
-            impl_->applyThemeAppearance();
-            impl_->refreshUiLabels();
-            if (impl_->hasDisplay && !impl_->displayIsSentence && impl_->cbs.onOfflineLookup) {
+            if (themeChanged) impl_->applyThemeAppearance();
+            if (labelsChanged) impl_->refreshUiLabels();
+            if (dictStateChanged && impl_->hasDisplay && !impl_->displayIsSentence && impl_->cbs.onOfflineLookup) {
                 impl_->currentDict = impl_->cbs.onOfflineLookup(impl_->currentQuery);
                 if (impl_->hasAi && impl_->currentAi.ok) {
-                    if (impl_->currentDict.headword.empty()) impl_->currentDict.headword = impl_->currentDict.queriedWord = impl_->currentQuery;
+                    if (impl_->currentDict.headword.empty()) {
+                        impl_->currentDict.headword = impl_->currentDict.queriedWord = impl_->currentQuery;
+                    }
                     applyAiDictionaryGaps(impl_->currentDict, impl_->currentAi, impl_->cfg.targetLanguage, impl_->cbs.onOfflineLookup);
                 }
             }
-            impl_->rebuildHistoryRail(false);
-            impl_->rebuildDetailView();
+            if (historyVisChanged || clearedSelection) impl_->rebuildHistoryRail(false);
+            if (detailChanged || clearedSelection) impl_->rebuildDetailView();
         }
     }
 }
@@ -3148,6 +3237,18 @@ void MacMainWindow::applyAiResult(uint64_t reqId, const AiExplainResult& ai,
     @autoreleasepool {
         if (impl_->window) {
             impl_->rebuildHistoryRail(wordReplaced);
+            impl_->rebuildDetailView();
+        }
+    }
+}
+
+void MacMainWindow::cancelPendingAiLoading() {
+    @autoreleasepool {
+        if (!impl_ || !impl_->aiLoading) return;
+        impl_->aiLoading = false;
+        ++impl_->activeReqId;
+        if (impl_->window) {
+            stopProgressIndicatorsInView(impl_->detailStack);
             impl_->rebuildDetailView();
         }
     }

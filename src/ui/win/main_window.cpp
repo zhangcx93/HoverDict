@@ -142,7 +142,7 @@ void MainWindow::beginManualQuery(const std::string& q, int64_t timestampMs) {
 }
 
 void MainWindow::startAnimPacer() {
-    if (!hwnd_ || !vsyncReady_ || animRunning_) return;
+    if (!hwnd_ || !vsyncReady_ || animRunning_ || IsIconic(hwnd_)) return;
     lastAnimTick_ = std::chrono::steady_clock::now();
     vsyncPacer_.setActive(true);
     animRunning_ = true;
@@ -155,7 +155,7 @@ void MainWindow::stopAnimPacer() {
 }
 
 void MainWindow::tickAnimation() {
-    if (!hwnd_ || !IsWindowVisible(hwnd_)) { stopAnimPacer(); return; }
+    if (!hwnd_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) { stopAnimPacer(); return; }
     const auto now = std::chrono::steady_clock::now();
     const float dt = std::clamp(std::chrono::duration<float>(now - lastAnimTick_).count(), 0.0005f, 0.05f);
     lastAnimTick_ = now;
@@ -269,6 +269,9 @@ void MainWindow::showAndFocus() {
 
 void MainWindow::hide() {
     stopAnimPacer();
+    syncPillDeleteRevealTimer(-1);
+    if (hwnd_) KillTimer(hwnd_, kTimerCopiedToast);
+    copiedToast_ = false;
     scrollY_ = targetScrollY_;
     historyScrollX_ = targetHistoryScrollX_;
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
@@ -349,6 +352,22 @@ void MainWindow::applyAiResult(uint64_t reqId, const AiExplainResult& ai,
     }
     rebuildContentLayouts();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::cancelPendingAiLoading() {
+    if (!aiLoading_) return;
+    aiLoading_ = false;
+    ++activeReqId_;
+    const float eps = 0.35f / std::max(1.0f, dpiScale_);
+    if (!speaker_.speaking &&
+        std::fabs(targetScrollY_ - scrollY_) <= eps &&
+        std::fabs(targetHistoryScrollX_ - historyScrollX_) <= eps) {
+        stopAnimPacer();
+    }
+    rebuildContentLayouts();
+    if (hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void MainWindow::setSpeaking(uint64_t gen, bool speaking) {
@@ -614,6 +633,14 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         case WM_SIZE:
+            if (wParam == SIZE_MINIMIZED) {
+                stopAnimPacer();
+                syncPillDeleteRevealTimer(-1);
+                scrollY_ = targetScrollY_;
+                historyScrollX_ = targetHistoryScrollX_;
+                return 0;
+            }
+            if (speaker_.speaking) startAnimPacer();
             updateSearchEditFontAndLayout();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;

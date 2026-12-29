@@ -1,6 +1,7 @@
 #include "caption/caption_context.h"
 #include "ai/ai_chat_transport.h"
 #include "ai/model_manager.h"
+#include "caption/caption_translator.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "platform/display.h"
@@ -57,11 +58,51 @@ CaptionContextAccumulator::~CaptionContextAccumulator() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         exit_ = true;
-        active_ = false;
+        active_ = paused_ = false;
         if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
     }
     cv_.notify_all();
+    shutdownBlocking();
     if (worker_.joinable()) worker_.join();
+}
+
+void CaptionContextAccumulator::ensureWorkerStartedLocked() {
+    if (exit_ || workerRunning_ || !active_ || paused_) return;
+    std::string ep, model, key;
+    if (!isUsableContextReasonerConfig(cfgSnap_, ep, model, key)) return;
+    if (worker_.joinable()) retiredWorkers_.push_back(std::move(worker_));
+    workerRunning_ = true;
+    worker_ = std::thread([this]() { workerLoop(); });
+}
+
+void CaptionContextAccumulator::reapRetiredThreads() {
+    reapRetiredCaptionThreads(mu_, retiredWorkers_);
+}
+
+bool CaptionContextAccumulator::hasLiveWorkers() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return workerRunning_;
+}
+
+bool CaptionContextAccumulator::hasUnreapedWorkers() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return !retiredWorkers_.empty();
+}
+
+void CaptionContextAccumulator::setOnWorkerRetired(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    onWorkerRetired_ = std::move(fn);
+}
+
+void CaptionContextAccumulator::shutdownBlocking() {
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        active_ = paused_ = false;
+        if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
+        cv_.notify_all();
+        retiredCv_.wait(lk, [&]() { return !workerRunning_; });
+    }
+    reapRetiredThreads();
 }
 
 void CaptionContextAccumulator::attach(IScreenCapture* capture, PrepareLocalLlmFn prepareLocalLlm,
@@ -99,7 +140,7 @@ void CaptionContextAccumulator::startSession(uint64_t sessionGen, const AppConfi
         paused_ = false;
         pausedAtMs_ = lastSpeechMs_ = totalFinalizedSegments_ = segmentsAtLastRefresh_ = 0;
         resetWarmupTrackingLocked(now, true, true, true);
-        if (!exit_ && !worker_.joinable()) worker_ = std::thread([this]() { workerLoop(); });
+        ensureWorkerStartedLocked();
     }
     cv_.notify_one();
 }
@@ -132,6 +173,7 @@ void CaptionContextAccumulator::setPaused(bool paused) {
                 resetWarmupTrackingLocked(now, false, false, true);
             }
             pausedAtMs_ = 0;
+            ensureWorkerStartedLocked();
         }
     }
     cv_.notify_one();
@@ -179,12 +221,14 @@ void CaptionContextAccumulator::updateConfig(const AppConfig& cfg) {
                 cancelFlag_ = std::make_shared<std::atomic<bool>>(false);
                 resetWarmupTrackingLocked(now, true, false, true);
                 segmentsAtLastRefresh_ = totalFinalizedSegments_;
+                ensureWorkerStartedLocked();
                 shouldWake = true;
             }
         } else if (visionToggledOn && active_) {
             visualWarmupAttempted_ = false;
             lastSentFrameSig_ = CaptionFrameLumaSig{};
             retryNotBeforeMs_ = 0;
+            ensureWorkerStartedLocked();
             shouldWake = true;
         } else if (posChanged) {
             lastSentFrameSig_ = CaptionFrameLumaSig{};
@@ -312,9 +356,20 @@ void CaptionContextAccumulator::workerLoop() {
         {
             std::unique_lock<std::mutex> lk(mu_);
             while (true) {
-                if (exit_) return;
-                if (!active_ || paused_ || !isUsableContextReasonerConfig(cfgSnap_, ep, model, apiKey)) {
+                if (exit_ || !active_ || !isUsableContextReasonerConfig(cfgSnap_, ep, model, apiKey)) {
+                    workerRunning_ = false;
+                    if (worker_.joinable()) retiredWorkers_.push_back(std::move(worker_));
+                    retiredCv_.notify_all();
+                    auto onRetire = onWorkerRetired_;
+                    lk.unlock();
+                    if (onRetire) onRetire();
+                    return;
+                }
+                if (paused_) {
+                    debugWaitingUnbounded_.store(true, std::memory_order_release);
                     cv_.wait(lk);
+                    debugWaitingUnbounded_.store(false, std::memory_order_release);
+                    debugWakeCount_.fetch_add(1, std::memory_order_acq_rel);
                     continue;
                 }
 
@@ -328,8 +383,10 @@ void CaptionContextAccumulator::workerLoop() {
                                        endpointModelSupportsVision(ep, model);
 
                 uint64_t waitMs = 60000ULL;
+                bool hasDeadline = false;
                 if (retryNotBeforeMs_ > now) {
                     waitMs = retryNotBeforeMs_ - now;
+                    hasDeadline = true;
                 } else {
                     const uint64_t newSegs = (totalFinalizedSegments_ >= segmentsAtLastRefresh_)
                         ? (totalFinalizedSegments_ - segmentsAtLastRefresh_) : 0;
@@ -337,27 +394,27 @@ void CaptionContextAccumulator::workerLoop() {
                     if (!visualWarmupAttempted_ && canVision) {
                         const uint64_t due = sessionStartedMs_ + policy_.startupWarmupDelayMs;
                         if (now >= due) reason = RefreshReason::VisualWarmup;
-                        else waitMs = std::min(waitMs, due - now);
+                        else { waitMs = std::min(waitMs, due - now); hasDeadline = true; }
                     }
                     if (reason == RefreshReason::None && !speechWarmupCompleted_ &&
                         totalFinalizedSegments_ >= policy_.speechWarmupMinSegments) {
                         const uint64_t due = (lastRefreshMs_ > 0)
                             ? (lastRefreshMs_ + policy_.speechWarmupMinGapMs) : sessionStartedMs_;
                         if (now >= due) reason = RefreshReason::SpeechWarmup;
-                        else waitMs = std::min(waitMs, due - now);
+                        else { waitMs = std::min(waitMs, due - now); hasDeadline = true; }
                     }
                     if (reason == RefreshReason::None && speechWarmupCompleted_ &&
                         newSegs >= policy_.steadyMinNewSegments) {
                         const uint64_t due = lastRefreshMs_ +
                             (isLocal ? policy_.steadyIntervalLocalMs : policy_.steadyIntervalCloudMs);
                         if (now >= due) reason = RefreshReason::PeriodicRefresh;
-                        else waitMs = std::min(waitMs, due - now);
+                        else { waitMs = std::min(waitMs, due - now); hasDeadline = true; }
                     }
                     if (reason == RefreshReason::None && hasCapture && speechWarmupCompleted_ &&
                         newSegs >= 1 && policy_.windowSwitchProbeMs > 0) {
                         const uint64_t due = std::max(lastRefreshMs_, lastWindowProbeMs_) + policy_.windowSwitchProbeMs;
                         if (now >= due) reason = RefreshReason::WindowSwitchProbe;
-                        else waitMs = std::min(waitMs, due - now);
+                        else { waitMs = std::min(waitMs, due - now); hasDeadline = true; }
                     }
                 }
 
@@ -369,7 +426,14 @@ void CaptionContextAccumulator::workerLoop() {
                     getDialogue = getRecentDialogue_; isLocalBusy = isLocalBusy_; onUpdated = onContextUpdated_;
                     break;
                 }
-                cv_.wait_for(lk, std::chrono::milliseconds(std::min<uint64_t>(waitMs, 5000ULL)));
+                if (hasDeadline) {
+                    cv_.wait_for(lk, std::chrono::milliseconds(waitMs));
+                } else {
+                    debugWaitingUnbounded_.store(true, std::memory_order_release);
+                    cv_.wait(lk);
+                    debugWaitingUnbounded_.store(false, std::memory_order_release);
+                }
+                debugWakeCount_.fetch_add(1, std::memory_order_acq_rel);
             }
         }
 

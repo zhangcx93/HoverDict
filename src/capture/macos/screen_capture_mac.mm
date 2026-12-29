@@ -17,9 +17,11 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace hoverdict {
@@ -157,6 +159,48 @@ bool copyCgImageToBgra(CGImageRef cgImg, std::vector<uint8_t>& outBgra, int& out
     return true;
 }
 
+bool isMacSystemShellOrOverlayProcess(pid_t pid, const std::string& lowOwner,
+                                      std::unordered_map<pid_t, bool>& pidShellCache) {
+    if (lowOwner == "dock" || lowOwner == "windowmanager" || lowOwner == "wallpaper" ||
+        lowOwner == "control center" || lowOwner == "controlcenter" ||
+        lowOwner == "notification center" || lowOwner == "notificationcenter" ||
+        lowOwner == "systemuiserver" || lowOwner == "spotlight" ||
+        lowOwner == "window server" || lowOwner == "cursoruiviewservice" ||
+        lowOwner == "screencaptureui" || lowOwner == "loginwindow" ||
+        lowOwner == "autofill") {
+        return true;
+    }
+    if (pid <= 0) return false;
+    auto it = pidShellCache.find(pid);
+    if (it != pidShellCache.end()) return it->second;
+
+    // Match by canonical bundleIdentifier so localized macOS UI names (e.g. "程序坞" for Dock,
+    // "控制中心" for Control Center) never masquerade as fullscreen user apps/games.
+    bool isShell = false;
+    NSRunningApplication* app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    NSString* bid = app ? app.bundleIdentifier : nil;
+    if (bid && bid.length > 0) {
+        const char* u8 = [bid UTF8String];
+        const std::string lowBid = u8 ? toLowerAscii(std::string(u8)) : std::string{};
+        isShell = (lowBid == "com.apple.dock" ||
+                   lowBid == "com.apple.windowmanager" ||
+                   lowBid == "com.apple.controlcenter" ||
+                   lowBid == "com.apple.systemuiserver" ||
+                   lowBid == "com.apple.notificationcenterui" ||
+                   lowBid == "com.apple.spotlight" ||
+                   lowBid == "com.apple.wallpaper.agent" ||
+                   lowBid == "com.apple.wallpaper" ||
+                   lowBid == "com.apple.screencaptureui" ||
+                   lowBid == "com.apple.loginwindow" ||
+                   lowBid == "com.apple.cursoruiviewservice" ||
+                   lowBid == "com.apple.autofillpanelservice" ||
+                   lowBid == "com.apple.textinputmenuagent" ||
+                   lowBid == "com.apple.textinputswitcher");
+    }
+    pidShellCache[pid] = isShell;
+    return isShell;
+}
+
 void populateWindowContextAtPoint(int x, int y, const RectI& monitorRect,
                                   const std::vector<uint32_t>& overlayWinIds,
                                   CapturedImage& outImg) {
@@ -170,10 +214,15 @@ void populateWindowContextAtPoint(int x, int y, const RectI& monitorRect,
         kCGNullWindowID);
     if (winList) {
         @autoreleasepool {
+            NSRunningApplication* frontApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+            const pid_t frontPid = frontApp ? frontApp.processIdentifier : -1;
+            std::unordered_map<pid_t, bool> pidShellCache;
+
             NSArray* arr = (__bridge NSArray*)winList;
             for (NSDictionary* info in arr) {
                 NSNumber* pidNum = info[(__bridge NSString*)kCGWindowOwnerPID];
                 if (!pidNum) continue;
+                const pid_t winPid = static_cast<pid_t>([pidNum intValue]);
 
                 NSNumber* winIdNum = info[(__bridge NSString*)kCGWindowNumber];
                 uint32_t wid = winIdNum ? static_cast<uint32_t>([winIdNum unsignedIntValue]) : 0;
@@ -202,13 +251,17 @@ void populateWindowContextAtPoint(int x, int y, const RectI& monitorRect,
                     static_cast<int>(std::lround(b.origin.y + b.size.height))
                 };
                 if (!wr.contains(x, y)) continue;
+
+                NSString* owner = info[(__bridge NSString*)kCGWindowOwnerName];
+                std::string ownerStr = (owner && owner.length > 0 && [owner UTF8String])
+                    ? std::string([owner UTF8String]) : std::string{};
+                if (isMacSystemShellOrOverlayProcess(winPid, toLowerAscii(trimAscii(ownerStr)), pidShellCache)) {
+                    continue;
+                }
                 if (layer > 0) {
-                    NSString* ow = info[(__bridge NSString*)kCGWindowOwnerName];
-                    if ([ow isEqualToString:@"Dock"] || [ow isEqualToString:@"WindowManager"] ||
-                        [ow isEqualToString:@"SystemUIServer"] || [ow isEqualToString:@"Control Center"] ||
-                        [ow isEqualToString:@"Notification Center"]) {
-                        continue;
-                    }
+                    // Only the active frontmost app can be an elevated borderless fullscreen game;
+                    // background daemons with layer > 0 overlays must never hijack window context.
+                    if (winPid != frontPid) continue;
                     const bool covers90 = !monitorRect.empty() &&
                         wr.width() >= (monitorRect.width() * 9) / 10 &&
                         wr.height() >= (monitorRect.height() * 9) / 10;
@@ -216,10 +269,9 @@ void populateWindowContextAtPoint(int x, int y, const RectI& monitorRect,
                 }
 
                 if (winIdNum) outImg.targetRootHwnd = static_cast<uintptr_t>(wid);
-                outImg.foregroundHwnd = static_cast<uintptr_t>([pidNum intValue]);
+                outImg.foregroundHwnd = static_cast<uintptr_t>(winPid);
 
-                NSString* owner = info[(__bridge NSString*)kCGWindowOwnerName];
-                if (owner && owner.length > 0) outImg.context.processName = std::string([owner UTF8String]);
+                if (!ownerStr.empty()) outImg.context.processName = std::move(ownerStr);
                 NSString* title = info[(__bridge NSString*)kCGWindowName];
                 if (title && title.length > 0) outImg.context.windowTitle = std::string([title UTF8String]);
 
@@ -328,7 +380,8 @@ struct MacScreenCapture::Impl {
                                      const std::vector<uint32_t>& overlayWinIds, CapturedImage& outImg,
                                      bool excludeAllSelfNormalWindows = false,
                                      bool excludeCaptionOverlay = true,
-                                     int maxOutW = 0, int maxOutH = 0) {
+                                     int maxOutW = 0, int maxOutH = 0,
+                                     const std::function<void()>& onInFlight = {}) {
         if (roi.empty()) return false;
         @autoreleasepool {
             if (!CGPreflightScreenCaptureAccess()) {
@@ -498,6 +551,8 @@ struct MacScreenCapture::Impl {
                     dispatch_semaphore_signal(sem);
                 }];
 
+                if (onInFlight) onInFlight();
+
                 dispatch_time_t waitTime = dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(2500LL * NSEC_PER_MSEC));
                 if (dispatch_semaphore_wait(sem, waitTime) != 0) {
                     logWarn("SCScreenshotManager capture timed out");
@@ -545,6 +600,7 @@ struct MacScreenCapture::Impl {
                     return false;
                 }
 
+                if (onInFlight) onInFlight();
                 dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 1500LL * NSEC_PER_MSEC));
 
                 dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
@@ -610,8 +666,10 @@ bool MacScreenCapture::captureAroundCursor(int cursorX, int cursorY, CapturedIma
     outImg.screenY = roi.top;
 
     auto overlayIds = impl_->queryOverlayWindowIds();
-    populateWindowContextAtPoint(cursorX, cursorY, disp.monitorRect, overlayIds, outImg);
-    return impl_->captureRectScreenCaptureKit(roi, disp.displayId, disp.backingScale, overlayIds, outImg);
+    return impl_->captureRectScreenCaptureKit(
+        roi, disp.displayId, disp.backingScale, overlayIds, outImg,
+        false, true, 0, 0,
+        [&]() { populateWindowContextAtPoint(cursorX, cursorY, disp.monitorRect, overlayIds, outImg); });
 }
 
 bool MacScreenCapture::captureRegion(const RectI& regionRect, CapturedImage& outImg) {
@@ -628,8 +686,10 @@ bool MacScreenCapture::captureRegion(const RectI& regionRect, CapturedImage& out
     outImg.screenY = regionRect.top;
 
     auto overlayIds = impl_->queryOverlayWindowIds();
-    populateWindowContextAtPoint(center.x, center.y, disp.monitorRect, overlayIds, outImg);
-    return impl_->captureRectScreenCaptureKit(regionRect, disp.displayId, disp.backingScale, overlayIds, outImg);
+    return impl_->captureRectScreenCaptureKit(
+        regionRect, disp.displayId, disp.backingScale, overlayIds, outImg,
+        false, true, 0, 0,
+        [&]() { populateWindowContextAtPoint(center.x, center.y, disp.monitorRect, overlayIds, outImg); });
 }
 
 bool MacScreenCapture::querySceneWindowContextExcludingOverlays(const RectI& monitorRect,
@@ -647,10 +707,12 @@ bool MacScreenCapture::querySceneWindowContextExcludingOverlays(const RectI& mon
         kCGNullWindowID);
     if (winList) {
         @autoreleasepool {
+            std::unordered_map<pid_t, bool> pidShellCache;
             NSArray* arr = (__bridge NSArray*)winList;
             for (NSDictionary* info in arr) {
                 NSNumber* pidNum = info[(__bridge NSString*)kCGWindowOwnerPID];
                 if (!pidNum || [pidNum intValue] == selfPid) continue;
+                const pid_t winPid = static_cast<pid_t>([pidNum intValue]);
                 NSNumber* winIdNum = info[(__bridge NSString*)kCGWindowNumber];
                 const uint32_t wid = winIdNum ? static_cast<uint32_t>([winIdNum unsignedIntValue]) : 0;
                 if (isOverlayWin(wid)) continue;
@@ -677,13 +739,8 @@ bool MacScreenCapture::querySceneWindowContextExcludingOverlays(const RectI& mon
                     if (utf8) ownerStr = trimAscii(std::string(utf8));
                 }
                 const std::string lowOwner = toLowerAscii(ownerStr);
-                if (lowOwner == "dock" || lowOwner == "windowmanager" || lowOwner == "wallpaper" ||
-                    lowOwner == "control center" || lowOwner == "controlcenter" ||
-                    lowOwner == "notificationcenter" || lowOwner == "systemuiserver" ||
-                    lowOwner == "spotlight" || lowOwner == "window server" ||
-                    lowOwner == "cursoruiviewservice" || lowOwner == "screencaptureui" ||
-                    lowOwner == "activity monitor" || lowOwner == "loginwindow" ||
-                    lowOwner == "autofill") {
+                if (lowOwner == "activity monitor" ||
+                    isMacSystemShellOrOverlayProcess(winPid, lowOwner, pidShellCache)) {
                     continue;
                 }
                 NSString* title = info[(__bridge NSString*)kCGWindowName];

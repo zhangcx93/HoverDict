@@ -557,9 +557,10 @@ void testCaptionContextAccumulatorAndPromptRouting() {
         EXPECT_FALSE(inspectRecordedChatReq(ctxSrv.requests()[4]).hasImage);
         acc.stopSession(3);
 
-        // Stage 6: Uninstalled BuiltinLocal 0-call guard
+        // Stage 6: Uninstalled BuiltinLocal & AiProvider::Off 0-thread / 0-call guard + 0 spurious silence wakeups
         std::atomic<int> prepCalls{ 0 };
         CaptionContextAccumulator localAcc;
+        EXPECT_TRUE(!localAcc.hasLiveWorkers() && !localAcc.hasUnreapedWorkers());
         localAcc.setPolicyForTests(pol);
         localAcc.setCaptureRectProviderForTests([]() { return RectI{ 0, 0, 320, 180 }; });
         localAcc.attach(
@@ -572,13 +573,48 @@ void testCaptionContextAccumulatorAndPromptRouting() {
         uninstCfg.ai.enabled = true;
         uninstCfg.ai.provider = "builtin_local";
         localAcc.startSession(1, uninstCfg, AudioCaptureSource::System);
+        EXPECT_FALSE(localAcc.hasLiveWorkers());
         localAcc.notifyFinalizedSegment(1);
         localAcc.stopSession(2);
         EXPECT_EQ(prepCalls.load(), 0);
+        EXPECT_FALSE(localAcc.hasLiveWorkers() || localAcc.hasUnreapedWorkers());
         EXPECT_EQ(stubCap.captureCalls.load(std::memory_order_acquire), capBeforeMic);
         ModelManager emptyMm(L"__hoverdict_nonexistent_ctx_models_dir__");
         EXPECT_TRUE(resolveCaptionRoute(uninstCfg, emptyMm).kind == CaptionRouteKind::Unconfigured);
 
+        AppConfig offCfg = cfg;
+        offCfg.ai.enabled = false;
+        CaptionContextAccumulator silentAcc;
+        std::mutex retMu;
+        std::condition_variable retCv;
+        silentAcc.setOnWorkerRetired([&]() { std::lock_guard<std::mutex> lk(retMu); retCv.notify_all(); });
+        silentAcc.startSession(1, offCfg, AudioCaptureSource::Microphone);
+        silentAcc.notifyFinalizedSegment(1);
+        EXPECT_FALSE(silentAcc.hasLiveWorkers() || silentAcc.hasUnreapedWorkers());
+
+        // Active Microphone session with no armed deadline blocks on unbounded cv_.wait (0 spurious wakeups)
+        CaptionContextPolicy silPol = pol;
+        silPol.speechWarmupMinSegments = 4;
+        silentAcc.setPolicyForTests(silPol);
+        silentAcc.startSession(2, cfg, AudioCaptureSource::Microphone);
+        EXPECT_TRUE(silentAcc.hasLiveWorkers());
+        for (int i = 0; i < 200 && !silentAcc.debugIsWaitingUnboundedForTests(); ++i) platform::sleepMs(2);
+        EXPECT_TRUE(silentAcc.debugIsWaitingUnboundedForTests());
+        const uint64_t wakesBeforeSilence = silentAcc.debugWakeCountForTests();
+        platform::sleepMs(60);
+        EXPECT_TRUE(silentAcc.debugIsWaitingUnboundedForTests());
+        EXPECT_EQ(silentAcc.debugWakeCountForTests(), wakesBeforeSilence);
+
+        // Switching active session to AiProvider::Off self-retires worker immediately to 0 threads
+        silentAcc.updateConfig(offCfg);
+        {
+            std::unique_lock<std::mutex> lk(retMu);
+            EXPECT_TRUE(retCv.wait_for(lk, std::chrono::seconds(2), [&]() { return !silentAcc.hasLiveWorkers(); }));
+        }
+        silentAcc.reapRetiredThreads();
+        EXPECT_FALSE(silentAcc.hasLiveWorkers() || silentAcc.hasUnreapedWorkers());
+
+        acc.reapRetiredThreads();
         ctxSrv.stop();
     }
 

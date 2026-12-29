@@ -120,24 +120,8 @@ struct MacPosStyle {
 };
 
 inline MacPosStyle posBadgeStyle(const std::string& pos, bool dark) {
-    constexpr auto rgb = [](uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
-        return ui::RgbaColor::fromRgb8(r, g, b, a);
-    };
-    char c0 = pos.empty() ? 0 : static_cast<char>(std::tolower(static_cast<unsigned char>(pos[0])));
-    if (c0 == 'n') {
-        return dark ? MacPosStyle{ rgb(51, 143, 255, 0.14f), rgb(51, 143, 255, 0.28f), rgb(122, 192, 255) }
-                    : MacPosStyle{ rgb(26, 95, 226, 0.08f),  rgb(26, 95, 226, 0.20f),  rgb(21, 82, 199) };
-    }
-    if (c0 == 'v') {
-        return dark ? MacPosStyle{ rgb(45, 212, 191, 0.13f), rgb(45, 212, 191, 0.26f), rgb(94, 234, 212) }
-                    : MacPosStyle{ rgb(13, 148, 136, 0.085f), rgb(13, 148, 136, 0.20f), rgb(15, 118, 110) };
-    }
-    if (c0 == 'a') {
-        return dark ? MacPosStyle{ rgb(245, 158, 11, 0.13f), rgb(251, 191, 36, 0.25f), rgb(252, 211, 77) }
-                    : MacPosStyle{ rgb(184, 107, 9, 0.085f), rgb(184, 107, 9, 0.20f),  rgb(154, 86, 8) };
-    }
-    return dark ? MacPosStyle{ rgb(148, 163, 184, 0.13f), rgb(148, 163, 184, 0.24f), rgb(186, 200, 218) }
-                : MacPosStyle{ rgb(100, 122, 148, 0.09f), rgb(100, 122, 148, 0.20f), rgb(59, 81, 107) };
+    const ui::PosBadgeColors c = ui::posBadgeColors(pos, dark);
+    return { c.bg, c.border, c.fg };
 }
 
 inline void fillRoundedRect(CGContextRef ctx, CGRect rect, CGFloat radius, const ui::RgbaColor& color, float alphaMul = 1.0f) {
@@ -253,12 +237,26 @@ inline bool isLiquidGlassAvailable() {
 
 inline NSImage* symbolImage(NSString* symbolName, NSString* accessibilityDesc = nil, CGFloat pointSize = 0.0) {
     if (!symbolName || symbolName.length == 0) return nil;
+    const bool canCache = (accessibilityDesc == nil) && [NSThread isMainThread];
+    static NSMutableDictionary<NSString*, NSImage*>* sCache = nil;
+    NSString* cacheKey = nil;
+    if (canCache) {
+        if (!sCache) sCache = [[NSMutableDictionary alloc] initWithCapacity:32];
+        cacheKey = (pointSize > 0.0)
+            ? [NSString stringWithFormat:@"%@#%.2f", symbolName, pointSize]
+            : symbolName;
+        if (NSImage* hit = sCache[cacheKey]) return hit;
+    }
     NSImage* img = [NSImage imageWithSystemSymbolName:symbolName accessibilityDescription:accessibilityDesc];
     if (img && pointSize > 0.0) {
         NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration configurationWithPointSize:pointSize
                                                                                           weight:NSFontWeightMedium];
         NSImage* sized = [img imageWithSymbolConfiguration:cfg];
         if (sized) img = sized;
+    }
+    if (canCache && img && cacheKey) {
+        if (sCache.count >= 96) [sCache removeAllObjects];
+        sCache[cacheKey] = img;
     }
     return img;
 }
@@ -338,17 +336,11 @@ inline void updateGlassTint(NSView* glassSurface, NSColor* tintColor) {
 }
 
 inline NSView* makeGlassContainer(CGFloat spacing, NSView* contentView) {
-#if defined(__MAC_26_0)
-    if (@available(macOS 26.0, *)) {
-        NSGlassEffectContainerView* container = [[NSGlassEffectContainerView alloc] init];
-        container.spacing = spacing;
-        container.contentView = contentView;
-        container.translatesAutoresizingMaskIntoConstraints = NO;
-        return container;
-    }
-#else
+    // Avoid wrapping in-card form controls in NSGlassEffectContainerView: each container
+    // instantiates a live SDF metaball CABackdropLayer shader pass in WindowServer, which
+    // degrades scrolling and tab-switch snappiness inside Settings/Onboarding forms (especially
+    // on Intel integrated GPUs under macOS 26+). Floating overlays use makeGlassSurface directly.
     (void)spacing;
-#endif
     return contentView;
 }
 
@@ -365,16 +357,17 @@ inline void stylePrimaryButton(NSButton* btn) {
 
 inline void styleGlassButton(NSButton* btn, bool capsule = true) {
     if (!btn) return;
+    // Use standard push bezel (with macOS 26+ capsule/rounded borderShape) rather than
+    // NSBezelStyleGlass inside form cards so WindowServer never runs 20+ per-button live
+    // behind-view refraction backdrop passes inside scrollable Settings panes.
+    btn.bezelStyle = NSBezelStylePush;
 #if defined(__MAC_26_0)
     if (@available(macOS 26.0, *)) {
-        btn.bezelStyle = NSBezelStyleGlass;
         btn.borderShape = capsule ? NSControlBorderShapeCapsule : NSControlBorderShapeRoundedRectangle;
-        return;
     }
 #else
     (void)capsule;
 #endif
-    btn.bezelStyle = NSBezelStylePush;
 }
 
 inline NSVisualEffectView* installWindowBackdrop(NSWindow* win,
@@ -392,13 +385,17 @@ inline NSVisualEffectView* installWindowBackdrop(NSWindow* win,
 
 inline void applyWindowAppearanceForTheme(NSWindow* win, const std::string& theme) {
     if (!win) return;
+    NSAppearance* target = nil;
     if (theme == "dark") {
-        win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        target = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     } else if (theme == "light") {
-        win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
-    } else {
-        win.appearance = nil;
+        target = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
     }
+    NSAppearance* cur = win.appearance;
+    if (cur == target || (cur && target && [cur.name isEqualToString:target.name])) {
+        return;
+    }
+    win.appearance = target;
 }
 
 inline bool isDarkAppearance(NSAppearance* appearance) {
@@ -409,41 +406,46 @@ inline bool isDarkAppearance(NSAppearance* appearance) {
     return [best isEqualToString:NSAppearanceNameDarkAqua];
 }
 
-// Dynamic macOS 26/27 grouped card colors (automatically re-evaluate across Dark/Light & High-Contrast changes)
+// Dynamic macOS 26/27 grouped card colors (cached singletons; automatically re-evaluate across Dark/Light changes)
 inline NSColor* adaptiveCardFillColor() {
-    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+    static NSColor* c = [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
         return isDarkAppearance(app)
             ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.060]
             : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.78];
     }];
+    return c;
 }
 
 inline NSColor* adaptiveCardBorderColor() {
-    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+    static NSColor* c = [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
         return isDarkAppearance(app)
             ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.115]
             : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.085];
     }];
+    return c;
 }
 
 inline NSColor* adaptiveHairlineColor() {
-    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+    static NSColor* c = [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
         return isDarkAppearance(app)
             ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.095]
             : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.075];
     }];
+    return c;
 }
 
 inline NSColor* adaptiveAccentSoftFill() {
-    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+    static NSColor* c = [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
         return [[NSColor controlAccentColor] colorWithAlphaComponent:(isDarkAppearance(app) ? 0.18 : 0.11)];
     }];
+    return c;
 }
 
 inline NSColor* adaptiveAccentSoftBorder() {
-    return [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
+    static NSColor* c = [NSColor colorWithName:nil dynamicProvider:^NSColor*(NSAppearance* app) {
         return [[NSColor controlAccentColor] colorWithAlphaComponent:(isDarkAppearance(app) ? 0.52 : 0.42)];
     }];
+    return c;
 }
 
 inline NSBox* makeGroupedCardBox(CGFloat cornerRadius = 12.0) {
@@ -505,11 +507,40 @@ inline NSView* makeSymbolBadge(NSString* symbolName, NSColor* tint, CGFloat size
     return badge;
 }
 
+inline void activateApp() {
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+    }
+}
+
 inline void presentStandardWindow(NSWindow* win) {
     if (!win) return;
+    const bool wasAccessory = ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular);
+    if (wasAccessory) {
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    }
+    if ([NSApp isHidden]) {
+        [NSApp unhideWithoutActivation];
+    }
     if (win.isMiniaturized) [win deminiaturize:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    activateApp();
     [win makeKeyAndOrderFront:nil];
+    if (wasAccessory) {
+        __weak NSWindow* weakWin = win;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSWindow* strongWin = weakWin;
+            if (!strongWin || !strongWin.isVisible || strongWin.isMiniaturized) return;
+            if ([NSApp activationPolicy] == NSApplicationActivationPolicyRegular) {
+                activateApp();
+                [strongWin makeKeyAndOrderFront:nil];
+            }
+        });
+    }
 }
 
 // Display-native VBlank frame pacer for smooth macOS animations & scrolling (ProMotion 120Hz &

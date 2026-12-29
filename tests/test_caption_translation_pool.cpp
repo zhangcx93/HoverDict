@@ -5,6 +5,7 @@
 #include "caption/caption_client.h"
 #include "caption/caption_context.h"
 #include "caption/caption_fallback_pipeline.h"
+#include "caption/caption_orchestrator.h"
 #include "caption/caption_reconciler.h"
 #include "caption/caption_translator.h"
 #include "caption/local_speech_stream.h"
@@ -714,5 +715,208 @@ void testLocalSpeechStreamAndFallbackPipeline() {
         EXPECT_TRUE(u2Extended.load());
         EXPECT_TRUE(hB.u2Order > 0 && hB.u1Order > 0 && hB.u2Order < hB.u1Order);
         EXPECT_EQ(hB.rec.segments().size(), static_cast<size_t>(2));
+    }
+}
+
+void testCaptionWorkerLifecycleAndZeroIdleThreads() {
+    // 1) Dynamic CaptionTranslationPool (0 -> 1 local -> 5 cloud -> 0 idle timeout & 0ms stopSession) + sub-engine guards
+    {
+        LocalSpeechStream idleLs;
+        EXPECT_FALSE(idleLs.hasLiveWorkers() || idleLs.hasUnreapedWorkers());
+        idleLs.requestStopAndUnload(1);
+        EXPECT_FALSE(idleLs.hasLiveWorkers() || idleLs.hasUnreapedWorkers());
+
+        RequestGate localGate, cloudGate;
+        TestHttpMockServer trSrv;
+        EXPECT_TRUE(trSrv.start([&](const RecordedHttpRequest& req) -> MockHttpReply {
+            if (req.body.find("LOCAL_HOLD_1") != std::string::npos) localGate.enter();
+            if (req.body.find("CLOUD_SCALE_") != std::string::npos) cloudGate.enter();
+            return makeOaiSseReply({ "\xE5\xB7\xB2\xE7\xBF\xBB\xE8\xAF\x91" });
+        }));
+
+        CaptionTranslationPool pool;
+        EXPECT_EQ(pool.liveWorkerCount(), static_cast<size_t>(0));
+        std::mutex mu;
+        std::condition_variable doneCv, retCv;
+        int doneCount = 0;
+        pool.setOnWorkerRetired([&]() { std::lock_guard<std::mutex> lk(mu); retCv.notify_all(); });
+
+        CaptionTranslateCallbacks cbs;
+        cbs.onFinished = [&](uint64_t, uint64_t, bool, const std::string&, bool, const std::string&) {
+            std::lock_guard<std::mutex> lk(mu);
+            ++doneCount;
+            doneCv.notify_all();
+        };
+        pool.configure(AppConfig{}, std::move(cbs));
+        pool.resetSession(1);
+        EXPECT_EQ(pool.liveWorkerCount(), static_cast<size_t>(0));
+
+        auto waitDoneCount = [&](int want) {
+            std::unique_lock<std::mutex> lk(mu);
+            return doneCv.wait_for(lk, std::chrono::seconds(3), [&]() { return doneCount >= want; });
+        };
+        auto waitZeroWorkers = [&](int timeoutMs = 3000) {
+            std::unique_lock<std::mutex> lk(mu);
+            return retCv.wait_for(lk, std::chrono::milliseconds(timeoutMs),
+                                  [&]() { return pool.liveWorkerCount() == 0u; });
+        };
+
+        // 1 local job (+ 2 queued local jobs) spawns ONLY 1 worker thread, never 5
+        CaptionTranslateTarget locTgt;
+        locTgt.endpoint = trSrv.baseUrl() + "/v1/chat/completions";
+        locTgt.model = "qwen-local";
+        locTgt.isLocalServer = true;
+        locTgt.targetLanguage = "Simplified Chinese";
+        pool.submit(makeJob(1, 1, "LOCAL_HOLD_1 first local sentence.", true, locTgt));
+        pool.submit(makeJob(2, 1, "Second queued local sentence.", true, locTgt));
+        pool.submit(makeJob(3, 1, "Third queued local sentence.", true, locTgt));
+        EXPECT_TRUE(localGate.waitEntered(1));
+        EXPECT_EQ(pool.liveWorkerCount(), static_cast<size_t>(1));
+        localGate.release();
+        EXPECT_TRUE(waitDoneCount(3));
+        EXPECT_EQ(pool.liveWorkerCount(), static_cast<size_t>(1));
+
+        // 5 concurrent cloud jobs scale pool dynamically up to 5 threads
+        pool.setForceCloudConcurrencyForTests(true);
+        CaptionTranslateTarget cldTgt = locTgt;
+        cldTgt.model = "cloud-fast";
+        cldTgt.isLocalServer = false;
+        for (uint64_t s = 11; s <= 15; ++s) {
+            pool.submit(makeJob(s, 1, "CLOUD_SCALE_" + std::to_string(s) + " concurrent clause.", true, cldTgt));
+        }
+        EXPECT_TRUE(cloudGate.waitEntered(5));
+        EXPECT_EQ(pool.liveWorkerCount(), static_cast<size_t>(5));
+        cloudGate.release();
+        EXPECT_TRUE(waitDoneCount(8));
+
+        // Active session idle timeout scales live workers cleanly back down to 0
+        pool.setIdleTimeoutMsForTests(35);
+        EXPECT_TRUE(waitZeroWorkers(3000));
+        pool.reapRetiredThreads();
+        EXPECT_FALSE(pool.hasUnreapedWorkers());
+
+        // stopSession() retires warm idle workers immediately (0ms, without waiting for 12s idle timeout)
+        pool.setIdleTimeoutMsForTests(12000);
+        pool.resetSession(2);
+        pool.submit(makeJob(21, 2, "Warm sentence alpha.", true, cldTgt));
+        pool.submit(makeJob(22, 2, "Warm sentence beta.", true, cldTgt));
+        EXPECT_TRUE(waitDoneCount(10));
+        EXPECT_TRUE(pool.liveWorkerCount() >= 1u && pool.liveWorkerCount() <= 2u);
+        const uint64_t tStop0 = platform::monotonicMs();
+        pool.stopSession(3);
+        EXPECT_TRUE(waitZeroWorkers(1500));
+        EXPECT_TRUE(platform::monotonicMs() - tStop0 < 1200ULL);
+        pool.reapRetiredThreads();
+        EXPECT_FALSE(pool.hasUnreapedWorkers());
+        trSrv.stop();
+    }
+
+    // 2) CaptionOrchestrator start() -> active ASR/translation/context -> non-blocking stopAsync() -> 0 threads
+    //    + 20-iteration rapid stopAsync() -> immediate start() back-to-back stress loop
+    {
+        RequestGate holdTransGate;
+        std::atomic<bool> holdNextTrans{ false };
+        std::atomic<int> asrTurnSeq{ 0 };
+        TestHttpMockServer orchSrv;
+        EXPECT_TRUE(orchSrv.start([&](const RecordedHttpRequest& req) -> MockHttpReply {
+            if (req.path.find("/audio/transcriptions") != std::string::npos) {
+                const int seq = ++asrTurnSeq;
+                return MockHttpReply::json(
+                    200,
+                    std::string(R"({"text":"Zero idle thread caption architecture clause )") +
+                        std::to_string(seq) + R"( works cleanly."})");
+            }
+            if (req.body.find("TOPIC:") != std::string::npos) {
+                return MockHttpReply::json(
+                    200,
+                    R"({"choices":[{"index":0,"message":{"role":"assistant","content":"TOPIC: Systems Architecture\nGLOSSARY: caption=\u5b57\u5e55\nASR: caption"}}]})");
+            }
+            if (holdNextTrans.exchange(false, std::memory_order_acq_rel)) holdTransGate.enter();
+            return makeOaiSseReply({ "\xE9\x9B\xB6\xE7\xA9\xBA\xE9\x97\xB2\xE7\xBA\xBF\xE7\xA8\x8B\xE6\x9E\xB6\xE6\x9E\x84\xE3\x80\x82" });
+        }));
+
+        ModelManager emptyMm(L"__hoverdict_nonexistent_zero_idle_orch_mm__");
+        CaptionOrchestrator orch;
+        orch.setDisableHardwareAudioCaptureForTests(true);
+        EXPECT_EQ(orch.debugTotalLiveThreadsForTests(), static_cast<size_t>(0));
+        orch.stopAsync();
+        EXPECT_EQ(orch.debugTotalLiveThreadsForTests(), static_cast<size_t>(0));
+
+        std::mutex snapMu;
+        std::condition_variable snapCv;
+        orch.attach(&emptyMm, nullptr, [&]() {
+            std::lock_guard<std::mutex> lk(snapMu);
+            snapCv.notify_all();
+        });
+
+        AppConfig cfg;
+        cfg.ai.enabled = true;
+        cfg.ai.provider = "cloud_api";
+        cfg.ai.cloudEndpoint = orchSrv.baseUrl() + "/v1/chat/completions";
+        cfg.ai.cloudModel = "gpt-4o-mini";
+        cfg.ai.cloudApiKey = "test-key";
+        cfg.captionSource = "mic";
+        cfg.captionDisplayMode = "bilingual";
+        cfg.targetLanguage = "Simplified Chinese";
+
+        std::vector<int16_t> uttPcm = makeVoicedSpeechPcm16(900);
+        const auto silPcm = makeSilencePcm16(750);
+        uttPcm.insert(uttPcm.end(), silPcm.begin(), silPcm.end());
+
+        auto waitOrchestratorZeroThreads = [&](int timeoutMs = 4000) {
+            const uint64_t deadline = platform::monotonicMs() + static_cast<uint64_t>(timeoutMs);
+            while (platform::monotonicMs() < deadline) {
+                if (orch.debugTotalLiveThreadsForTests() == 0u) return true;
+                platform::sleepMs(5);
+            }
+            return orch.debugTotalLiveThreadsForTests() == 0u;
+        };
+
+        orch.start(cfg);
+        bool sawTranslatedSeg = false;
+        const uint64_t tStartDeadline = platform::monotonicMs() + 4000ULL;
+        while (platform::monotonicMs() < tStartDeadline) {
+            if (orchSrv.requestCountForPath("/audio/transcriptions") == 0u) {
+                orch.debugInjectAudioForTests(uttPcm.data(), uttPcm.size());
+            }
+            const auto snap = orch.snapshot();
+            if (!snap.segments.empty() && !snap.segments[0].translation.empty() && !snap.segments[0].streaming) {
+                sawTranslatedSeg = true;
+                break;
+            }
+            std::unique_lock<std::mutex> lk(snapMu);
+            snapCv.wait_for(lk, std::chrono::milliseconds(25));
+        }
+        EXPECT_TRUE(sawTranslatedSeg);
+        EXPECT_TRUE(orch.debugTotalLiveThreadsForTests() >= 3u);
+
+        // Arm mid-flight translation hold to prove stopAsync() never blocks the calling UI thread
+        holdNextTrans.store(true, std::memory_order_release);
+        orch.debugInjectAudioForTests(uttPcm.data(), uttPcm.size());
+        EXPECT_TRUE(holdTransGate.waitEntered(1));
+
+        const uint64_t tUiStop0 = platform::monotonicMs();
+        orch.stopAsync();
+        const uint64_t uiStopElapsedMs = platform::monotonicMs() - tUiStop0;
+        EXPECT_TRUE(uiStopElapsedMs < 250ULL);
+        holdTransGate.release();
+
+        EXPECT_TRUE(waitOrchestratorZeroThreads(4000));
+        EXPECT_EQ(orch.debugTotalLiveThreadsForTests(), static_cast<size_t>(0));
+
+        // 20-iteration back-to-back stopAsync() -> immediate start() stress loop (0 races, settles to 0 threads)
+        for (int iter = 0; iter < 20; ++iter) {
+            orch.start(cfg);
+            orch.debugInjectAudioForTests(uttPcm.data(), uttPcm.size());
+            if ((iter & 3) == 1) orch.setDisplayMode(CaptionDisplayMode::OriginalOnly, cfg);
+            else if ((iter & 3) == 2) orch.setDisplayMode(CaptionDisplayMode::Bilingual, cfg);
+            orch.stopAsync();
+        }
+        EXPECT_TRUE(waitOrchestratorZeroThreads(4000));
+        EXPECT_EQ(orch.debugTotalLiveThreadsForTests(), static_cast<size_t>(0));
+
+        orch.shutdownBlocking();
+        EXPECT_EQ(orch.debugTotalLiveThreadsForTests(), static_cast<size_t>(0));
+        orchSrv.stop();
     }
 }

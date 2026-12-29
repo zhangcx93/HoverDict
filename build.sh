@@ -119,6 +119,19 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -G "$GEN" \
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 cmake --build "$BUILD_DIR" --parallel "$JOBS"
 
+if [[ "$APP_FLAG" == "ON" && -d "$BUILD_DIR/HoverDict.app" ]]; then
+    SIGN_ID="${HOVERDICT_MACOS_SIGN_IDENTITY:-}"
+    if [[ -z "$SIGN_ID" ]]; then
+        SIGN_ID="$(security find-identity -p codesigning 2>/dev/null | grep -F '"HoverDict Open Source Signing"' | grep -vE 'CERT_EXPIRED|CERT_REVOKED' | awk '{print $2; exit}' || true)"
+    fi
+    if [[ -n "$SIGN_ID" && "$SIGN_ID" != "-" ]]; then
+        codesign --force --sign "$SIGN_ID" --timestamp=none --options runtime \
+            --entitlements "$ROOT_DIR/resources/macos/entitlements.plist" "$BUILD_DIR/HoverDict.app"
+    else
+        codesign --force --sign - -r='designated => identifier "com.hoverdict.app"' "$BUILD_DIR/HoverDict.app"
+    fi
+fi
+
 if [[ "$RUN_TESTS" -eq 1 ]]; then
     ctest --test-dir "$BUILD_DIR" --output-on-failure -V
 fi

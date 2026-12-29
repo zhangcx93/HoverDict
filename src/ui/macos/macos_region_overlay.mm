@@ -104,7 +104,7 @@ struct MacRegionSelectionOverlay::Impl {
         boxWindow.hidesOnDeactivate = NO;
         boxWindow.canHide = NO;
         boxWindow.worksWhenModal = YES;
-        boxWindow.level = NSPopUpMenuWindowLevel + 3;
+        boxWindow.level = NSPopUpMenuWindowLevel + 4;
         boxWindow.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                        NSWindowCollectionBehaviorFullScreenAuxiliary |
                                        NSWindowCollectionBehaviorTransient |
@@ -323,7 +323,7 @@ void MacRegionSelectionOverlay::startSnipMode(UiLang lang, bool dark) {
             w.hidesOnDeactivate = NO;
             w.canHide = NO;
             w.worksWhenModal = YES;
-            w.level = NSPopUpMenuWindowLevel + 2;
+            w.level = NSPopUpMenuWindowLevel + 3;
             w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
                                    NSWindowCollectionBehaviorTransient |

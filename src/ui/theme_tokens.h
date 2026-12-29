@@ -304,5 +304,137 @@ inline RegionBoxColors regionBoxColors(bool dark) {
     };
 }
 
+// Calibrated backdrop veil & concentric 1-device-pixel dual-rim bezel for translucent floating
+// dictionary popups (macOS NSVisualEffectView behindWindow material). Guarantees crisp edge
+// separation and WCAG AA/AAA text legibility over both pure #000000 black and #FFFFFF white.
+struct PopupBackdropSpec {
+    RgbaColor surfaceVeil;
+    RgbaColor outerRim;
+    RgbaColor innerRim;
+};
+
+inline PopupBackdropSpec getPopupBackdropSpec(bool dark,
+                                              bool highContrast = false,
+                                              bool reduceTransparency = false) {
+    constexpr auto rgb = [](uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
+        return RgbaColor::fromRgb8(r, g, b, a);
+    };
+    if (dark) {
+        const RgbaColor veil = reduceTransparency
+            ? rgb(26, 33, 45, 1.0f)
+            : rgb(28, 36, 48, highContrast ? 0.68f : 0.58f);
+        return {
+            veil,
+            RgbaColor{ 0.0f, 0.0f, 0.0f, highContrast ? 0.84f : 0.56f },
+            RgbaColor{ 1.0f, 1.0f, 1.0f, highContrast ? 0.40f : 0.21f }
+        };
+    }
+    const RgbaColor veil = reduceTransparency
+        ? rgb(247, 249, 252, 1.0f)
+        : rgb(250, 252, 255, highContrast ? 0.74f : 0.62f);
+    return {
+        veil,
+        RgbaColor{ 0.0f, 0.0f, 0.0f, highContrast ? 0.34f : 0.14f },
+        RgbaColor{ 1.0f, 1.0f, 1.0f, highContrast ? 0.88f : 0.72f }
+    };
+}
+
+// Translucent-surface popup palette: replaces opaque white-preblended fills with true alpha-tinted
+// fills so pills, lemma chips, word highlights, dividers, and hover states never appear as opaque
+// rectangular patches over dark/black desktop backgrounds, while keeping WCAG AA/AAA text contrast.
+inline ThemePalette getTranslucentPopupPalette(bool dark, bool highContrast = false) {
+    constexpr auto rgb = [](uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
+        return RgbaColor::fromRgb8(r, g, b, a);
+    };
+    ThemePalette p = getThemePalette(dark);
+    if (dark) {
+        p.textPrimary      = rgb(245, 248, 252);
+        p.textSecondary    = highContrast ? rgb(218, 227, 240) : rgb(203, 214, 229);
+        p.textMuted        = highContrast ? rgb(182, 198, 218) : rgb(162, 180, 204);
+        p.accent           = rgb(56, 139, 255);
+        p.accentHover      = rgb(82, 160, 255);
+        p.accentSoft       = rgb(64, 156, 255, highContrast ? 0.24f : 0.19f);
+        p.accentBorder     = rgb(92, 174, 255, highContrast ? 0.52f : 0.40f);
+        p.accentText       = highContrast ? rgb(148, 206, 255) : rgb(122, 190, 255);
+        p.accentGlow       = rgb(88, 228, 255);
+        p.controlBg        = rgb(245, 248, 252, 0.072f);
+        p.controlHover     = rgb(245, 248, 252, highContrast ? 0.16f : 0.125f);
+        p.divider          = RgbaColor{ 1.0f, 1.0f, 1.0f, highContrast ? 0.22f : 0.125f };
+        p.insetBg          = RgbaColor{ 1.0f, 1.0f, 1.0f, highContrast ? 0.082f : 0.062f };
+        p.insetBorder      = RgbaColor{ 1.0f, 1.0f, 1.0f, highContrast ? 0.18f : 0.095f };
+        p.tagBg            = rgb(245, 248, 252, highContrast ? 0.11f : 0.082f);
+        p.tagBorder        = rgb(245, 248, 252, highContrast ? 0.22f : 0.15f);
+        p.lemmaBg          = rgb(64, 156, 255, highContrast ? 0.21f : 0.16f);
+        p.lemmaBorder      = rgb(92, 174, 255, highContrast ? 0.44f : 0.34f);
+        p.lemmaText        = highContrast ? rgb(156, 210, 255) : rgb(138, 199, 255);
+        p.hlBg             = rgb(71, 226, 255, highContrast ? 0.24f : 0.19f);
+        p.hlUnderline      = rgb(71, 230, 255, 0.86f);
+        p.hlHoverBg        = rgb(251, 191, 36, highContrast ? 0.28f : 0.23f);
+        p.hlHoverUnderline = rgb(251, 191, 36, 0.90f);
+        p.senseMatchBg     = rgb(64, 156, 255, 0.11f);
+        p.senseMatchBar    = rgb(92, 184, 255, 0.82f);
+        return p;
+    }
+
+    p.textPrimary      = rgb(14, 27, 46);
+    p.textSecondary    = highContrast ? rgb(28, 44, 66) : rgb(42, 60, 84);
+    p.textMuted        = highContrast ? rgb(50, 68, 92) : rgb(68, 88, 114);
+    p.accent           = rgb(18, 88, 218);
+    p.accentHover      = rgb(15, 74, 190);
+    p.accentSoft       = rgb(21, 92, 218, highContrast ? 0.17f : 0.13f);
+    p.accentBorder     = rgb(21, 92, 218, highContrast ? 0.42f : 0.32f);
+    p.accentText       = highContrast ? rgb(12, 62, 168) : rgb(15, 74, 190);
+    p.accentGlow       = rgb(51, 143, 255);
+    p.controlBg        = rgb(15, 34, 60, 0.056f);
+    p.controlHover     = rgb(15, 34, 60, highContrast ? 0.13f : 0.095f);
+    p.divider          = rgb(15, 34, 60, highContrast ? 0.20f : 0.11f);
+    p.insetBg          = rgb(15, 34, 60, highContrast ? 0.062f : 0.045f);
+    p.insetBorder      = rgb(15, 34, 60, highContrast ? 0.16f : 0.085f);
+    p.tagBg            = rgb(15, 34, 60, highContrast ? 0.095f : 0.068f);
+    p.tagBorder        = rgb(15, 34, 60, highContrast ? 0.21f : 0.14f);
+    p.lemmaBg          = rgb(21, 92, 218, highContrast ? 0.14f : 0.105f);
+    p.lemmaBorder      = rgb(21, 92, 218, highContrast ? 0.34f : 0.25f);
+    p.lemmaText        = highContrast ? rgb(12, 62, 168) : rgb(15, 74, 190);
+    p.hlBg             = rgb(14, 132, 224, highContrast ? 0.22f : 0.17f);
+    p.hlUnderline      = rgb(14, 122, 214, 0.86f);
+    p.hlHoverBg        = rgb(230, 146, 10, highContrast ? 0.28f : 0.23f);
+    p.hlHoverUnderline = rgb(196, 104, 6, 0.88f);
+    p.senseMatchBg     = rgb(21, 92, 218, 0.085f);
+    p.senseMatchBar    = rgb(18, 88, 218, 0.74f);
+    p.warning          = rgb(158, 86, 4);
+    p.warningSoft      = rgb(204, 112, 6, 0.12f);
+    p.warningBorder    = rgb(196, 104, 6, 0.30f);
+    return p;
+}
+
+inline PosBadgeColors translucentPopupPosBadgeColors(const std::string& pos,
+                                                     bool dark,
+                                                     bool highContrast = false) {
+    constexpr auto rgb = [](uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
+        return RgbaColor::fromRgb8(r, g, b, a);
+    };
+    const char c = pos.empty() ? '\0' : static_cast<char>(pos[0] >= 'A' && pos[0] <= 'Z' ? (pos[0] + 32) : pos[0]);
+    const float bgBoost = highContrast ? 1.25f : 1.0f;
+    const float bdBoost = highContrast ? 1.30f : 1.0f;
+    if (c == 'n') {
+        return dark
+            ? PosBadgeColors{ rgb(56, 148, 255, 0.15f * bgBoost), rgb(72, 160, 255, 0.30f * bdBoost), rgb(136, 198, 255) }
+            : PosBadgeColors{ rgb(21, 92, 218, 0.10f * bgBoost),  rgb(21, 92, 218, 0.23f * bdBoost),  rgb(14, 70, 182) };
+    }
+    if (c == 'v') {
+        return dark
+            ? PosBadgeColors{ rgb(45, 212, 191, 0.14f * bgBoost), rgb(45, 212, 191, 0.28f * bdBoost), rgb(104, 238, 218) }
+            : PosBadgeColors{ rgb(13, 148, 136, 0.10f * bgBoost), rgb(13, 148, 136, 0.23f * bdBoost), rgb(8, 96, 90) };
+    }
+    if (c == 'a') {
+        return dark
+            ? PosBadgeColors{ rgb(245, 158, 11, 0.14f * bgBoost), rgb(251, 191, 36, 0.28f * bdBoost), rgb(253, 214, 88) }
+            : PosBadgeColors{ rgb(184, 107, 9, 0.10f * bgBoost),  rgb(184, 107, 9, 0.23f * bdBoost),  rgb(128, 68, 4) };
+    }
+    return dark
+        ? PosBadgeColors{ rgb(162, 180, 204, 0.14f * bgBoost), rgb(162, 180, 204, 0.26f * bdBoost), rgb(203, 214, 229) }
+        : PosBadgeColors{ rgb(59, 81, 107, 0.10f * bgBoost),   rgb(59, 81, 107, 0.22f * bdBoost),   rgb(42, 60, 84) };
+}
+
 } // namespace ui
 } // namespace hoverdict

@@ -138,28 +138,47 @@ bool captureWindowPatchPrintWindow(HWND targetRootHwnd, const RectI& sampleRect,
 
 void WordContentWatcher::startThread(HWND notifyHwnd, ScreenCapture* capture,
                                      UINT msgContentLost, UINT msgSampleLocal) {
+    shutdown();
+    std::lock_guard<std::mutex> lk(mu_);
     notifyHwnd_ = notifyHwnd;
     capture_ = capture;
     msgContentLost_ = msgContentLost;
     msgSampleLocal_ = msgSampleLocal;
     shutdown_.store(false, std::memory_order_release);
-    if (!thread_.joinable()) thread_ = std::thread([this]() { workerLoop(); });
+    started_ = true;
+    workerActive_ = false;
 }
 
 void WordContentWatcher::shutdown() {
-    stopSession();
-    shutdown_.store(true, std::memory_order_release);
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        started_ = false;
+        job_.active = false;
+        shutdown_.store(true, std::memory_order_release);
+        workerActive_ = false;
+        toJoin = std::move(thread_);
+    }
     cv_.notify_all();
-    if (thread_.joinable()) thread_.join();
+    if (toJoin.joinable()) toJoin.join();
 }
 
 void WordContentWatcher::startSession(uint64_t sessionId, const WordContentSignature& sig,
                                       const WordHighlightAnchor& anchor) {
+    std::thread retired;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        job_ = { true, sessionId, sig, reinterpret_cast<HWND>(anchor.targetRootHandle), anchor.isFullscreenApp, anchor.preferDxgiWatch };
+        if (!started_ || shutdown_.load(std::memory_order_acquire)) return;
+        job_ = { true, sessionId, sig, reinterpret_cast<HWND>(anchor.targetRootHandle),
+                 anchor.isFullscreenApp, anchor.preferDxgiWatch };
+        if (!workerActive_) {
+            retired = std::move(thread_);
+            thread_ = std::thread([this]() { workerLoop(); });
+            workerActive_ = true;
+        }
     }
     cv_.notify_one();
+    if (retired.joinable()) retired.join();
 }
 
 void WordContentWatcher::stopSession() {
@@ -184,14 +203,31 @@ void WordContentWatcher::workerLoop() {
             if (!job_.active) {
                 scratch.release();
                 printScratch.release();
-                cv_.wait(lk, [this]() { return shutdown_.load(std::memory_order_acquire) || job_.active; });
-                if (shutdown_.load(std::memory_order_acquire)) break;
+                if (!cv_.wait_for(lk, std::chrono::milliseconds(3000), [this]() {
+                        return shutdown_.load(std::memory_order_acquire) || job_.active;
+                    })) {
+                    if (!shutdown_.load(std::memory_order_acquire) && !job_.active) {
+                        workerActive_ = false;
+                        lk.unlock();
+                        return;
+                    }
+                }
+                if (shutdown_.load(std::memory_order_acquire)) {
+                    workerActive_ = false;
+                    lk.unlock();
+                    return;
+                }
+                if (!job_.active) continue;
             } else {
                 const uint64_t prevId = lastSessionId;
                 cv_.wait_for(lk, std::chrono::milliseconds(95), [this, prevId]() {
                     return shutdown_.load(std::memory_order_acquire) || !job_.active || job_.sessionId != prevId;
                 });
-                if (shutdown_.load(std::memory_order_acquire)) break;
+                if (shutdown_.load(std::memory_order_acquire)) {
+                    workerActive_ = false;
+                    lk.unlock();
+                    return;
+                }
                 if (!job_.active) continue;
             }
             job = job_;
@@ -205,7 +241,11 @@ void WordContentWatcher::workerLoop() {
             cv_.wait_for(lk, std::chrono::milliseconds(75), [this, job]() {
                 return shutdown_.load(std::memory_order_acquire) || !job_.active || job_.sessionId != job.sessionId;
             });
-            if (shutdown_.load(std::memory_order_acquire)) break;
+            if (shutdown_.load(std::memory_order_acquire)) {
+                workerActive_ = false;
+                lk.unlock();
+                return;
+            }
             if (!job_.active || job_.sessionId != job.sessionId) continue;
         }
         if (!job.refSig.valid || job.refSig.sampleRect.empty()) continue;

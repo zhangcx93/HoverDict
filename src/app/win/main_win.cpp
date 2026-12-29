@@ -1,3 +1,4 @@
+#include "ai/http_client.h"
 #include "app/app_services.h"
 #include "audio/tts_engine.h"
 #include "caption/caption_orchestrator.h"
@@ -144,6 +145,7 @@ public:
             }
         }
         regionOverlay_.setSnipCommitCallback([this](const RectI& r) { triggerParagraphRegion(r); });
+        regionOverlay_.setSnipHiddenCallback([this]() { hotkeys_.setSnipActive(false); });
         popup_.setSpeakCallback([this](const std::string& t, const std::string& lang) { return tts_.speakAsync(t, lang); });
         popup_.setStopSpeakCallback([this]() { tts_.cancelPlayback(); });
         popup_.setLookupCallback([this](const std::string& w) { return services_.dictMgr().lookup(w); });
@@ -273,9 +275,7 @@ public:
             }
         }
 
-        if (!isQaMode_) {
-            SetTimer(ctrlHwnd_.load(std::memory_order_acquire), kTimerIdleUnload, 60000, nullptr);
-        }
+        syncIdleUnloadTimer();
 
         initElapsedMs_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tInit0).count();
         logInfo("HoverDict ready in " + std::to_string(static_cast<int>(initElapsedMs_)) + "ms" +
@@ -383,6 +383,7 @@ private:
             capEv.kind = UiEvent::Kind::CaptionUpdated;
             services_.dispatchUiEvent(std::move(capEv), cfg_, cbs);
         }
+        syncIdleUnloadTimer();
     }
 
     void drainHookEvents() {
@@ -410,6 +411,23 @@ private:
         for (const auto& ev : batch) {
             services_.dispatchHookEvent(ev, cfg_, cbs);
         }
+        syncIdleUnloadTimer();
+    }
+
+    void syncIdleUnloadTimer() {
+        if (isQaMode_ || shuttingDown_.load(std::memory_order_acquire)) return;
+        HWND h = ctrlHwnd_.load(std::memory_order_acquire);
+        if (!h) return;
+        UINT wantMs = 0;
+        if (capture_.hasActiveDuplicator()) {
+            wantMs = 10000;
+        } else if (services_.hasLoadedLocalRuntimes() || tts_.isLocalRuntimeRunning()) {
+            wantMs = 60000;
+        }
+        if (wantMs == activeIdleTimerIntervalMs_) return;
+        activeIdleTimerIntervalMs_ = wantMs;
+        if (wantMs == 0) KillTimer(h, kTimerIdleUnload);
+        else SetTimer(h, kTimerIdleUnload, wantMs, nullptr);
     }
 
     void startManagedAiOrProbe(bool isAutoRecovery = false) {
@@ -417,6 +435,7 @@ private:
             [this](const std::string& text, bool ready) {
                 mainWnd_.setAiServerStatus(text, ready);
             });
+        syncIdleUnloadTimer();
     }
 
     void openOnboarding() {
@@ -478,6 +497,7 @@ private:
         tray_.destroy();
 
         if (HWND h = ctrlHwnd_.exchange(nullptr, std::memory_order_acq_rel)) {
+            activeIdleTimerIntervalMs_ = 0;
             KillTimer(h, kTimerIdleUnload);
             WTSUnRegisterSessionNotification(h);
             DestroyWindow(h);
@@ -601,6 +621,7 @@ private:
         services_.dictMgr().setFirstMatchOnly(cfg_.dictMatchMode == "first");
         if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, false, cfg_.ttsAccent, cfg_.dictMatchMode == "first");
         if (aiChanged) startManagedAiOrProbe();
+        syncIdleUnloadTimer();
     }
 
     void resetDisplayAndHooks(const char* reason) {
@@ -614,12 +635,14 @@ private:
         services_.tryRecoverUnexpectedLlamaDeath(cfg_, [this](const std::string& text, bool ready) {
             mainWnd_.setAiServerStatus(text, ready);
         });
+        syncIdleUnloadTimer();
     }
 
     void triggerParagraphRegion(const RectI& regionRect) {
         hotkeys_.setSnipActive(false);
         regionOverlay_.hideImmediate();
         services_.lookup().startParagraphTranslate(regionRect);
+        syncIdleUnloadTimer();
     }
 
     void startRegionSnipMode() {
@@ -660,6 +683,7 @@ private:
         services_.caption().start(cfg_);
         captionWnd_.show(cfg_, services_.caption().snapshot());
         syncLiveCaptionIndicators();
+        syncIdleUnloadTimer();
     }
 
     void stopLiveCaption() {
@@ -667,6 +691,7 @@ private:
         captionWnd_.hide();
         services_.caption().stopAsync();
         syncLiveCaptionIndicators();
+        syncIdleUnloadTimer();
     }
 
     void toggleLiveCaption() {
@@ -706,6 +731,7 @@ private:
                 regionOverlay_.handleDisplayOrDpiChange();
                 captionWnd_.handleDisplayOrDpiChange();
                 mainWnd_.handleDisplayOrThemeChange();
+                syncIdleUnloadTimer();
                 return 0;
 
             case WM_SETTINGCHANGE:
@@ -721,6 +747,7 @@ private:
                     }
                     services_.lookup().cancelActive();
                     services_.cancelMainAi();
+                    mainWnd_.cancelPendingAiLoading();
                     popup_.hide();
                     wordHighlight_.hideImmediate();
                     hotkeys_.setSnipActive(false);
@@ -730,6 +757,8 @@ private:
                     services_.suspendManagedLlamaForStandby(cfg_, [this](const std::string& text, bool ready) {
                         mainWnd_.setAiServerStatus(text, ready);
                     });
+                    httpResetConnectionPool();
+                    syncIdleUnloadTimer();
                 } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
                     resetDisplayAndHooks("System resume detected; resetting DXGI capture, popup, and hooks");
                 }
@@ -744,6 +773,7 @@ private:
                     if (!wordHighlight_.isVisible()) {
                         capture_.releaseIdleDuplicator(8000ULL);
                     }
+                    syncIdleUnloadTimer();
                 }
                 return 0;
 
@@ -756,6 +786,8 @@ private:
                         if (captionWnd_.isVisible()) captionWnd_.applySnapshot(services_.caption().snapshot());
                     }
                     services_.lookup().cancelActive();
+                    services_.cancelMainAi();
+                    mainWnd_.cancelPendingAiLoading();
                     popup_.hide();
                     wordHighlight_.hideImmediate();
                     hotkeys_.setSnipActive(false);
@@ -843,6 +875,7 @@ private:
     AppConfig cfg_;
     HistoryUiSyncGate historyUiGate_;
     double initElapsedMs_ = 0.0;
+    UINT activeIdleTimerIntervalMs_ = 0;
     bool isQaMode_ = false;
     bool shutdownDone_ = false;
 

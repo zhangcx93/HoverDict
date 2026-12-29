@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 
 namespace hoverdict {
 
@@ -36,6 +37,7 @@ public:
                           bool requireEnterBeforeAutoLeave = false,
                           bool ttsHoldAutoLeave = false);
     void setSnipActive(bool active);
+    void notifyWorkspaceChanged(int64_t frontPid = 0, const std::string& bundleIdUtf8 = {});
 
     uint64_t hookThreadId() const;
 

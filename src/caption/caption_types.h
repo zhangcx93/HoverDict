@@ -58,13 +58,13 @@ struct CaptionCommittedLine {
 
 struct CaptionTurnUpdate {
     uint64_t turnId = 0;
-    std::string stablePrefix;
-    std::string fullText;
+    std::string stablePrefix = {};
+    std::string fullText = {};
     bool isFinal = false;
     bool hasNativeTranslation = false;
-    std::string nativeTranslation; // Populated directly by native simultaneous-translate adapters (e.g. gemini-4-live-translate)
+    std::string nativeTranslation = {}; // Populated directly by native simultaneous-translate adapters (e.g. gemini-4-live-translate)
     bool atomicTurnRow = false;    // Keep 1 API turn = 1 subtitle row (never split speculative punctuation mid-turn)
-    std::string detectedLanguageCode; // Native BCP-47 language code reported by ASR API (e.g. "zh", "en")
+    std::string detectedLanguageCode = {}; // Native BCP-47 language code reported by ASR API (e.g. "zh", "en")
     bool speakerPaused = false;    // Pure acoustic VAD breath/clause pause -> translate settled tail immediately without severing turn
     bool retractOpenTurn = false;  // Authoritative empty/non-speech ASR final -> retract & discard speculative open turn
 };

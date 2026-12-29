@@ -26,6 +26,7 @@ public:
         std::function<void(uint64_t reqId, uint64_t itemId)> onBindManualAiToItem;
         std::function<void(uint64_t id)> onDeleteHistory;
         std::function<void()> onClearHistory;
+        std::function<void()> onWindowClosed;
     };
 
     MacMainWindow();
@@ -35,6 +36,7 @@ public:
               Callbacks cbs, bool hasSystemDict = false);
     void showAndFocus();
     void close();
+    bool isOpen() const;
     bool isVisible() const;
     bool isMinimized() const;
     bool isHistoryRailVisible() const;
@@ -43,6 +45,7 @@ public:
     void setAiServerStatus(const std::string& statusText, bool ready);
     void applyAiResult(uint64_t reqId, const AiExplainResult& ai,
                        const DictEntry* correctedDict = nullptr, uint64_t resolvedHistoryId = 0);
+    void cancelPendingAiLoading();
     void onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart);
     void onTtsStateChanged(uint64_t gen, bool speaking);
     void setLiveCaptionActive(bool active);

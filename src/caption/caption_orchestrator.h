@@ -58,12 +58,20 @@ public:
     void retryAfterError(const AppConfig& cfg);
     void dismissError();
     bool unloadIdleSpeechRuntime(uint64_t idleTimeoutMs = 0);
+    bool isSpeechRuntimeRunning() const { return localSpeechStream_.isSpeechRuntimeRunning(); }
 
     bool isActive() const { return active_.load(std::memory_order_acquire); }
     bool isPaused() const { return paused_.load(std::memory_order_acquire); }
     float currentMeterLevel() const { return capture_.currentMeterLevel(); }
 
     CaptionViewSnapshot snapshot() const;
+
+    // Test-only lifecycle & deterministic audio injection hooks (zero overhead in production).
+    size_t debugTotalLiveThreadsForTests() const;
+    void setDisableHardwareAudioCaptureForTests(bool disable) {
+        disableHwCaptureForTests_.store(disable, std::memory_order_release);
+    }
+    void debugInjectAudioForTests(const int16_t* pcm, size_t count) { routeCapturedPcm(pcm, count); }
 
 private:
     enum class ActiveAudioSink : uint8_t {
@@ -75,6 +83,12 @@ private:
 
     void wireFallbackCallbacks();
     void wireLocalSpeechCallbacks();
+    void wireWorkerRetirementCallbacks();
+    void reapCtrlRetired();
+    void reapAllSubEngines();
+    bool hasLiveSubEngineWorkers() const;
+    bool hasUnreapedSubEngineWorkers() const;
+    void routeCapturedPcm(const int16_t* pcm, size_t count);
     void applyStatusUpdate(uint64_t gen, bool warming, bool isErr, const std::string& st, bool resetListening);
     void ctrlWorkerLoop();
     uint64_t signalCtrlWorker(bool spawnIfNeeded = true);
@@ -121,12 +135,16 @@ private:
     bool warmingUp_ = false;
     std::string providerBadge_;
 
-    std::mutex ctrlMu_;
+    mutable std::mutex ctrlMu_;
     std::condition_variable ctrlCv_;
     std::condition_variable ctrlDoneCv_;
     uint64_t ctrlReqSeq_ = 0;
     uint64_t ctrlAckSeq_ = 0;
+    bool ctrlWorkerRunning_ = false;
     bool ctrlExit_ = false;
+    std::vector<std::thread> ctrlRetired_;
+    std::atomic<uint64_t> subEngineRetireSeq_{ 0 };
+    std::atomic<bool> disableHwCaptureForTests_{ false };
 
     std::atomic<bool> shuttingDown_{ false };
     std::atomic<bool> active_{ false };

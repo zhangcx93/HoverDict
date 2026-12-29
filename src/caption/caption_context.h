@@ -140,12 +140,19 @@ public:
     void updateConfig(const AppConfig& cfg);
     void clearContext();
     void notifyFinalizedSegment(uint64_t sessionGen);
+    void shutdownBlocking();
+    void reapRetiredThreads();
+    bool hasLiveWorkers() const;
+    bool hasUnreapedWorkers() const;
+    void setOnWorkerRetired(std::function<void()> fn);
 
     CaptionSessionContext currentContext() const;
 
     // Test-only knobs for deterministic unit tests (zero effect in production).
     void setPolicyForTests(const CaptionContextPolicy& policy);
     void setCaptureRectProviderForTests(std::function<RectI()> fn);
+    uint64_t debugWakeCountForTests() const { return debugWakeCount_.load(std::memory_order_acquire); }
+    bool debugIsWaitingUnboundedForTests() const { return debugWaitingUnbounded_.load(std::memory_order_acquire); }
 
 private:
     enum class RefreshReason : uint8_t {
@@ -156,6 +163,7 @@ private:
         PeriodicRefresh
     };
 
+    void ensureWorkerStartedLocked();
     void workerLoop();
     void resetWarmupTrackingLocked(uint64_t now, bool clearCtx, bool clearWinCtx, bool resetRetries);
     RectI resolveTargetMonitorRect(const AppConfig& cfg) const;
@@ -202,6 +210,12 @@ private:
     ScreenContext lastWindowCtx_{};
 
     CaptionSessionContext ctx_{};
+    bool workerRunning_ = false;
+    std::condition_variable retiredCv_;
+    std::vector<std::thread> retiredWorkers_;
+    std::function<void()> onWorkerRetired_;
+    std::atomic<uint64_t> debugWakeCount_{ 0 };
+    std::atomic<bool> debugWaitingUnbounded_{ false };
     std::thread worker_;
 };
 

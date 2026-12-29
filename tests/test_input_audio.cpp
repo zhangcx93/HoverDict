@@ -546,7 +546,9 @@ void testStandbyHookPredicatesAndSnapshotStore() {
 
     HotkeyOps noopOps{};
     noopOps.nowTickMs = [](void*) -> uint64_t { return 1000ULL; };
-    noopOps.isVkPhysicallyDown = [](void*, int) -> bool { return true; };
+    noopOps.isVkPhysicallyDown = [](void*, int vk) -> bool {
+        return vk != KeyCode::LButton && vk != KeyCode::RButton;
+    };
 
     for (const auto& row : kRows) {
         HotkeyStateMachine sm;
@@ -560,6 +562,35 @@ void testStandbyHookPredicatesAndSnapshotStore() {
             sm.handleKey(keyUp(KeyCode::LAlt), noopOps);
             EXPECT_TRUE(!sm.isHoldPending() && !sm.needsMouseHook(row.snap) && !sm.needsMouseMoveTracking(row.snap));
         }
+    }
+
+    // 2b. Modifier-gated mouse drag & mouse chord keep WH_MOUSE_LL unhooked while modifier is up
+    {
+        AppConfig modDrag = kbOnly;
+        modDrag.paragraphTranslateEnabled = true;
+        modDrag.paragraphDragVks = { KeyCode::Alt, KeyCode::LButton };
+        HotkeyStateMachine dSm;
+        dSm.reset(HotkeyStateMachine::buildHookConfig(modDrag), true);
+        EXPECT_TRUE(dSm.hasMouseTriggerConfigured());
+        EXPECT_TRUE(!dSm.needsMouseHook(hidden) && !dSm.needsMouseMoveTracking(hidden));
+
+        dSm.handleKey(keyDown(KeyCode::LAlt), noopOps);
+        EXPECT_TRUE(dSm.needsMouseHook(hidden) && !dSm.needsMouseMoveTracking(hidden));
+        EXPECT_TRUE(dSm.handleMouse(mouseDown(MouseButton::Left, { 300, 300 }), noopOps));
+        EXPECT_TRUE(dSm.isRegionDragActive() && dSm.needsMouseHook(hidden) && dSm.needsMouseMoveTracking(hidden));
+        EXPECT_TRUE(dSm.handleMouse(mouseUp(MouseButton::Left, { 380, 360 }), noopOps));
+        dSm.handleKey(keyUp(KeyCode::LAlt), noopOps);
+        EXPECT_TRUE(!dSm.isRegionDragActive() && !dSm.needsMouseHook(hidden) && !dSm.needsMouseMoveTracking(hidden));
+
+        AppConfig modMouseLookup = kbOnly;
+        modMouseLookup.shortcutVks = { KeyCode::Alt, KeyCode::XButton1 };
+        HotkeyStateMachine lSm;
+        lSm.reset(HotkeyStateMachine::buildHookConfig(modMouseLookup), true);
+        EXPECT_FALSE(lSm.needsMouseHook(hidden));
+        lSm.handleKey(keyDown(KeyCode::LAlt), noopOps);
+        EXPECT_TRUE(lSm.needsMouseHook(hidden));
+        lSm.handleKey(keyUp(KeyCode::LAlt), noopOps);
+        EXPECT_FALSE(lSm.needsMouseHook(hidden));
     }
 
     // 3. Game-mode invariants: visible-cursor gating, Alt+Grave multi-pickup, pre-held Alt+F8, Mouse5 unhook, center-warp immunity & Snip Esc
@@ -662,6 +693,107 @@ void testStandbyHookPredicatesAndSnapshotStore() {
         EXPECT_TRUE(bah.hm.feedKeyForTest(keyDown('Q')));
         EXPECT_EQ(bah.countKind(HookEventKind::SnipStart), 1);
     }
+
+    // 4. Demand-gated key/mouse tap predicates, stuck-mouse-VK release order, paired Escape swallow & pre-held mouse guard
+    {
+        AppConfig optCfg;
+        optCfg.enabled = true; optCfg.shortcutVks = { KeyCode::Alt };
+        optCfg.paragraphTranslateEnabled = true; optCfg.paragraphDragVks = { KeyCode::Alt, KeyCode::LButton };
+        optCfg.paragraphShortcutVks = { KeyCode::Alt, KeyCode::Shift, 'Q' };
+        optCfg.captionShortcutVks = { KeyCode::Control, KeyCode::Shift, KeyCode::F7 };
+
+        HotkeyStateMachine sm;
+        sm.reset(HotkeyStateMachine::buildHookConfig(optCfg), true);
+        EXPECT_TRUE(!sm.hasActiveState() && !sm.needsKeyDownUpTap(hidden, false) && sm.needsKeyDownUpTap(hidden, true));
+        EXPECT_TRUE(sm.needsKeyDownUpTap(visUnpinned, false) && !sm.needsKeyDownUpTap(visPinned, false));
+        EXPECT_TRUE(sm.needsMouseHook(visUnpinned) && sm.needsMouseButtonTapMac(visUnpinned));
+        EXPECT_TRUE(sm.needsMouseHook(visPinned) && !sm.needsMouseButtonTapMac(visPinned));
+
+        sm.handleKey(keyDown(KeyCode::LAlt), noopOps);
+        EXPECT_TRUE(sm.hasActiveState() && sm.needsKeyDownUpTap(hidden, false) && sm.needsMouseButtonTapMac(visPinned));
+        sm.handleKey(keyUp(KeyCode::LAlt), noopOps);
+        EXPECT_TRUE(!sm.hasActiveState() && !sm.needsKeyDownUpTap(hidden, false) && !sm.needsMouseButtonTapMac(visPinned));
+
+        // Bare non-modifier key chord (0 modifiers, >= 1 non-mouse key) keeps keyTap enabled at idle
+        AppConfig bareF8 = optCfg; bareF8.shortcutVks = { KeyCode::F8 };
+        sm.reset(HotkeyStateMachine::buildHookConfig(bareF8), true);
+        EXPECT_TRUE(sm.needsKeyDownUpTap(hidden, false));
+        EXPECT_TRUE(sm.handleKey(keyDown(KeyCode::F8), noopOps) && sm.hasActiveState() && sm.needsKeyDownUpTap(hidden, false));
+        EXPECT_TRUE(sm.handleKey(keyUp(KeyCode::F8), noopOps) && !sm.hasActiveState());
+
+        AppConfig bareParaF9 = optCfg; bareParaF9.paragraphShortcutVks = { KeyCode::F9 };
+        sm.reset(HotkeyStateMachine::buildHookConfig(bareParaF9), true);
+        EXPECT_TRUE(sm.needsKeyDownUpTap(hidden, false));
+        bareParaF9.paragraphTranslateEnabled = false;
+        sm.reset(HotkeyStateMachine::buildHookConfig(bareParaF9), true);
+        EXPECT_FALSE(sm.needsKeyDownUpTap(hidden, false));
+
+        AppConfig bareCapF7 = optCfg; bareCapF7.captionShortcutVks = { KeyCode::F7 };
+        sm.reset(HotkeyStateMachine::buildHookConfig(bareCapF7), true);
+        EXPECT_TRUE(sm.needsKeyDownUpTap(hidden, false));
+
+        AppConfig mouseOnly = optCfg; mouseOnly.shortcutVks = { KeyCode::XButton2 };
+        sm.reset(HotkeyStateMachine::buildHookConfig(mouseOnly), true);
+        EXPECT_FALSE(sm.needsKeyDownUpTap(hidden, false));
+
+        AppConfig disabledF8 = bareF8; disabledF8.enabled = false;
+        sm.reset(HotkeyStateMachine::buildHookConfig(disabledF8), true);
+        EXPECT_TRUE(!sm.needsKeyDownUpTap(visUnpinned, true) && !sm.needsMouseButtonTapMac(visUnpinned));
+
+        // Releasing modifier BEFORE mouse button in Alt+XButton2 must keep mouse hook active until XButton2 ButtonUp
+        AppConfig altMouse5 = kbOnly; altMouse5.shortcutVks = { KeyCode::Alt, KeyCode::XButton2 };
+        sm.reset(HotkeyStateMachine::buildHookConfig(altMouse5), true);
+        EXPECT_TRUE(!sm.needsMouseHook(hidden) && !sm.needsMouseButtonTapMac(hidden));
+        sm.handleKey(keyDown(KeyCode::LAlt), noopOps);
+        EXPECT_TRUE(sm.needsMouseHook(hidden) && sm.needsMouseButtonTapMac(hidden));
+        sm.handleMouse(mouseDown(MouseButton::X2, { 300, 300 }), noopOps);
+        EXPECT_TRUE(sm.isHoldPending() && sm.needsMouseHook(hidden) && sm.needsMouseButtonTapMac(hidden));
+        sm.handleKey(keyUp(KeyCode::LAlt), noopOps);
+        EXPECT_TRUE(!sm.isHoldPending() && sm.hasActiveState() && sm.needsMouseHook(hidden) && sm.needsMouseButtonTapMac(hidden));
+        sm.handleMouse(mouseUp(MouseButton::X2, { 300, 300 }), noopOps);
+        EXPECT_TRUE(!sm.hasActiveState() && !sm.needsMouseHook(hidden) && !sm.needsMouseButtonTapMac(hidden));
+
+        // Paired Escape KeyUp swallow during snipActive & regionDragActive
+        bool snipFlag = true;
+        HotkeyOps snipOps = noopOps; snipOps.ctx = &snipFlag;
+        snipOps.isSnipActive = [](void* c) -> bool { return *static_cast<bool*>(c); };
+        sm.reset(HotkeyStateMachine::buildHookConfig(optCfg), true);
+        EXPECT_TRUE(!sm.handleKey(keyUp(KeyCode::Escape), snipOps) && sm.handleKey(keyDown(KeyCode::Escape), snipOps));
+        snipFlag = false;
+        EXPECT_TRUE(sm.hasActiveState() && sm.needsKeyDownUpTap(hidden, false));
+        EXPECT_TRUE(sm.handleKey(keyDown(KeyCode::Escape), snipOps) && sm.handleKey(keyUp(KeyCode::Escape), snipOps));
+        EXPECT_TRUE(!sm.hasActiveState() && !sm.needsKeyDownUpTap(hidden, false));
+
+        AppConfig dragM5 = optCfg; dragM5.paragraphDragVks = { KeyCode::XButton2 };
+        sm.reset(HotkeyStateMachine::buildHookConfig(dragM5), true);
+        EXPECT_TRUE(sm.handleMouse(mouseDown(MouseButton::X2, { 100, 100 }), noopOps));
+        sm.handleMouse(mouseMove({ 300, 240 }), noopOps);
+        EXPECT_TRUE(sm.handleKey(keyDown(KeyCode::Escape), noopOps) && sm.handleMouse(mouseUp(MouseButton::X2, { 300, 240 }), noopOps));
+        EXPECT_TRUE(sm.hasActiveState() && sm.needsKeyDownUpTap(hidden, false));
+        EXPECT_TRUE(sm.handleKey(keyUp(KeyCode::Escape), noopOps) && !sm.hasActiveState() && !sm.needsKeyDownUpTap(hidden, false));
+
+        // Pre-held LButton / RButton guard blocks modifier-only hold arming & firing (Finder mid-drag Option)
+        AppConfig prefOptCfg = optCfg;
+        prefOptCfg.prefetchMode = "on";
+        HotkeyTestHarness dh(prefOptCfg);
+        for (int heldBtn : { KeyCode::LButton, KeyCode::RButton }) {
+            dh.physDown[static_cast<size_t>(heldBtn)] = true;
+            dh.physDown[KeyCode::Alt] = true; dh.hm.feedKeyForTest(keyDown(KeyCode::LAlt));
+            EXPECT_TRUE(!dh.timerActive && dh.countKind(HookEventKind::Prefetch) == 0);
+            dh.physDown[KeyCode::Alt] = false; dh.hm.feedKeyForTest(keyUp(KeyCode::LAlt));
+            dh.physDown[static_cast<size_t>(heldBtn)] = false;
+        }
+        dh.physDown[KeyCode::Alt] = true; dh.hm.feedKeyForTest(keyDown(KeyCode::LAlt));
+        EXPECT_TRUE(dh.timerActive && dh.countKind(HookEventKind::Prefetch) == 1);
+        dh.physDown[KeyCode::LButton] = true; dh.nowMs += 210; dh.hm.fireHoldTimerForTest();
+        EXPECT_TRUE(dh.countKind(HookEventKind::Trigger) == 0 && dh.countKind(HookEventKind::CancelPrefetch) == 1);
+        dh.physDown[KeyCode::LButton] = false; dh.physDown[KeyCode::Alt] = false; dh.hm.feedKeyForTest(keyUp(KeyCode::LAlt));
+
+        dh.clear();
+        dh.physDown[KeyCode::Alt] = true; dh.hm.feedKeyForTest(keyDown(KeyCode::LAlt));
+        dh.nowMs += 210; dh.hm.fireHoldTimerForTest();
+        EXPECT_EQ(dh.countKind(HookEventKind::Trigger), 1);
+    }
 }
 
 void testTouchpadGestureRecognizer() {
@@ -713,6 +845,19 @@ void testTouchpadGestureRecognizer() {
 
     EXPECT_EQ(rec.processFrame({ 4500, false, { mk(1, true, true, 0.3f, 0.5f), mk(2, true, true, 0.5f, 0.5f), mk(3, true, true, 0.7f, 0.5f) } }), TouchpadGestureEvent::None);
     EXPECT_EQ(rec.processFrame({ 4920, false, {} }), TouchpadGestureEvent::None);
+
+    // 3b. 1-finger cursor glide enters invalidated fast-path, tolerates tip-only frames, and resets cleanly on lift-off
+    EXPECT_FALSE(rec.isSessionActiveAndInvalidated());
+    EXPECT_EQ(rec.processFrame({ 5100, false, { mk(0, true, true, 0.40f, 0.50f) } }), TouchpadGestureEvent::None);
+    EXPECT_FALSE(rec.isSessionActiveAndInvalidated());
+    EXPECT_EQ(rec.processFrame({ 5120, false, { mk(0, true, true, 0.50f, 0.55f) } }), TouchpadGestureEvent::None);
+    EXPECT_TRUE(rec.isSessionActiveAndInvalidated());
+    EXPECT_EQ(rec.processFrame({ 5140, false, { mk(0, true, true, 0.0f, 0.0f) } }), TouchpadGestureEvent::None);
+    EXPECT_TRUE(rec.isSessionActiveAndInvalidated());
+    EXPECT_EQ(rec.processFrame({ 5160, false, { mk(0, false, true, 0.0f, 0.0f) } }), TouchpadGestureEvent::None);
+    EXPECT_FALSE(rec.isSessionActiveAndInvalidated());
+    EXPECT_EQ(rec.processFrame({ 5500, false, { mk(1, true, true, 0.3f, 0.5f), mk(2, true, true, 0.5f, 0.5f), mk(3, true, true, 0.7f, 0.5f) } }), TouchpadGestureEvent::None);
+    EXPECT_EQ(rec.processFrame({ 5560, false, {} }), TouchpadGestureEvent::ThreeFingerTap);
 
     // 4. First-run touchpad defaults & live capability probe self-consistency
     AppConfig tpCfg, deskCfg;

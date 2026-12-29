@@ -8,6 +8,7 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace hoverdict {
 
@@ -604,10 +605,40 @@ bool CaptionFallbackPipeline::isChunkEpochCurrent(uint64_t gen, uint64_t epoch) 
     return !workerExit_ && gen == activeQueueGen_ && epoch == queueEpoch_;
 }
 
-void CaptionFallbackPipeline::ensureWorkersStartedLocked() {
-    if (workerExit_ || workers_[0].joinable()) return;
-    workers_[0] = std::thread([this]() { workerLoop(0); });
-    workers_[1] = std::thread([this]() { workerLoop(1); });
+void CaptionFallbackPipeline::spawnSlotLocked(size_t idx) {
+    if (workerExit_ || idx >= 2u || slotLive_[idx]) return;
+    if (workers_[idx].joinable()) retiredWorkers_.push_back(std::move(workers_[idx]));
+    slotLive_[idx] = true;
+    workers_[idx] = std::thread([this, idx]() { workerLoop(idx); });
+}
+
+void CaptionFallbackPipeline::scaleWorkersLocked() {
+    if (workerExit_ || !sessionActive_ || chunkQueue_.empty()) return;
+    const bool locOnly = localOnly_.load(std::memory_order_acquire);
+    if (!slotLive_[0] && (!slotLive_[1] || locOnly)) spawnSlotLocked(0);
+    if (locOnly || (slotLive_[0] && slotLive_[1]) || busyWorkers_ < 1) return;
+    const size_t idleIdx = slotLive_[0] ? 1u : 0u;
+    const auto& front = chunkQueue_.front().chunk;
+    if (!front.isContinuation || !peerOwnsLatestTurnLocked(idleIdx)) spawnSlotLocked(idleIdx);
+}
+
+void CaptionFallbackPipeline::reapRetiredThreads() { reapRetiredCaptionThreads(queueMu_, retiredWorkers_); }
+
+size_t CaptionFallbackPipeline::liveWorkerCount() const {
+    std::lock_guard<std::mutex> lk(queueMu_);
+    return (slotLive_[0] ? 1u : 0u) + (slotLive_[1] ? 1u : 0u);
+}
+bool CaptionFallbackPipeline::hasUnreapedWorkers() const {
+    std::lock_guard<std::mutex> lk(queueMu_);
+    return !retiredWorkers_.empty();
+}
+void CaptionFallbackPipeline::setIdleTimeoutMsForTests(uint32_t ms) {
+    { std::lock_guard<std::mutex> lk(queueMu_); idleTimeoutMs_ = ms; }
+    queueCv_.notify_all();
+}
+void CaptionFallbackPipeline::setOnWorkerRetired(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lk(queueMu_);
+    onWorkerRetired_ = std::move(fn);
 }
 
 bool CaptionFallbackPipeline::peerOwnsLatestTurnLocked(size_t selfIdx) const {
@@ -633,7 +664,11 @@ CaptionFallbackPipeline::Callbacks CaptionFallbackPipeline::copyCallbacks() cons
 
 void CaptionFallbackPipeline::setLocalOnly(bool localOnly) {
     localOnly_.store(localOnly, std::memory_order_release);
-    if (!localOnly) queueCv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(queueMu_);
+        if (!localOnly && sessionActive_) scaleWorkersLocked();
+    }
+    queueCv_.notify_all();
 }
 
 bool CaptionFallbackPipeline::feedPcm16(const int16_t* pcm, size_t count, bool acceptChunks) {
@@ -655,13 +690,15 @@ bool CaptionFallbackPipeline::feedPcm16(const int16_t* pcm, size_t count, bool a
 
 void CaptionFallbackPipeline::enqueueChunk(SpeechAudioChunk&& chunk) {
     if (chunk.pcm16Mono.empty()) return;
+    reapRetiredThreads();
     {
         std::lock_guard<std::mutex> lk(queueMu_);
         if (workerExit_) return;
-        ensureWorkersStartedLocked();
+        sessionActive_ = true;
         if (!chunkQueue_.empty() && chunkQueue_.back().gen == activeQueueGen_ &&
             chunkQueue_.back().epoch == queueEpoch_) {
             if (coalesceQueuedAudioChunk(chunkQueue_.back().chunk, std::move(chunk), kMaxCoalescedSamples)) {
+                scaleWorkersLocked();
                 queueCv_.notify_all();
                 return;
             }
@@ -679,6 +716,7 @@ void CaptionFallbackPipeline::enqueueChunk(SpeechAudioChunk&& chunk) {
             omniAccumSegId_ = 0;
             omniAccumPcm_.clear();
         }
+        scaleWorkersLocked();
     }
     queueCv_.notify_all();
 }
@@ -699,44 +737,45 @@ void CaptionFallbackPipeline::flushVadToQueue() {
     for (auto& ch : flushed) enqueueChunk(std::move(ch));
 }
 
-void CaptionFallbackPipeline::resetSession(uint64_t newGen) {
+void CaptionFallbackPipeline::resetQueueSession(uint64_t newGen, bool keepSessionActive) {
     resetVad();
     {
         std::lock_guard<std::mutex> lk(queueMu_);
+        sessionActive_ = keepSessionActive;
         activeQueueGen_ = newGen;
         rotateQueueEpochLocked();
         chunkQueue_.clear();
-        latestAllocatedSegId_ = 0;
-        omniAccumSegId_ = 0;
+        latestAllocatedSegId_ = omniAccumSegId_ = 0;
         omniAccumPcm_.clear();
     }
     queueCv_.notify_all();
 }
 
+void CaptionFallbackPipeline::resetSession(uint64_t newGen) { resetQueueSession(newGen, true); }
+void CaptionFallbackPipeline::stopSession(uint64_t newGen) { resetQueueSession(newGen, false); }
+
 void CaptionFallbackPipeline::shutdownBlocking() {
-    resetVad();
+    stopSession(activeQueueGen_);
     {
         std::unique_lock<std::mutex> lk(queueMu_);
-        rotateQueueEpochLocked();
-        chunkQueue_.clear();
-        latestAllocatedSegId_ = 0;
-        omniAccumSegId_ = 0;
-        omniAccumPcm_.clear();
-        queueCv_.notify_all();
-        idleCv_.wait(lk, [&]() { return busyWorkers_ == 0 && chunkQueue_.empty(); });
+        idleCv_.wait(lk, [&]() { return busyWorkers_ == 0 && !slotLive_[0] && !slotLive_[1] && chunkQueue_.empty(); });
     }
+    reapRetiredThreads();
 }
 
 void CaptionFallbackPipeline::shutdownWorkers() {
     {
-        std::lock_guard<std::mutex> lk(queueMu_);
+        std::unique_lock<std::mutex> lk(queueMu_);
         workerExit_ = true;
+        sessionActive_ = false;
         rotateQueueEpochLocked();
         chunkQueue_.clear();
         omniAccumSegId_ = 0;
         omniAccumPcm_.clear();
+        queueCv_.notify_all();
+        idleCv_.wait(lk, [&]() { return !slotLive_[0] && !slotLive_[1]; });
     }
-    queueCv_.notify_all();
+    reapRetiredThreads();
     for (auto& w : workers_) if (w.joinable()) w.join();
     setCallbacks({});
 }
@@ -763,26 +802,45 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
 
         {
             std::unique_lock<std::mutex> qlk(queueMu_);
-            queueCv_.wait(qlk, [&]() {
-                if (workerExit_) return true;
-                if (chunkQueue_.empty()) return false;
-                if (workerIdx > 0 && localOnly_.load(std::memory_order_acquire)) return false;
-                if (chunkQueue_.front().chunk.isContinuation && peerOwnsLatestTurnLocked(workerIdx)) return false;
-                return true;
-            });
-            if (workerExit_) break;
-            if (chunkQueue_.empty()) continue;
-
-            QueuedAudioChunk q = std::move(chunkQueue_.front());
-            chunkQueue_.pop_front();
-            if (q.gen != activeQueueGen_ || q.epoch != queueEpoch_) continue;
-            chunk = std::move(q.chunk);
-            chunkGen = q.gen;
-            chunkEpoch = q.epoch;
-            chunkDecodeCancel = decodeCancel_;
-            hadPeerOwningLatest = peerOwnsLatestTurnLocked(workerIdx);
-            workerPreparingTurn_[workerIdx] = true;
-            ++busyWorkers_;
+            auto retireSlotLocked = [&]() {
+                slotLive_[workerIdx] = false;
+                if (workers_[workerIdx].joinable()) retiredWorkers_.push_back(std::move(workers_[workerIdx]));
+                idleCv_.notify_all();
+                auto onRetire = onWorkerRetired_;
+                qlk.unlock();
+                if (onRetire) onRetire();
+            };
+            bool timedOut = false;
+            while (true) {
+                if (workerExit_ || (workerIdx > 0 && localOnly_.load(std::memory_order_acquire))) {
+                    retireSlotLocked();
+                    return;
+                }
+                while (!chunkQueue_.empty() &&
+                       (chunkQueue_.front().gen != activeQueueGen_ || chunkQueue_.front().epoch != queueEpoch_)) {
+                    chunkQueue_.pop_front();
+                }
+                if (!chunkQueue_.empty() &&
+                    !(chunkQueue_.front().chunk.isContinuation && peerOwnsLatestTurnLocked(workerIdx))) {
+                    QueuedAudioChunk q = std::move(chunkQueue_.front());
+                    chunkQueue_.pop_front();
+                    chunk = std::move(q.chunk);
+                    chunkGen = q.gen;
+                    chunkEpoch = q.epoch;
+                    chunkDecodeCancel = decodeCancel_;
+                    hadPeerOwningLatest = peerOwnsLatestTurnLocked(workerIdx);
+                    workerPreparingTurn_[workerIdx] = true;
+                    ++busyWorkers_;
+                    break;
+                }
+                if (!sessionActive_ || timedOut || idleTimeoutMs_ == 0) {
+                    retireSlotLocked();
+                    return;
+                }
+                if (queueCv_.wait_for(qlk, std::chrono::milliseconds(idleTimeoutMs_)) == std::cv_status::timeout) {
+                    timedOut = true;
+                }
+            }
         }
 
         struct ScopedBusyGuard {
@@ -795,6 +853,7 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
                     self->workerPreparingTurn_[idx] = false;
                     self->workerOwnedSegId_[idx] = 0;
                     if (self->busyWorkers_ > 0) --self->busyWorkers_;
+                    if (!self->chunkQueue_.empty()) self->scaleWorkersLocked();
                     notifyIdle = (self->busyWorkers_ == 0 && self->chunkQueue_.empty());
                     notifyNext = !self->chunkQueue_.empty();
                 }
@@ -848,6 +907,7 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
             workerOwnedSegId_[workerIdx] = segId;
             if (segId > latestAllocatedSegId_) latestAllocatedSegId_ = segId;
             workerPreparingTurn_[workerIdx] = false;
+            if (!chunkQueue_.empty()) scaleWorkersLocked();
             wakeWaitingPeer = !chunkQueue_.empty();
             if (sess.route.kind == CaptionRouteKind::SinglePassLocalOmni) {
                 if (!extendingExisting || omniAccumSegId_ != segId) {

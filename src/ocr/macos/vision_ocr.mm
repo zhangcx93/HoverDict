@@ -1,5 +1,6 @@
 #include "ocr/macos/vision_ocr.h"
 #include "ocr/macos/ax_word_picker.h"
+#include "ocr/ocr_game_preprocess.h"
 #include "ocr/ocr_internal.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace hoverdict {
@@ -132,22 +134,99 @@ RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRect, int 
     return tightened;
 }
 
-CGImageRef createCgImageFromBgraBand(const CapturedImage& img, int rowStart, int rowCount) {
-    if (!img.valid() || rowStart < 0 || rowCount <= 0 || rowStart + rowCount > img.height) return nullptr;
+CGImageRef createCgImageFromBgraRect(const CapturedImage& img,
+                                     int colStart, int rowStart,
+                                     int colCount, int rowCount) {
+    if (!img.valid() || colStart < 0 || rowStart < 0 || colCount <= 0 || rowCount <= 0 ||
+        colStart + colCount > img.width || rowStart + rowCount > img.height) {
+        return nullptr;
+    }
     static CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     if (!cs) return nullptr;
-    const size_t stride = static_cast<size_t>(img.width) * 4;
-    const uint8_t* base = img.bgra.data() + static_cast<size_t>(rowStart) * stride;
-    const size_t byteLen = static_cast<size_t>(rowCount) * stride;
-    CGDataProviderRef provider = CGDataProviderCreateWithData(nullptr, base, byteLen, nullptr);
+    const size_t srcStride = static_cast<size_t>(img.width) * 4;
+    CGBitmapInfo info = static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                        static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipFirst);
+
+    if (colStart == 0 && colCount == img.width) {
+        const uint8_t* base = img.bgra.data() + static_cast<size_t>(rowStart) * srcStride;
+        const size_t byteLen = static_cast<size_t>(rowCount) * srcStride;
+        CGDataProviderRef provider = CGDataProviderCreateWithData(nullptr, base, byteLen, nullptr);
+        if (!provider) return nullptr;
+        CGImageRef cg = CGImageCreate(
+            static_cast<size_t>(colCount), static_cast<size_t>(rowCount),
+            8, 32, srcStride, cs, info, provider,
+            nullptr, false, kCGRenderingIntentDefault);
+        CGDataProviderRelease(provider);
+        return cg;
+    }
+
+    // Pack 2D sub-rects contiguously (dstStride == colCount * 4, ~0.01ms for 540x120px) so
+    // VNImageRequestHandler's CVPixelBuffer conversion never sees oversized row strides.
+    const size_t dstStride = static_cast<size_t>(colCount) * 4;
+    const size_t totalBytes = dstStride * static_cast<size_t>(rowCount);
+    CFMutableDataRef packed = CFDataCreateMutable(kCFAllocatorDefault, static_cast<CFIndex>(totalBytes));
+    if (!packed) return nullptr;
+    CFDataSetLength(packed, static_cast<CFIndex>(totalBytes));
+    uint8_t* dst = CFDataGetMutableBytePtr(packed);
+    if (!dst) {
+        CFRelease(packed);
+        return nullptr;
+    }
+    for (int r = 0; r < rowCount; ++r) {
+        const uint8_t* srcRow = img.bgra.data() + static_cast<size_t>(rowStart + r) * srcStride +
+                                static_cast<size_t>(colStart) * 4;
+        std::memcpy(dst + static_cast<size_t>(r) * dstStride, srcRow, dstStride);
+    }
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(packed);
+    CFRelease(packed);
     if (!provider) return nullptr;
-    CGBitmapInfo info = kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst;
     CGImageRef cg = CGImageCreate(
-        static_cast<size_t>(img.width), static_cast<size_t>(rowCount),
-        8, 32, stride, cs, info, provider,
+        static_cast<size_t>(colCount), static_cast<size_t>(rowCount),
+        8, 32, dstStride, cs, info, provider,
         nullptr, false, kCGRenderingIntentDefault);
     CGDataProviderRelease(provider);
     return cg;
+}
+
+// Fast (<0.02ms) check for any plausible glyph contrast within ±34x16pt of the cursor so
+// modifier taps or hovers over blank margins / solid UI chrome skip expensive Vision passes.
+bool hasPlausibleGlyphContrastNearCursor(const CapturedImage& img) {
+    if (!img.valid()) return false;
+    const double pxScale = std::max(1.0, static_cast<double>(img.pixelScale));
+    const int cx = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
+    const int cy = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
+    const int rx = std::max(16, static_cast<int>(std::lround(34.0 * pxScale)));
+    const int ry = std::max(10, static_cast<int>(std::lround(16.0 * pxScale)));
+    const int x0 = std::clamp(cx - rx, 0, img.width - 1);
+    const int x1 = std::clamp(cx + rx, x0 + 1, img.width);
+    const int y0 = std::clamp(cy - ry, 0, img.height - 1);
+    const int y1 = std::clamp(cy + ry, y0 + 1, img.height);
+    if (x1 - x0 < 6 || y1 - y0 < 4) return false;
+
+    int minL = 255, maxL = 0;
+    int edgeSteps = 0;
+    const int stepX = std::max(1, static_cast<int>(std::lround(pxScale)));
+    for (int y = y0; y < y1; y += stepX) {
+        const uint8_t* row = img.bgra.data() + static_cast<size_t>(y) * img.width * 4;
+        int prevB = row[x0 * 4 + 0], prevG = row[x0 * 4 + 1], prevR = row[x0 * 4 + 2];
+        int prevL = bgrLum(static_cast<uint8_t>(prevB), static_cast<uint8_t>(prevG), static_cast<uint8_t>(prevR));
+        minL = std::min(minL, prevL);
+        maxL = std::max(maxL, prevL);
+        for (int x = x0 + stepX; x < x1; x += stepX) {
+            const int b = row[x * 4 + 0], g = row[x * 4 + 1], r = row[x * 4 + 2];
+            const int l = bgrLum(static_cast<uint8_t>(b), static_cast<uint8_t>(g), static_cast<uint8_t>(r));
+            minL = std::min(minL, l);
+            maxL = std::max(maxL, l);
+            const int chDiff = std::max({ std::abs(r - prevR), std::abs(g - prevG), std::abs(b - prevB) });
+            if (std::abs(l - prevL) >= 12 || chDiff >= 18) {
+                if (++edgeSteps >= 4 && (maxL - minL >= 12 || chDiff >= 18)) {
+                    return true;
+                }
+            }
+            prevB = b; prevG = g; prevR = r; prevL = l;
+        }
+    }
+    return (maxL - minL) >= 14 && edgeSteps >= 3;
 }
 
 RectI visionNormBoxToScreenRect(CGRect norm, int originScreenX, int originScreenY, double roiW, double roiH) {
@@ -161,20 +240,30 @@ RectI visionNormBoxToScreenRect(CGRect norm, int originScreenX, int originScreen
     return { l, t, std::max(l + 1, r), std::max(t + 1, b) };
 }
 
+bool isFastOcrLatinCode(const std::string& rawCode) {
+    const std::string low = toLowerAscii(trimAscii(rawCode));
+    return low == "en" || low == "fr" || low == "de" || low == "es" || low == "it" || low == "pt" ||
+           low.rfind("en-", 0) == 0 || low.rfind("fr-", 0) == 0 || low.rfind("de-", 0) == 0 ||
+           low.rfind("es-", 0) == 0 || low.rfind("it-", 0) == 0 || low.rfind("pt-", 0) == 0;
+}
+
 bool areLanguagesFastOcrSupported(const std::vector<std::string>& sourceLanguages) {
     // Apple Vision's VNRequestTextRecognitionLevelFast natively supports these 6 Latin languages
-    // (~80ms on Intel Macs / ~15ms on Apple Silicon vs 1.5-5.1s for Accurate on Intel).
+    // (~25ms on Intel Macs / ~15ms on Apple Silicon vs multi-hundred-ms for Accurate on Intel).
     if (sourceLanguages.empty()) return true;
     for (const auto& code : sourceLanguages) {
-        const std::string low = toLowerAscii(trimAscii(code));
-        if (low.empty()) continue;
-        if (low != "en" && low != "fr" && low != "de" && low != "es" && low != "it" && low != "pt" &&
-            low.rfind("en-", 0) != 0 && low.rfind("fr-", 0) != 0 && low.rfind("de-", 0) != 0 &&
-            low.rfind("es-", 0) != 0 && low.rfind("it-", 0) != 0 && low.rfind("pt-", 0) != 0) {
-            return false;
-        }
+        if (trimAscii(code).empty()) continue;
+        if (!isFastOcrLatinCode(code)) return false;
     }
     return true;
+}
+
+std::vector<std::string> extractFastOcrLatinSubset(const std::vector<std::string>& sourceLanguages) {
+    std::vector<std::string> out;
+    for (const auto& code : sourceLanguages) {
+        if (isFastOcrLatinCode(code)) out.push_back(code);
+    }
+    return out;
 }
 
 bool isCjkOrKanaUnit(unichar u) {
@@ -196,31 +285,55 @@ NSRange trimOuterPunctRange(NSString* ns, NSRange range) {
     return range;
 }
 
-NSArray<NSString*>* buildRecognitionLanguages(const OcrPickupOptions& opts) {
-    NSMutableArray<NSString*>* langs = [NSMutableArray array];
-    auto addUnique = [&](NSString* tag) {
-        if (tag && ![langs containsObject:tag]) [langs addObject:tag];
+bool isNonLatinVisionCode(const std::string& low) {
+    return low == "zh" || low == "ja" || low == "ko" || low == "ru" || low == "ar" ||
+           low == "th" || low == "uk" ||
+           low.rfind("zh-", 0) == 0 || low.rfind("ja-", 0) == 0 || low.rfind("ko-", 0) == 0 ||
+           low.rfind("ru-", 0) == 0 || low.rfind("ar-", 0) == 0 || low.rfind("th-", 0) == 0 ||
+           low.rfind("uk-", 0) == 0;
+}
+
+NSArray<NSString*>* buildRecognitionLanguages(const OcrPickupOptions& opts, int* outNonLatinFamilies = nullptr) {
+    NSMutableArray<NSString*>* nonLatin = [NSMutableArray array];
+    NSMutableArray<NSString*>* latin = [NSMutableArray array];
+    int nonLatinFamilies = 0;
+    auto addUnique = [](NSMutableArray<NSString*>* dst, NSString* tag) {
+        if (tag && ![dst containsObject:tag]) [dst addObject:tag];
     };
     for (const auto& code : opts.sourceLanguages) {
         std::string low = toLowerAscii(trimAscii(code));
-        if (low == "zh") { addUnique(@"zh-Hans"); addUnique(@"zh-Hant"); }
-        else if (low == "en") addUnique(@"en-US");
-        else if (low == "ja") addUnique(@"ja-JP");
-        else if (low == "ko") addUnique(@"ko-KR");
-        else if (low == "fr") addUnique(@"fr-FR");
-        else if (low == "de") addUnique(@"de-DE");
-        else if (low == "es") addUnique(@"es-ES");
-        else if (low == "it") addUnique(@"it-IT");
-        else if (low == "pt") addUnique(@"pt-BR");
-        else if (low == "ru") addUnique(@"ru-RU");
-        else if (low == "tr") addUnique(@"tr-TR");
-        else if (low == "ar") addUnique(@"ar-SA");
-        else if (!low.empty()) {
+        if (low.empty()) continue;
+        const bool nonLat = isNonLatinVisionCode(low);
+        NSMutableArray<NSString*>* bucket = nonLat ? nonLatin : latin;
+        const NSUInteger before = bucket.count;
+        if (low == "zh") { addUnique(bucket, @"zh-Hans"); addUnique(bucket, @"zh-Hant"); }
+        else if (low == "en") addUnique(bucket, @"en-US");
+        else if (low == "ja") addUnique(bucket, @"ja-JP");
+        else if (low == "ko") addUnique(bucket, @"ko-KR");
+        else if (low == "fr") addUnique(bucket, @"fr-FR");
+        else if (low == "de") addUnique(bucket, @"de-DE");
+        else if (low == "es") addUnique(bucket, @"es-ES");
+        else if (low == "it") addUnique(bucket, @"it-IT");
+        else if (low == "pt") addUnique(bucket, @"pt-BR");
+        else if (low == "ru") addUnique(bucket, @"ru-RU");
+        else if (low == "tr") addUnique(bucket, @"tr-TR");
+        else if (low == "ar") addUnique(bucket, @"ar-SA");
+        else {
             NSString* s = [NSString stringWithUTF8String:low.c_str()];
-            if (s) addUnique(s);
+            if (s) addUnique(bucket, s);
         }
+        if (nonLat && bucket.count > before) ++nonLatinFamilies;
     }
-    if (langs.count == 0) addUnique(@"en-US");
+    if (outNonLatinFamilies) *outNonLatinFamilies = nonLatinFamilies;
+    // Place non-Latin recognizers BEFORE Latin: Apple Vision's Accurate non-Latin models
+    // (zh/ja/ko/ru/ar) natively recognize mixed non-Latin + English, whereas placing "en-US"
+    // first with automaticallyDetectsLanguage=NO loads a Latin-only model blind to CJK!
+    NSMutableArray<NSString*>* langs = [NSMutableArray arrayWithCapacity:(nonLatin.count + latin.count + 1)];
+    [langs addObjectsFromArray:nonLatin];
+    for (NSString* tag in latin) {
+        if (![langs containsObject:tag]) [langs addObject:tag];
+    }
+    if (langs.count == 0) [langs addObject:@"en-US"];
     return langs;
 }
 
@@ -228,29 +341,45 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
                                        const OcrPickupOptions& opts,
                                        bool useFastLevel,
                                        int bandHalfHeightPt,
-                                       bool extractWordBoxes = true) {
+                                       bool extractWordBoxes = true,
+                                       int bandHalfWidthPt = 0) {
     std::vector<OcrLineBox> lines;
     if (!img.valid()) return lines;
     if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return lines;
 
     const double pxScale = std::max(1.0, static_cast<double>(img.pixelScale));
+    const int pxStep = std::max(1, static_cast<int>(std::lround(pxScale)));
+    int colStart = 0;
+    int colCount = img.width;
+    int bandScreenX = img.screenX;
     int rowStart = 0;
     int rowCount = img.height;
     int bandScreenY = img.screenY;
 
+    if (bandHalfWidthPt > 0) {
+        const int cursorRelX = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
+        const int halfWpx = static_cast<int>(std::lround(bandHalfWidthPt * pxScale));
+        const int desiredW = std::min(img.width, std::max(96, halfWpx * 2));
+        colStart = std::clamp(cursorRelX - desiredW / 2, 0, std::max(0, img.width - desiredW));
+        if (pxStep > 1) colStart -= (colStart % pxStep);
+        colCount = std::min(desiredW, img.width - colStart);
+        bandScreenX = img.screenX + static_cast<int>(std::lround(static_cast<double>(colStart) / pxScale));
+    }
+
     if (bandHalfHeightPt > 0) {
         const int cursorRelY = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
         const int halfPx = static_cast<int>(std::lround(bandHalfHeightPt * pxScale));
-        const int desiredH = std::min(img.height, std::max(64, halfPx * 2));
+        const int desiredH = std::min(img.height, std::max(48, halfPx * 2));
         rowStart = std::clamp(cursorRelY - desiredH / 2, 0, std::max(0, img.height - desiredH));
+        if (pxStep > 1) rowStart -= (rowStart % pxStep);
         rowCount = std::min(desiredH, img.height - rowStart);
         bandScreenY = img.screenY + static_cast<int>(std::lround(static_cast<double>(rowStart) / pxScale));
     }
-    const double roiW = static_cast<double>(img.width) / pxScale;
+    const double roiW = static_cast<double>(colCount) / pxScale;
     const double roiH = static_cast<double>(rowCount) / pxScale;
 
     @autoreleasepool {
-        CGImageRef cgImg = createCgImageFromBgraBand(img, rowStart, rowCount);
+        CGImageRef cgImg = createCgImageFromBgraRect(img, colStart, rowStart, colCount, rowCount);
         if (!cgImg) return lines;
 
         VNRecognizeTextRequest* req = [[VNRecognizeTextRequest alloc] init];
@@ -260,11 +389,14 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
         req.usesLanguageCorrection = YES;
         // Scale minimumTextHeight relative to the cropped band height so small 9-10pt UI text stays detectable.
         req.minimumTextHeight = std::clamp(static_cast<float>(7.0 / std::max(60.0, roiH)), 0.012f, 0.05f);
-        NSArray<NSString*>* langs = buildRecognitionLanguages(opts);
+        int nonLatinFamilies = 0;
+        NSArray<NSString*>* langs = buildRecognitionLanguages(opts, &nonLatinFamilies);
         req.recognitionLanguages = langs;
         if (@available(macOS 13.0, *)) {
             req.automaticallyDetectsLanguage = !useFastLevel &&
-                                               (opts.sourceLanguages.empty() || opts.sourceLanguages.size() >= 3);
+                                               (opts.sourceLanguages.empty() ||
+                                                nonLatinFamilies >= 2 ||
+                                                opts.sourceLanguages.size() >= 3);
         }
 
         // Cancel in-flight Vision requests immediately if the user moves/re-triggers so a slow OCR
@@ -309,7 +441,7 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
             const char* lineUtf8 = [cand.string UTF8String];
             if (!lineUtf8) continue;
             line.text = std::string(lineUtf8);
-            line.screenRect = visionNormBoxToScreenRect(obs.boundingBox, img.screenX, bandScreenY, roiW, roiH);
+            line.screenRect = visionNormBoxToScreenRect(obs.boundingBox, bandScreenX, bandScreenY, roiW, roiH);
 
             if (!extractWordBoxes) {
                 if (!trimAscii(line.text).empty()) lines.push_back(std::move(line));
@@ -338,7 +470,7 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
                         OcrWordBox wb;
                         wb.text = std::string(u8);
                         wb.screenRect = charObs
-                            ? visionNormBoxToScreenRect(charObs.boundingBox, img.screenX, bandScreenY, roiW, roiH)
+                            ? visionNormBoxToScreenRect(charObs.boundingBox, bandScreenX, bandScreenY, roiW, roiH)
                             : line.screenRect;
                         line.words.push_back(std::move(wb));
                     }
@@ -361,7 +493,7 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
                         OcrWordBox wb;
                         wb.text = std::string(u8);
                         wb.screenRect = wordObs
-                            ? visionNormBoxToScreenRect(wordObs.boundingBox, img.screenX, bandScreenY, roiW, roiH)
+                            ? visionNormBoxToScreenRect(wordObs.boundingBox, bandScreenX, bandScreenY, roiW, roiH)
                             : line.screenRect;
                         line.words.push_back(std::move(wb));
                     }
@@ -380,6 +512,62 @@ std::atomic<bool> gAccurateVisionWarmed{ false };
 
 } // namespace
 
+struct VisionOcrEngine::PendingAxPickup {
+    int cursorX = 0;
+    int cursorY = 0;
+    std::shared_ptr<std::atomic<bool>> localCancel = std::make_shared<std::atomic<bool>>(false);
+    dispatch_semaphore_t doneSem = nullptr;
+    OcrHit result;
+};
+
+VisionOcrEngine::~VisionOcrEngine() {
+    std::shared_ptr<PendingAxPickup> job;
+    {
+        std::lock_guard<std::mutex> lk(pendingMu_);
+        job = std::move(pendingAx_);
+    }
+    if (job) {
+        job->localCancel->store(true, std::memory_order_release);
+        if (job->doneSem) {
+            dispatch_semaphore_wait(job->doneSem, dispatch_time(DISPATCH_TIME_NOW, 200LL * NSEC_PER_MSEC));
+        }
+    }
+}
+
+void VisionOcrEngine::beginDirectPickupAtCursor(int cursorX,
+                                                int cursorY,
+                                                const WordExistsFn& isKnownWord,
+                                                const OcrPickupOptions& opts) {
+    if (!AXIsProcessTrusted() || (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+        std::lock_guard<std::mutex> lk(pendingMu_);
+        if (pendingAx_) pendingAx_->localCancel->store(true, std::memory_order_release);
+        pendingAx_.reset();
+        return;
+    }
+
+    auto job = std::make_shared<PendingAxPickup>();
+    job->cursorX = cursorX;
+    job->cursorY = cursorY;
+    job->doneSem = dispatch_semaphore_create(0);
+    {
+        std::lock_guard<std::mutex> lk(pendingMu_);
+        if (pendingAx_) pendingAx_->localCancel->store(true, std::memory_order_release);
+        pendingAx_ = job;
+    }
+
+    WordExistsFn wordFn = isKnownWord;
+    std::vector<std::string> langs = opts.sourceLanguages;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        @autoreleasepool {
+            OcrPickupOptions localOpts;
+            localOpts.sourceLanguages = langs;
+            localOpts.cancelFlag = job->localCancel.get();
+            job->result = tryAxWordPickupAtPoint(cursorX, cursorY, wordFn, localOpts);
+            dispatch_semaphore_signal(job->doneSem);
+        }
+    });
+}
+
 void VisionOcrEngine::warmupAsync(const std::vector<std::string>& sourceLanguages) {
     const bool useFast = areLanguagesFastOcrSupported(sourceLanguages);
     auto& flag = useFast ? gFastVisionWarmed : gAccurateVisionWarmed;
@@ -387,22 +575,23 @@ void VisionOcrEngine::warmupAsync(const std::vector<std::string>& sourceLanguage
     OcrPickupOptions opts;
     opts.sourceLanguages = sourceLanguages;
 
+    // Never run Vision warmup on QOS_CLASS_BACKGROUND (PRIO_DARWIN_BG), because Vision holds an
+    // internal non-QoS-propagating mutex during graph compilation that would priority-invert real hovers.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
             auto t0 = std::chrono::steady_clock::now();
-            const size_t w = 240, h = 64;
+            const size_t w = 200, h = 56;
             CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
             if (!cs) return;
             CGContextRef ctx = CGBitmapContextCreate(
                 nullptr, w, h, 8, w * 4, cs,
-                kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+                static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst));
             CGColorSpaceRelease(cs);
             if (!ctx) return;
-
             CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
             CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
-
-            CTFontRef font = CTFontCreateWithName(CFSTR("Helvetica"), 20.0, nullptr);
+            CTFontRef font = CTFontCreateWithName(CFSTR("Helvetica"), 18.0, nullptr);
             CFStringRef keys[] = { kCTFontAttributeName };
             CFTypeRef vals[] = { font };
             CFDictionaryRef attrs = CFDictionaryCreate(
@@ -412,13 +601,12 @@ void VisionOcrEngine::warmupAsync(const std::vector<std::string>& sourceLanguage
             CFAttributedStringRef attrStr = CFAttributedStringCreate(kCFAllocatorDefault, CFSTR("HoverDict"), attrs);
             CTLineRef line = CTLineCreateWithAttributedString(attrStr);
             CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
-            CGContextSetTextPosition(ctx, 16.0, 22.0);
+            CGContextSetTextPosition(ctx, 12.0, 18.0);
             CTLineDraw(line, ctx);
             CFRelease(line);
             CFRelease(attrStr);
             CFRelease(attrs);
             CFRelease(font);
-
             CGImageRef img = CGBitmapContextCreateImage(ctx);
             CGContextRelease(ctx);
             if (!img) return;
@@ -447,7 +635,29 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
     auto t0 = std::chrono::steady_clock::now();
 
     // Tier-0: Native macOS Accessibility fast-path (<5-30ms, exact text & bounds in Safari/Notes/HoverDict).
-    OcrHit axHit = tryAxWordPickupAtPoint(img.cursorX, img.cursorY, isKnownWord, opts);
+    // Consume any in-flight pickup already overlapped concurrently with ScreenCaptureKit.
+    std::shared_ptr<PendingAxPickup> prefetchedAx;
+    {
+        std::lock_guard<std::mutex> lk(pendingMu_);
+        prefetchedAx = std::move(pendingAx_);
+    }
+
+    OcrHit axHit;
+    if (prefetchedAx && prefetchedAx->cursorX == img.cursorX && prefetchedAx->cursorY == img.cursorY) {
+        while (dispatch_semaphore_wait(prefetchedAx->doneSem,
+                                       dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_MSEC)) != 0) {
+            if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) {
+                prefetchedAx->localCancel->store(true, std::memory_order_release);
+                return OcrHit{};
+            }
+        }
+        if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return OcrHit{};
+        axHit = std::move(prefetchedAx->result);
+    } else {
+        if (prefetchedAx) prefetchedAx->localCancel->store(true, std::memory_order_release);
+        axHit = tryAxWordPickupAtPoint(img.cursorX, img.cursorY, isKnownWord, opts);
+    }
+
     if (axHit.found) {
         if (img.valid()) {
             axHit.wordRect = tightenWordRectToInk(img, axHit.wordRect, img.cursorX, img.cursorY);
@@ -457,20 +667,69 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
     }
 
     if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return OcrHit{};
+    if (!img.valid() || !hasPlausibleGlyphContrastNearCursor(img)) {
+        return OcrHit{};
+    }
+
+#if defined(__arm64__) || defined(__aarch64__)
+    constexpr int kAccFallbackHalfW = 260, kAccFallbackHalfH = 56;
+    constexpr int kAccPrimaryHalfW  = 320, kAccPrimaryHalfH  = 75;
+#else
+    // Intel Macs lack the Apple Neural Engine; cropping Accurate to a focused 2D cursor window
+    // cuts CPU latency ~25-30x (~8.2s -> ~260ms on CJK, ~640ms -> ~240ms on stylized Latin).
+    constexpr int kAccFallbackHalfW = 115, kAccFallbackHalfH = 26;
+    constexpr int kAccPrimaryHalfW  = 135, kAccPrimaryHalfH  = 30;
+#endif
 
     // Tier-1: Focused cursor-band Apple Vision OCR + Retina pixel ink-tightening.
-    // On Latin source setups, VNRequestTextRecognitionLevelFast on a ±105pt (~7-line) band runs in
-    // ~80ms on Intel Macs (~15ms on Apple Silicon) instead of 1.5-5.1s on the full 1680x880 capture.
     const bool preferFast = areLanguagesFastOcrSupported(opts.sourceLanguages);
-    const int primaryBandHalfPt = preferFast ? 105 : 90;
-    std::vector<OcrLineBox> lines = runVisionLines(img, opts, preferFast, primaryBandHalfPt);
-    OcrHit hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+    OcrHit hit;
+    if (preferFast) {
+        std::vector<OcrLineBox> lines = runVisionLines(img, opts, /*useFastLevel=*/true, /*bandHalfHeightPt=*/105);
+        hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+    } else {
+        // Mixed Latin + CJK setup (e.g. {"en", "zh"}): try the ~25ms Fast Latin pass first so English
+        // words resolve in ~25ms; fall through to Accurate for CJK or unknown non-dictionary tokens.
+        const auto fastLatin = extractFastOcrLatinSubset(opts.sourceLanguages);
+        if (!fastLatin.empty() && isKnownWord) {
+            OcrPickupOptions fastOpts = opts;
+            fastOpts.sourceLanguages = fastLatin;
+            std::vector<OcrLineBox> fastLines = runVisionLines(img, fastOpts, /*useFastLevel=*/true, /*bandHalfHeightPt=*/90);
+            OcrHit fastHit = extractHoveredWordAndSentence(fastLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, fastOpts);
+            if (fastHit.found && fastHit.word.size() >= 2 &&
+                !looksLikeMojibakeToken(fastHit.word) && isKnownWord(fastHit.word)) {
+                hit = std::move(fastHit);
+            }
+        }
+        if (!hit.found && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+            std::vector<OcrLineBox> accLines = runVisionLines(
+                img, opts, /*useFastLevel=*/false, kAccPrimaryHalfH, /*extractWordBoxes=*/true, kAccPrimaryHalfW);
+            hit = extractHoveredWordAndSentence(accLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+        }
+    }
 
-    // If Fast missed (e.g. non-Latin glyph, tiny stylized font, or unusual contrast), retry a tight
-    // ±65pt band with Accurate unless cancelled.
-    if (!hit.found && preferFast && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
-        std::vector<OcrLineBox> accLines = runVisionLines(img, opts, /*useFastLevel=*/false, /*bandHalfHeightPt=*/65);
-        hit = extractHoveredWordAndSentence(accLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+    // Tier-1b: Outlined game subtitle / HUD glyph rescue before resorting to Accurate fallback.
+    CapturedImage outlinedStrip;
+    bool hasOutlinedStrip = false;
+    if (!hit.found && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+        hasOutlinedStrip = tryBuildOutlinedSubtitleStrip(img, outlinedStrip);
+        if (hasOutlinedStrip && preferFast) {
+            std::vector<OcrLineBox> gameLines = runVisionLines(outlinedStrip, opts, /*useFastLevel=*/true, /*bandHalfHeightPt=*/0);
+            hit = extractHoveredWordAndSentence(gameLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+        }
+    }
+
+    // Tier-1c: Focused 2D Accurate retry when Fast missed on stylized/non-Latin/outlined glyphs.
+    if (!hit.found && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+        if (hasOutlinedStrip) {
+            std::vector<OcrLineBox> accGameLines = runVisionLines(
+                outlinedStrip, opts, /*useFastLevel=*/false, kAccFallbackHalfH, /*extractWordBoxes=*/true, kAccFallbackHalfW);
+            hit = extractHoveredWordAndSentence(accGameLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+        } else if (preferFast) {
+            std::vector<OcrLineBox> accLines = runVisionLines(
+                img, opts, /*useFastLevel=*/false, kAccFallbackHalfH, /*extractWordBoxes=*/true, kAccFallbackHalfW);
+            hit = extractHoveredWordAndSentence(accLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+        }
     }
 
     if (hit.found && img.valid()) {
@@ -489,14 +748,7 @@ std::string VisionOcrEngine::recognizeRegionText(const CapturedImage& img,
         lines = runVisionLines(img, opts, /*useFastLevel=*/false, /*bandHalfHeightPt=*/0,
                                /*extractWordBoxes=*/false);
     }
-    std::string out;
-    for (const auto& l : lines) {
-        std::string t = trimAscii(l.text);
-        if (t.empty()) continue;
-        if (!out.empty()) out.push_back('\n');
-        out += t;
-    }
-    return out;
+    return ocr_detail::joinOcrLinesToParagraphs(std::move(lines));
 }
 
 } // namespace hoverdict

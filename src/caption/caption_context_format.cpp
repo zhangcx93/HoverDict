@@ -627,7 +627,7 @@ CaptionSessionContext mergeCaptionContextTurn(const CaptionSessionContext& prevC
     bool scriptShifted = false;
     if (!domainSwitched) {
         const uint32_t prevMask = classifyContextScriptFamily(prevCtx.topic, oldTerms, {});
-        const uint32_t speechMask = (!recentDialogue.empty() && countScriptsUtf8(recentDialogue).total() >= 12u)
+        const uint32_t speechMask = (!recentDialogue.empty() && countScriptsUtf8(recentDialogue).total() >= 12)
             ? classifyContextScriptFamily({}, {}, recentDialogue) : 0u;
         const uint32_t incMask = classifyContextScriptFamily(incoming.topic, newTerms, {});
         if (prevMask != 0 && speechMask != 0 && (prevMask & speechMask) == 0 &&

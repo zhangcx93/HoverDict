@@ -267,6 +267,7 @@ private:
                               platform::ManagedProcess& proc,
                               std::string& outStatus);
     void terminateAllLocked();
+    void reapFinishedStartupThread() const;
 
     mutable std::mutex mu_;
     std::condition_variable startupCv_;
@@ -286,7 +287,7 @@ private:
     std::atomic<uint64_t> standbyGen_{ 0 };
     std::atomic<uint64_t> lastActivityMs_{ 0 };
     std::atomic<int> activeRequests_{ 0 };
-    std::thread startupThread_;
+    mutable std::thread startupThread_;
 };
 
 } // namespace hoverdict

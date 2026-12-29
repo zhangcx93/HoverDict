@@ -7,6 +7,7 @@
 #include "ocr/cjk_glyph_matcher.h"
 #include "ocr/ocr_game_preprocess.h"
 #include "ocr/ocr_internal.h"
+#include "platform/platform.h"
 #ifdef _WIN32
 #include "ocr/win/winrt_ocr.h"
 #endif
@@ -728,6 +729,77 @@ void testCjkGlyphMatcherAndLookAlikes() {
     const uint8_t* corePx = isolated.bgra.data() + (static_cast<size_t>(48 - isolated.screenY) * isolated.width + (152 - isolated.screenX)) * 4;
     const uint8_t* bgPx   = isolated.bgra.data() + (static_cast<size_t>(12) * isolated.width + 12) * 4;
     EXPECT_TRUE(corePx[0] <= 40 && bgPx[0] == 255);
+
+    // 2x Retina (pixelScale=2.0, point-space screenX/cursorX vs physical-pixel width/height)
+    {
+        CapturedImage retinaSky;
+        retinaSky.width = 1200; retinaSky.height = 360;
+        retinaSky.dpi = 96; retinaSky.pixelScale = 2.0f;
+        retinaSky.screenX = 100; retinaSky.screenY = 200;
+        retinaSky.cursorX = 480; retinaSky.cursorY = 320; // -> pixel (760, 240)
+        retinaSky.bgra.resize(static_cast<size_t>(1200) * 360 * 4);
+        for (int y = 0; y < 360; ++y) {
+            for (int x = 0; x < 1200; ++x) {
+                const uint8_t v = static_cast<uint8_t>(192 + ((x * 13 + y * 29) % 48));
+                uint8_t* p = retinaSky.bgra.data() + (static_cast<size_t>(y) * 1200 + x) * 4;
+                p[0] = static_cast<uint8_t>(v - 10); p[1] = v; p[2] = std::min<int>(255, v + 8); p[3] = 255;
+            }
+        }
+        auto putRetinaPx = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+            if (x < 0 || x >= 1200 || y < 0 || y >= 360) return;
+            uint8_t* p = retinaSky.bgra.data() + (static_cast<size_t>(y) * 1200 + x) * 4;
+            p[0] = b; p[1] = g; p[2] = r; p[3] = 255;
+        };
+        for (int gx = 680; gx <= 840; gx += 32) {
+            for (int y = 212; y <= 268; ++y) {
+                for (int x = gx - 6; x <= gx + 6; ++x) putRetinaPx(x, y, 22, 22, 28);
+            }
+            for (int y = 216; y <= 264; ++y) {
+                for (int x = gx - 2; x <= gx + 2; ++x) putRetinaPx(x, y, 248, 248, 250);
+            }
+        }
+        CapturedImage retinaStrip;
+        EXPECT_TRUE(tryBuildOutlinedSubtitleStrip(retinaSky, retinaStrip) && retinaStrip.valid());
+        EXPECT_EQ(retinaStrip.pixelScale, 2.0f);
+        const int stripCurPxX = static_cast<int>((retinaSky.cursorX - retinaStrip.screenX) * 2);
+        const int stripCurPxY = static_cast<int>((retinaSky.cursorY - retinaStrip.screenY) * 2);
+        EXPECT_TRUE(stripCurPxX >= 0 && stripCurPxX < retinaStrip.width);
+        EXPECT_TRUE(stripCurPxY >= 0 && stripCurPxY < retinaStrip.height);
+        const int glyphCenterX = stripCurPxX - ((760 - 744));
+        const uint8_t* rCore = retinaStrip.bgra.data() + (static_cast<size_t>(stripCurPxY) * retinaStrip.width + glyphCenterX) * 4;
+        EXPECT_TRUE(rCore[0] <= 40);
+    }
+
+    // Shared paragraph line-unwrapping (hyphenated wraps, paragraph breaks, CJK unspaced wraps)
+    {
+        auto mkLine = [](const char* t, RectI r) {
+            OcrLineBox l;
+            l.text = t;
+            l.screenRect = r;
+            return l;
+        };
+        std::vector<OcrLineBox> pLines = {
+            mkLine("Deep neural architectures are trans-", { 20, 10, 320, 30 }),
+            mkLine("forming modern machine translation.", { 20, 34, 310, 54 }),
+            mkLine("Second paragraph starts here.", { 20, 84, 260, 104 })
+        };
+        EXPECT_EQ(ocr_detail::joinOcrLinesToParagraphs(pLines),
+                  std::string("Deep neural architectures are transforming modern machine translation.\n\nSecond paragraph starts here."));
+
+        std::vector<OcrLineBox> cjkLines = {
+            mkLine("自然语言处理技术正在", { 20, 10, 220, 30 }),
+            mkLine("迅速改变机器翻译体验。", { 20, 34, 230, 54 })
+        };
+        EXPECT_EQ(ocr_detail::joinOcrLinesToParagraphs(cjkLines),
+                  std::string("自然语言处理技术正在迅速改变机器翻译体验。"));
+    }
+
+    // Traditional -> Simplified codepoint lookup accuracy
+    EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x570Bu), 0x56FDu); // 國 -> 国
+    EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x9AD4u), 0x4F53u); // 體 -> 体
+    EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x8A9Eu), 0x8BEDu); // 語 -> 语
+    EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x5B78u), 0x5B66u); // 學 -> 学
+    EXPECT_EQ(platform::toSimplifiedChineseCodepoint(static_cast<uint32_t>('A')), static_cast<uint32_t>('A'));
 
 #ifdef _WIN32
     {

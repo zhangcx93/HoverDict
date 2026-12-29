@@ -199,12 +199,19 @@ const WinPrecisionTouchpadInput::DeviceCaps* WinPrecisionTouchpadInput::getOrPar
 TouchpadGestureEvent WinPrecisionTouchpadInput::handleRawInput(HRAWINPUT hRawInput, uint64_t timestampMs) {
     if (!registered_ || !hRawInput) return TouchpadGestureEvent::None;
 
-    UINT cbSize = 0;
-    if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &cbSize, sizeof(RAWINPUTHEADER)) != 0 || cbSize < sizeof(RAWINPUTHEADER)) {
-        return TouchpadGestureEvent::None;
+    if (rawBuf_.size() < 256) rawBuf_.resize(256);
+    UINT cbSize = static_cast<UINT>(rawBuf_.size());
+    UINT copied = GetRawInputData(hRawInput, RID_INPUT, rawBuf_.data(), &cbSize, sizeof(RAWINPUTHEADER));
+    if (copied == static_cast<UINT>(-1)) {
+        cbSize = 0;
+        if (GetRawInputData(hRawInput, RID_INPUT, nullptr, &cbSize, sizeof(RAWINPUTHEADER)) != 0 ||
+            cbSize < sizeof(RAWINPUTHEADER)) {
+            return TouchpadGestureEvent::None;
+        }
+        rawBuf_.resize(cbSize);
+        copied = GetRawInputData(hRawInput, RID_INPUT, rawBuf_.data(), &cbSize, sizeof(RAWINPUTHEADER));
     }
-    if (rawBuf_.size() < cbSize) rawBuf_.resize(cbSize);
-    if (GetRawInputData(hRawInput, RID_INPUT, rawBuf_.data(), &cbSize, sizeof(RAWINPUTHEADER)) != cbSize) {
+    if (copied < sizeof(RAWINPUTHEADER) || copied == static_cast<UINT>(-1)) {
         return TouchpadGestureEvent::None;
     }
 
@@ -228,12 +235,14 @@ TouchpadGestureEvent WinPrecisionTouchpadInput::handleRawInput(HRAWINPUT hRawInp
         if (caps->hasContactCount) {
             HidP_GetUsageValue(HidP_Input, kPageDigitizer, 0, kUsageContactCount, &contactCount, ppd, rep, repLen);
         }
+        const bool skipCoords = recognizer_.isSessionActiveAndInvalidated() &&
+            (!caps->hasContactCount || contactCount <= caps->slots.size());
         ULONG scanTime = 0;
-        if (caps->hasScanTime) {
+        if (!skipCoords && caps->hasScanTime) {
             HidP_GetUsageValue(HidP_Input, kPageDigitizer, 0, kUsageScanTime, &scanTime, ppd, rep, repLen);
         }
         bool buttonDown = false;
-        if (caps->hasClickButton) {
+        if (!skipCoords && caps->hasClickButton) {
             USAGE btnUsages[8]{};
             ULONG btnLen = 8;
             if (HidP_GetUsages(HidP_Input, kPageButton, 0, btnUsages, &btnLen, ppd, rep, repLen) == HIDP_STATUS_SUCCESS) {
@@ -258,20 +267,22 @@ TouchpadGestureEvent WinPrecisionTouchpadInput::handleRawInput(HRAWINPUT hRawInp
                 }
             }
 
-            ULONG cid = static_cast<ULONG>(si);
-            if (slot.hasContactId) {
-                HidP_GetUsageValue(HidP_Input, kPageDigitizer, slot.linkCollection, kUsageContactId, &cid, ppd, rep, repLen);
-            }
-            LONG xVal = slot.xMin, yVal = slot.yMin;
-            readAxisValue(ppd, kUsageX, slot.linkCollection, rep, repLen, slot.xMin, xVal);
-            readAxisValue(ppd, kUsageY, slot.linkCollection, rep, repLen, slot.yMin, yVal);
-
             TouchpadContact c{};
-            c.id = static_cast<uint32_t>(cid);
+            c.id = static_cast<uint32_t>(si);
             c.tipDown = tipDown;
             c.confident = confident;
-            c.normX = normalizeAxisValue(xVal, slot.xMin, slot.xMax);
-            c.normY = normalizeAxisValue(yVal, slot.yMin, slot.yMax);
+            if (tipDown && !skipCoords) {
+                ULONG cid = static_cast<ULONG>(si);
+                if (slot.hasContactId) {
+                    HidP_GetUsageValue(HidP_Input, kPageDigitizer, slot.linkCollection, kUsageContactId, &cid, ppd, rep, repLen);
+                }
+                LONG xVal = slot.xMin, yVal = slot.yMin;
+                readAxisValue(ppd, kUsageX, slot.linkCollection, rep, repLen, slot.xMin, xVal);
+                readAxisValue(ppd, kUsageY, slot.linkCollection, rep, repLen, slot.yMin, yVal);
+                c.id = static_cast<uint32_t>(cid);
+                c.normX = normalizeAxisValue(xVal, slot.xMin, slot.xMax);
+                c.normY = normalizeAxisValue(yVal, slot.yMin, slot.yMax);
+            }
             packetContacts_.push_back(c);
         }
 

@@ -318,7 +318,11 @@ bool waitHandshakeStep(HandshakeAsyncState& st, DWORD expected, uint64_t deadlin
             outErr = "WebSocket handshake timed out";
             return false;
         }
-        const DWORD slice = static_cast<DWORD>(std::min<uint64_t>(20, deadline - now));
+        const uint64_t remMs = deadline - now;
+        const uint64_t waitMs = cancelFlag
+            ? std::min<uint64_t>(remMs, 35ULL)
+            : std::min<uint64_t>(remMs, 0x7FFFFFFFULL);
+        const DWORD slice = static_cast<DWORD>(waitMs);
         if (WaitForSingleObject(st.stepEvent, slice) == WAIT_OBJECT_0) {
             const DWORD got = st.lastStatus.load(std::memory_order_acquire);
             if (got == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
@@ -645,10 +649,14 @@ struct WebSocketClient::Impl {
                 outError = "WebSocket send timed out";
                 return false;
             }
-            const DWORD slice = static_cast<DWORD>(std::min<uint64_t>(25, deadline - now));
+            const DWORD slice = static_cast<DWORD>(std::min<uint64_t>(deadline - now, 0x7FFFFFFFULL));
             if (WaitForSingleObject(st->sendEvent, slice) == WAIT_OBJECT_0) {
+                if (closing.load(std::memory_order_acquire) || st->handleClosed.load(std::memory_order_acquire)) {
+                    outError = "WebSocket closed";
+                    return false;
+                }
                 const DWORD err = st->sendError.load(std::memory_order_acquire);
-                if (err != 0 || st->handleClosed.load(std::memory_order_acquire)) {
+                if (err != 0) {
                     outError = "WebSocket send failed (" + describeWinHttpWsError(err) + ")";
                     return false;
                 }
@@ -687,8 +695,8 @@ struct WebSocketClient::Impl {
                 break;
             }
 
-            while (!closing.load(std::memory_order_acquire)) {
-                if (WaitForSingleObject(st->recvEvent, 30) == WAIT_OBJECT_0) break;
+            if (WaitForSingleObject(st->recvEvent, INFINITE) != WAIT_OBJECT_0) {
+                break;
             }
             if (closing.load(std::memory_order_acquire) || st->handleClosed.load(std::memory_order_acquire)) {
                 break;
@@ -809,6 +817,10 @@ struct WebSocketClient::Impl {
             st = wsState;
         }
 
+        if (st) {
+            if (st->recvEvent) SetEvent(st->recvEvent);
+            if (st->sendEvent) SetEvent(st->sendEvent);
+        }
         if (wsToClose) {
             WinHttpCloseHandle(wsToClose);
             if (st && st->closedEvent) {

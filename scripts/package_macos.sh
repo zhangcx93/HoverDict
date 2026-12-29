@@ -8,7 +8,8 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 CONFIG="Release"
 TARGET_ARCH=""
-SIGN_IDENTITY="${HOVERDICT_MACOS_SIGN_IDENTITY:--}"
+SIGN_IDENTITY="${HOVERDICT_MACOS_SIGN_IDENTITY:-}"
+SIGN_EXPLICIT=0
 SIGN_KEYCHAIN=""
 NOTARIZE_PROFILE=""
 LLAMA_SERVER_PATH=""
@@ -30,7 +31,8 @@ Usage:
 Options:
   --config <Release|Debug>       CMake build configuration (default: Release)
   --arch <arm64|x64>             Target macOS architecture (default: host architecture; supports cross-compiling arm64/x64)
-  --sign <identity>              codesign identity (default: $HOVERDICT_MACOS_SIGN_IDENTITY or "-"
+  --sign <identity>              codesign identity (default: $HOVERDICT_MACOS_SIGN_IDENTITY, or
+                                 auto-detected "HoverDict Open Source Signing" in Keychain, or "-"
                                  for ad-hoc signing; accepts a self-signed cert name/SHA-1 or
                                  "Developer ID Application: Name (TEAMID)")
   --keychain <path>              Keychain path containing the signing identity (for CI temp keychains)
@@ -58,7 +60,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --config)           CONFIG="${2:-Release}"; shift 2 ;;
         --arch)             TARGET_ARCH="${2:-}"; shift 2 ;;
-        --sign)             SIGN_IDENTITY="${2:--}"; shift 2 ;;
+        --sign)             SIGN_IDENTITY="${2:--}"; SIGN_EXPLICIT=1; shift 2 ;;
         --keychain)         SIGN_KEYCHAIN="${2:-}"; shift 2 ;;
         --notarize-profile) NOTARIZE_PROFILE="${2:-}"; shift 2 ;;
         --llama-server)           LLAMA_SERVER_PATH="${2:-}"; shift 2 ;;
@@ -313,6 +315,23 @@ if [[ -n "$ECDICT_PATH" ]]; then
     mkdir -p "$RES_DIR/dicts"
     cp "$ECDICT_PATH" "$RES_DIR/dicts/ecdict.hdict"
     echo "Bundled offline dictionary -> $RES_DIR/dicts/ecdict.hdict"
+fi
+
+if [[ "$SIGN_EXPLICIT" -eq 0 && -z "$SIGN_IDENTITY" ]]; then
+    if [[ -n "$SIGN_KEYCHAIN" ]]; then
+        AUTO_IDENT_LIST="$(security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null || true)"
+    else
+        AUTO_IDENT_LIST="$(security find-identity -p codesigning 2>/dev/null || true)"
+    fi
+    AUTO_SHA1="$(printf '%s\n' "$AUTO_IDENT_LIST" | grep -F '"HoverDict Open Source Signing"' | grep -vE 'CERT_EXPIRED|CERT_REVOKED' | awk '{print $2; exit}' || true)"
+    if [[ -n "$AUTO_SHA1" ]]; then
+        SIGN_IDENTITY="$AUTO_SHA1"
+    else
+        SIGN_IDENTITY="-"
+    fi
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then
+    SIGN_IDENTITY="-"
 fi
 
 echo "=== 3. Code Signing ($SIGN_IDENTITY) ==="

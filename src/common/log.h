@@ -3,7 +3,9 @@
 #include "common/utf8.h"
 #include "platform/platform.h"
 
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <mutex>
@@ -12,9 +14,9 @@
 
 namespace hoverdict {
 
-// Non-blocking asynchronous file logger with bounded memory queue & automatic file size cap
-// so neither the UI thread nor input hooks ever stall on disk I/O, and long-running sessions
-// never grow unbounded log files or queues.
+// Non-blocking, lazy, auto-retiring asynchronous file logger with bounded memory queue & automatic
+// file size cap so neither the UI thread nor input hooks ever stall on disk I/O, and idle sessions
+// consume 0 background writer threads.
 class Logger {
 public:
     static Logger& instance() {
@@ -23,16 +25,22 @@ public:
     }
 
     void initUtf8(const std::string& logPathUtf8) {
+        std::thread retired;
+        bool notify = false;
         {
             std::lock_guard<std::mutex> lock(mu_);
             logPathUtf8_ = logPathUtf8;
             reopenLocked(false);
-            if (!running_) {
-                running_ = true;
+            initialized_ = true;
+            if (!queue_.empty() && !writerActive_) {
+                retired = std::move(writer_);
                 writer_ = std::thread([this]() { writerLoop(); });
+                writerActive_ = true;
+                notify = true;
             }
         }
-        cv_.notify_one();
+        if (notify) cv_.notify_one();
+        if (retired.joinable()) retired.join();
     }
 
     void init(const std::wstring& logPath) {
@@ -40,17 +48,16 @@ public:
     }
 
     void shutdown() {
+        std::thread toJoin;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (!running_) {
-                closeLocked();
-                return;
-            }
-            running_ = false;
+            initialized_ = false;
+            writerActive_ = false;
+            toJoin = std::move(writer_);
         }
         cv_.notify_all();
-        if (writer_.joinable()) {
-            writer_.join();
+        if (toJoin.joinable()) {
+            toJoin.join();
         }
         std::lock_guard<std::mutex> lock(mu_);
         closeLocked();
@@ -64,9 +71,10 @@ public:
                       hour, minute, second, millis, level);
         std::string line = std::string(prefix) + msg + "\n";
 
+        std::thread retired;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (!running_) {
+            if (!initialized_) {
                 platform::debugOutput(line);
                 return;
             }
@@ -74,8 +82,27 @@ public:
                 queue_.pop_front();
             }
             queue_.push_back(std::move(line));
+            if (!writerActive_) {
+                retired = std::move(writer_);
+                writer_ = std::thread([this]() { writerLoop(); });
+                writerActive_ = true;
+            }
         }
         cv_.notify_one();
+        if (retired.joinable()) retired.join();
+    }
+
+    bool isWriterActiveForTest() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return writerActive_;
+    }
+
+    void setIdleTimeoutForTest(uint32_t ms) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            idleTimeoutMs_ = ms > 0 ? ms : 2000u;
+        }
+        cv_.notify_all();
     }
 
     ~Logger() {
@@ -113,8 +140,24 @@ private:
         while (true) {
             {
                 std::unique_lock<std::mutex> lock(mu_);
-                cv_.wait(lock, [this]() { return !running_ || !queue_.empty(); });
-                if (queue_.empty() && !running_) break;
+                if (queue_.empty()) {
+                    if (!initialized_) {
+                        writerActive_ = false;
+                        break;
+                    }
+                    const uint32_t timeoutMs = idleTimeoutMs_ > 0 ? idleTimeoutMs_ : 2000u;
+                    if (!cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                                      [this]() { return !initialized_ || !queue_.empty(); })) {
+                        if (queue_.empty() && initialized_) {
+                            writerActive_ = false;
+                            break;
+                        }
+                    }
+                    if (queue_.empty() && !initialized_) {
+                        writerActive_ = false;
+                        break;
+                    }
+                }
                 batch.swap(queue_);
             }
 
@@ -140,13 +183,15 @@ private:
         }
     }
 
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable cv_;
     std::deque<std::string> queue_;
     std::string logPathUtf8_;
     std::FILE* fp_ = nullptr;
     size_t writtenBytes_ = 0;
-    bool running_ = false;
+    uint32_t idleTimeoutMs_ = 2000;
+    bool initialized_ = false;
+    bool writerActive_ = false;
     std::thread writer_;
 };
 

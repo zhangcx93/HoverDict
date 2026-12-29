@@ -120,6 +120,7 @@ struct HotkeyMonitor::Impl {
     std::atomic<DWORD> hookThreadId{ 0 };
     std::atomic<HWND> hookHwnd{ nullptr };
     std::atomic<bool> syncHooksPending{ false };
+    std::atomic<bool> wantMouseMove{ false };
     std::atomic<bool> fullscreenGameActive{ false };
     std::atomic<HWND> cachedFgHwnd{ nullptr };
     std::atomic<bool> snipActive{ false };
@@ -291,6 +292,7 @@ struct HotkeyMonitor::Impl {
         const bool wantKb = state.isEnabled();
         PopupSnapshot snap{};
         popupStore.readLockFree(snap);
+        wantMouseMove.store(state.needsMouseMoveTracking(snap), std::memory_order_release);
         const HotkeyOps ops = makeOps();
         const bool wantMouse = state.needsMouseHook(snap, &ops);
 
@@ -325,6 +327,7 @@ struct HotkeyMonitor::Impl {
     }
 
     void uninstallHooks() {
+        wantMouseMove.store(false, std::memory_order_release);
         touchpadInput.setEnabled(hookHwnd.load(std::memory_order_acquire), false);
         if (kbHook) { UnhookWindowsHookEx(kbHook); kbHook = nullptr; }
         if (mouseHook) { UnhookWindowsHookEx(mouseHook); mouseHook = nullptr; }
@@ -523,7 +526,13 @@ struct HotkeyMonitor::Impl {
                         const bool swallow = self->state.handleKey(kev, ops);
                         PopupSnapshot snap{};
                         self->popupStore.readLockFree(snap);
-                        if (self->state.needsMouseHook(snap, &ops) != (self->mouseHook != nullptr)) {
+                        self->wantMouseMove.store(self->state.needsMouseMoveTracking(snap), std::memory_order_release);
+                        const bool wantMouse = self->state.needsMouseHook(snap, &ops);
+                        if (wantMouse && !self->mouseHook) {
+                            // Install synchronously on hookThread so modifier+mouse triggers
+                            // (e.g. Alt+LeftDrag) catch the very next click without queue race.
+                            self->mouseHook = SetWindowsHookExW(WH_MOUSE_LL, mouseProc, GetModuleHandleW(nullptr), 0);
+                        } else if (!wantMouse && self->mouseHook) {
                             self->requestSyncHooks();
                         }
                         if (swallow) return 1;
@@ -536,20 +545,17 @@ struct HotkeyMonitor::Impl {
 
     static LRESULT CALLBACK mouseProc(int code, WPARAM wParam, LPARAM lParam) {
         if (code == HC_ACTION) {
-            if (auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)) {
-                if (ms->dwExtraInfo == kReplayMouseExtraInfo) {
+            if (Impl* self = sInstance.load(std::memory_order_relaxed)) {
+                // Single-instruction standby exit for high-frequency WM_MOUSEMOVE events when no
+                // hold/drag/auto-dismiss tracking is active: zero seqlock or struct overhead.
+                if (wParam == WM_MOUSEMOVE && !self->wantMouseMove.load(std::memory_order_relaxed)) {
                     return CallNextHookEx(nullptr, code, wParam, lParam);
                 }
-                if (Impl* self = sInstance.load(std::memory_order_relaxed)) {
-                    // Ultra-fast standby path for high-frequency WM_MOUSEMOVE events when no
-                    // hold/drag/auto-dismiss tracking is active: avoids building MouseEvent/HotkeyOps.
-                    if (wParam == WM_MOUSEMOVE) {
-                        PopupSnapshot snap{};
-                        self->popupStore.readLockFree(snap);
-                        if (!self->state.needsMouseMoveTracking(snap)) {
-                            return CallNextHookEx(nullptr, code, wParam, lParam);
-                        }
-                    } else if (wParam == WM_MBUTTONDOWN) {
+                if (auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)) {
+                    if (ms->dwExtraInfo == kReplayMouseExtraInfo) {
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    if (wParam == WM_MBUTTONDOWN) {
                         // Suppress synthetic Windows middle-click injected right after a HID 3-finger tap
                         // when user mapped Windows' 3-finger tap to Middle Click.
                         const uint64_t now = GetTickCount64();
@@ -566,12 +572,12 @@ struct HotkeyMonitor::Impl {
                     if (translateWinMouseMsg(wParam, ms->pt, ms->mouseData, mev)) {
                         const HotkeyOps ops = self->makeOps();
                         const bool swallow = self->state.handleMouse(mev, ops);
-                        if (wParam != WM_MOUSEMOVE) {
-                            PopupSnapshot snap{};
-                            self->popupStore.readLockFree(snap);
-                            if (self->state.needsMouseHook(snap, &ops) != (self->mouseHook != nullptr)) {
-                                self->requestSyncHooks();
-                            }
+                        PopupSnapshot snap{};
+                        self->popupStore.readLockFree(snap);
+                        self->wantMouseMove.store(self->state.needsMouseMoveTracking(snap), std::memory_order_release);
+                        if (wParam != WM_MOUSEMOVE &&
+                            self->state.needsMouseHook(snap, &ops) != (self->mouseHook != nullptr)) {
+                            self->requestSyncHooks();
                         }
                         if (swallow) return 1;
                     }
@@ -667,6 +673,8 @@ void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const 
 void HotkeyMonitor::setSnipActive(bool active) {
     if (impl_) impl_->snipActive.store(active, std::memory_order_release);
 }
+
+void HotkeyMonitor::notifyWorkspaceChanged(int64_t /*frontPid*/, const std::string& /*bundleIdUtf8*/) {}
 
 uint64_t HotkeyMonitor::hookThreadId() const {
     return impl_ ? static_cast<uint64_t>(impl_->hookThreadId.load(std::memory_order_acquire)) : 0ULL;

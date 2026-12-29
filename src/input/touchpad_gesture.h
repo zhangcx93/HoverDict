@@ -45,6 +45,12 @@ public:
 
     void reset();
 
+    // True when an active single-packet touch gesture has already been ruled out (e.g. normal
+    // 1-finger cursor movement), allowing HID callers to skip X/Y/ID/button extraction until lift-off.
+    bool isSessionActiveAndInvalidated() const {
+        return sessionActive_ && invalidated_ && pendingExpected_ == 0;
+    }
+
     // Processes one complete logical contact frame.
     TouchpadGestureEvent processFrame(const TouchpadFrame& frame);
 

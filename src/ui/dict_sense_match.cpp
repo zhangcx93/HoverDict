@@ -29,6 +29,7 @@ std::string canonicalPosFamily(const std::string& raw) {
     if (low == "int" || low == "interj" || low == "exclamation" || low == "interjection") return "int";
     if (low == "det" || low == "art" || low == "determiner" || low == "article") return "det";
     if (low == "num" || low == "numeral" || low == "number") return "num";
+    if (low == "mw" || low == "measure word" || low == "classifier") return "mw";
     return {};
 }
 
@@ -292,50 +293,54 @@ ExtractedFeatures extractTextFeatures(const std::string& rawText, const std::str
 
     std::string stripped, unwrapped;
     buildParenVariants(rawText, stripped, unwrapped);
-    const std::string& scanStr = !unwrapped.empty() ? unwrapped : rawText;
 
-    uint32_t prevCjk = 0;
-    std::string curWord;
-    auto flushWord = [&]() {
-        if (curWord.empty()) return;
-        std::string low = toLowerUtf8(curWord, false);
-        curWord.clear();
-        if (countUtf8Codepoints(low) < 2 || isEnglishStopword(low)) return;
-        std::string st = stemLatinToken(low);
-        if (st.empty() || (!excludeHeadwordStem.empty() && st == excludeHeadwordStem)) return;
-        if (std::find(f.wordStems.begin(), f.wordStems.end(), st) == f.wordStems.end()) {
-            f.wordStems.push_back(std::move(st));
+    auto scanFeaturesFrom = [&](const std::string& scanStr) {
+        uint32_t prevCjk = 0;
+        std::string curWord;
+        auto flushWord = [&]() {
+            if (curWord.empty()) return;
+            std::string low = toLowerUtf8(curWord, false);
+            curWord.clear();
+            if (countUtf8Codepoints(low) < 2 || isEnglishStopword(low)) return;
+            std::string st = stemLatinToken(low);
+            if (st.empty() || (!excludeHeadwordStem.empty() && st == excludeHeadwordStem)) return;
+            if (std::find(f.wordStems.begin(), f.wordStems.end(), st) == f.wordStems.end()) {
+                f.wordStems.push_back(std::move(st));
+            }
+        };
+
+        for (size_t pos = 0; pos < scanStr.size(); ) {
+            size_t b0 = pos;
+            uint32_t cp = decodeUtf8Codepoint(scanStr, pos);
+            if (isCjkIdeographCp(cp)) {
+                flushWord();
+                if (isCjkStopCharCp(cp)) {
+                    prevCjk = 0;
+                    continue;
+                }
+                if (std::find(f.cjkChars.begin(), f.cjkChars.end(), cp) == f.cjkChars.end()) {
+                    f.cjkChars.push_back(cp);
+                }
+                if (prevCjk != 0) {
+                    uint64_t bg = (static_cast<uint64_t>(prevCjk) << 32) | static_cast<uint64_t>(cp);
+                    if (std::find(f.cjkBigrams.begin(), f.cjkBigrams.end(), bg) == f.cjkBigrams.end()) {
+                        f.cjkBigrams.push_back(bg);
+                    }
+                }
+                prevCjk = cp;
+            } else if (isUnicodeLetterCp(cp) && !isKanaCp(cp)) {
+                prevCjk = 0;
+                curWord.append(scanStr, b0, pos - b0);
+            } else {
+                flushWord();
+                prevCjk = 0;
+            }
         }
+        flushWord();
     };
 
-    for (size_t pos = 0; pos < scanStr.size(); ) {
-        size_t b0 = pos;
-        uint32_t cp = decodeUtf8Codepoint(scanStr, pos);
-        if (isCjkIdeographCp(cp)) {
-            flushWord();
-            if (isCjkStopCharCp(cp)) {
-                prevCjk = 0;
-                continue;
-            }
-            if (std::find(f.cjkChars.begin(), f.cjkChars.end(), cp) == f.cjkChars.end()) {
-                f.cjkChars.push_back(cp);
-            }
-            if (prevCjk != 0) {
-                uint64_t bg = (static_cast<uint64_t>(prevCjk) << 32) | static_cast<uint64_t>(cp);
-                if (std::find(f.cjkBigrams.begin(), f.cjkBigrams.end(), bg) == f.cjkBigrams.end()) {
-                    f.cjkBigrams.push_back(bg);
-                }
-            }
-            prevCjk = cp;
-        } else if (isUnicodeLetterCp(cp) && !isKanaCp(cp)) {
-            prevCjk = 0;
-            curWord.append(scanStr, b0, pos - b0);
-        } else {
-            flushWord();
-            prevCjk = 0;
-        }
-    }
-    flushWord();
+    if (!unwrapped.empty()) scanFeaturesFrom(unwrapped);
+    if (rawText != unwrapped) scanFeaturesFrom(rawText);
     return f;
 }
 
@@ -406,6 +411,32 @@ double scoreFeatureOverlap(const ExtractedFeatures& query,
     return score * weight;
 }
 
+void mergeFeaturesInto(ExtractedFeatures& dst, const ExtractedFeatures& src) {
+    for (const auto& cl : src.clauses) {
+        if (std::find(dst.clauses.begin(), dst.clauses.end(), cl) == dst.clauses.end()) dst.clauses.push_back(cl);
+    }
+    for (uint32_t cp : src.cjkChars) {
+        if (std::find(dst.cjkChars.begin(), dst.cjkChars.end(), cp) == dst.cjkChars.end()) dst.cjkChars.push_back(cp);
+    }
+    for (uint64_t bg : src.cjkBigrams) {
+        if (std::find(dst.cjkBigrams.begin(), dst.cjkBigrams.end(), bg) == dst.cjkBigrams.end()) dst.cjkBigrams.push_back(bg);
+    }
+    for (const auto& st : src.wordStems) {
+        if (std::find(dst.wordStems.begin(), dst.wordStems.end(), st) == dst.wordStems.end()) dst.wordStems.push_back(st);
+    }
+}
+
+ExtractedFeatures extractSentenceContextFeatures(const HighlightedText& sentence, const std::string& hwStem) {
+    if (sentence.text.empty()) return {};
+    std::string masked = sentence.text;
+    for (const auto& sp : sentence.highlights) {
+        if (sp.start + sp.length <= masked.size()) {
+            std::fill(masked.begin() + sp.start, masked.begin() + sp.start + sp.length, ' ');
+        }
+    }
+    return extractTextFeatures(masked, hwStem);
+}
+
 } // namespace
 
 void applyAiSenseMatchesToCardModel(DictCardModel& model,
@@ -452,22 +483,34 @@ void applyAiSenseMatchesToCardModel(DictCardModel& model,
 
     const std::string effectivePosFam = !aiPosFam.empty() ? aiPosFam : decPosFam;
     const std::string sentencePosCue = effectivePosFam.empty() ? inferSentencePosCue(ai.sentence) : std::string{};
+    const ExtractedFeatures sentCtxFeat = extractSentenceContextFeatures(ai.sentence, hwStem);
 
     const auto srcBlocks = normalizeDictSourceBlocks(entry);
 
-    for (auto& vb : model.blocks) {
+    struct CandDef {
+        size_t fullIdx = 0;
+        size_t reelIdx = 0;
+        std::string posFam;
+        std::string subPos;
+        ExtractedFeatures headFeat;
+        ExtractedFeatures tailFeat;
+        ExtractedFeatures childFeat;
+    };
+    struct PreparedBlock {
+        size_t modelBlockIdx = 0;
+        std::vector<CandDef> cands;
+        int winnerIdx = -1;
+    };
+    std::vector<PreparedBlock> prepared;
+    prepared.reserve(model.blocks.size());
+
+    for (size_t mbi = 0; mbi < model.blocks.size(); ++mbi) {
+        const auto& vb = model.blocks[mbi];
         if (vb.blockIndex >= srcBlocks.size()) continue;
         const auto fullLines = buildFullLinesForDictBlock(srcBlocks[vb.blockIndex], vb.altHeadword);
 
-        struct CandDef {
-            size_t fullIdx = 0;
-            size_t reelIdx = 0;
-            std::string posFam;
-            std::string subPos;
-            ExtractedFeatures headFeat;
-            ExtractedFeatures tailFeat;
-        };
-        std::vector<CandDef> cands;
+        PreparedBlock pb;
+        pb.modelBlockIdx = mbi;
         std::string activePosFam;
         std::string activeSubPos;
         size_t curReelIdx = 0;
@@ -478,6 +521,14 @@ void applyAiSenseMatchesToCardModel(DictCardModel& model,
             if (!ln.pos.empty()) {
                 activePosFam = canonicalPosFamily(ln.pos);
                 activeSubPos = canonicalSubPos(ln.pos);
+            }
+            if (ln.kind == DictLineKind::Example || ln.kind == DictLineKind::SubSense) {
+                if (!pb.cands.empty()) {
+                    std::string exJoined = ln.text;
+                    if (!ln.secondaryText.empty()) exJoined += " ; " + ln.secondaryText;
+                    mergeFeaturesInto(pb.cands.back().childFeat, extractTextFeatures(exJoined, hwStem));
+                }
+                continue;
             }
             if (ln.kind != DictLineKind::Definition) continue;
 
@@ -507,43 +558,68 @@ void applyAiSenseMatchesToCardModel(DictCardModel& model,
                 }
             }
             cd.headFeat = extractTextFeatures(headPart, hwStem);
-            if (!tailPart.empty()) cd.tailFeat = extractTextFeatures(tailPart, hwStem);
-            cands.push_back(std::move(cd));
+            // Also extract raw parenthetical English cues (e.g. "(on tape, video, CD)", "(of river, lake)")
+            // into tailFeat so bilingual Oxford EN-ZH entries bridge cleanly to monolingual English dictionaries.
+            mergeFeaturesInto(cd.tailFeat, extractTextFeatures(ln.text, hwStem));
+            if (!tailPart.empty()) mergeFeaturesInto(cd.tailFeat, extractTextFeatures(tailPart, hwStem));
+            pb.cands.push_back(std::move(cd));
         }
 
-        // Only disambiguate blocks with >= 2 primary definitions (single-sense words need no scroll/highlight noise)
-        if (cands.size() < 2) continue;
+        if (pb.cands.size() >= 2) {
+            prepared.push_back(std::move(pb));
+        }
+    }
 
+    auto computePosAdj = [&](const CandDef& cd) -> double {
+        double posAdj = 0.0;
+        if (!effectivePosFam.empty() && !cd.posFam.empty()) {
+            if (cd.posFam == effectivePosFam) {
+                posAdj += 2.1;
+                if (!aiSubPos.empty() && !cd.subPos.empty() && cd.subPos == aiSubPos) posAdj += 0.45;
+            } else {
+                posAdj -= 1.75;
+            }
+        } else if (!sentencePosCue.empty() && !cd.posFam.empty()) {
+            if (cd.posFam == sentencePosCue || (sentencePosCue == "n" && cd.posFam == "adj")) {
+                posAdj += 0.65;
+            }
+        }
+        return posAdj;
+    };
+
+    // Pass 1: Direct AI lexical match + harvest cross-dictionary semantic bridge features
+    ExtractedFeatures bridgedFeat;
+    bool hasBridge = false;
+
+    for (const auto& blk : srcBlocks) {
+        for (const auto& s : blk.senses) {
+            if (s.zh.empty() || s.en.empty()) continue;
+            if (!effectivePosFam.empty() && !s.pos.empty() && canonicalPosFamily(s.pos) != effectivePosFam) continue;
+            ExtractedFeatures zhF = extractTextFeatures(s.zh, hwStem);
+            if (scoreFeatureOverlap(ctxFeat, zhF, 1.0) >= 2.2 || scoreFeatureOverlap(trFeat, zhF, 1.0) >= 2.2) {
+                mergeFeaturesInto(bridgedFeat, extractTextFeatures(s.en, hwStem));
+                hasBridge = true;
+            }
+        }
+    }
+
+    for (auto& pb : prepared) {
         int bestIdx = -1;
         double bestScore = -1e9;
         double bestLexical = 0.0;
-        for (size_t ci = 0; ci < cands.size(); ++ci) {
-            const auto& cd = cands[ci];
+        for (size_t ci = 0; ci < pb.cands.size(); ++ci) {
+            const auto& cd = pb.cands[ci];
             double lexical = 0.0;
-            lexical += std::max(scoreFeatureOverlap(ctxFeat, cd.headFeat, 1.0),
-                                scoreFeatureOverlap(ctxFeat, cd.tailFeat, 0.82));
-            lexical += std::max(scoreFeatureOverlap(trFeat, cd.headFeat, 0.55),
-                                scoreFeatureOverlap(trFeat, cd.tailFeat, 0.45));
-            lexical += std::max(scoreFeatureOverlap(decFeat, cd.headFeat, 1.25),
-                                scoreFeatureOverlap(decFeat, cd.tailFeat, 1.0));
-
-            double posAdj = 0.0;
-            if (!effectivePosFam.empty() && !cd.posFam.empty()) {
-                if (cd.posFam == effectivePosFam) {
-                    posAdj += 2.1;
-                    if (!aiSubPos.empty() && !cd.subPos.empty() && cd.subPos == aiSubPos) {
-                        posAdj += 0.45;
-                    }
-                } else {
-                    posAdj -= 1.75;
-                }
-            } else if (!sentencePosCue.empty() && !cd.posFam.empty()) {
-                if (cd.posFam == sentencePosCue || (sentencePosCue == "n" && cd.posFam == "adj")) {
-                    posAdj += 0.65;
-                }
-            }
-
-            const double total = lexical + posAdj;
+            lexical += std::max({ scoreFeatureOverlap(ctxFeat, cd.headFeat, 1.0),
+                                  scoreFeatureOverlap(ctxFeat, cd.tailFeat, 0.82),
+                                  scoreFeatureOverlap(ctxFeat, cd.childFeat, 0.45) });
+            lexical += std::max({ scoreFeatureOverlap(trFeat, cd.headFeat, 0.55),
+                                  scoreFeatureOverlap(trFeat, cd.tailFeat, 0.45),
+                                  scoreFeatureOverlap(trFeat, cd.childFeat, 0.30) });
+            lexical += std::max({ scoreFeatureOverlap(decFeat, cd.headFeat, 1.25),
+                                  scoreFeatureOverlap(decFeat, cd.tailFeat, 1.0),
+                                  scoreFeatureOverlap(decFeat, cd.childFeat, 0.50) });
+            const double total = lexical + computePosAdj(cd);
             if (total > bestScore) {
                 bestScore = total;
                 bestLexical = lexical;
@@ -551,21 +627,63 @@ void applyAiSenseMatchesToCardModel(DictCardModel& model,
             }
         }
 
-        // Require genuine content-word lexical overlap (`bestLexical >= 1.35`) so POS agreement alone never
-        // falsely highlights an unrelated sense when the contextual meaning is outside the dictionary's senses.
         bool uniqueDecisionPosMatch = false;
         if (ai.matchedSenseIdx >= 0 && bestIdx >= 0 && !effectivePosFam.empty() &&
-            cands[static_cast<size_t>(bestIdx)].posFam == effectivePosFam) {
+            pb.cands[static_cast<size_t>(bestIdx)].posFam == effectivePosFam) {
             int samePosCount = 0;
-            for (const auto& cd : cands) {
+            for (const auto& cd : pb.cands) {
                 if (cd.posFam == effectivePosFam) ++samePosCount;
             }
             uniqueDecisionPosMatch = (samePosCount == 1);
         }
 
-        if (bestIdx < 0 || ((bestLexical < 1.35 || bestScore < 2.2) && !uniqueDecisionPosMatch)) continue;
+        if (bestIdx >= 0 && ((bestLexical >= 1.35 && bestScore >= 2.2) || uniqueDecisionPosMatch)) {
+            pb.winnerIdx = bestIdx;
+            const auto& win = pb.cands[static_cast<size_t>(bestIdx)];
+            mergeFeaturesInto(bridgedFeat, win.headFeat);
+            mergeFeaturesInto(bridgedFeat, win.tailFeat);
+            mergeFeaturesInto(bridgedFeat, win.childFeat);
+            hasBridge = true;
+        }
+    }
 
-        const auto& winner = cands[static_cast<size_t>(bestIdx)];
+    // Pass 2: Cross-lingual / monolingual dictionary blocks (e.g. Oxford Dictionary of English, NOAD, Thesaurus
+    // when AI targetLanguage is Chinese/Japanese/Turkish/etc.) — resolve via bridged sibling features + sentence cues.
+    if (hasBridge || !sentCtxFeat.wordStems.empty() || !sentCtxFeat.cjkChars.empty()) {
+        for (auto& pb : prepared) {
+            if (pb.winnerIdx >= 0) continue;
+            int bestIdx = -1;
+            double bestScore = -1e9;
+            double bestLexical = 0.0;
+            for (size_t ci = 0; ci < pb.cands.size(); ++ci) {
+                const auto& cd = pb.cands[ci];
+                double lexical = 0.0;
+                if (hasBridge) {
+                    lexical += std::max({ scoreFeatureOverlap(bridgedFeat, cd.headFeat, 0.92),
+                                          scoreFeatureOverlap(bridgedFeat, cd.tailFeat, 0.78),
+                                          scoreFeatureOverlap(bridgedFeat, cd.childFeat, 0.48) });
+                }
+                lexical += std::max({ scoreFeatureOverlap(sentCtxFeat, cd.headFeat, 0.68),
+                                      scoreFeatureOverlap(sentCtxFeat, cd.tailFeat, 0.58),
+                                      scoreFeatureOverlap(sentCtxFeat, cd.childFeat, 0.52) });
+                const double total = lexical + computePosAdj(cd);
+                if (total > bestScore) {
+                    bestScore = total;
+                    bestLexical = lexical;
+                    bestIdx = static_cast<int>(ci);
+                }
+            }
+            if (bestIdx >= 0 && bestLexical >= 1.25 && bestScore >= 2.1) {
+                pb.winnerIdx = bestIdx;
+            }
+        }
+    }
+
+    // Apply resolved sense matches to each block's collapsed reel & active line index
+    for (const auto& pb : prepared) {
+        if (pb.winnerIdx < 0) continue;
+        auto& vb = model.blocks[pb.modelBlockIdx];
+        const auto& winner = pb.cands[static_cast<size_t>(pb.winnerIdx)];
         if (vb.expanded || !vb.canExpand) {
             if (winner.fullIdx < vb.lines.size()) {
                 vb.matchedLineIdx = static_cast<int>(winner.fullIdx);

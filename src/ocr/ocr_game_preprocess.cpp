@@ -12,13 +12,19 @@ bool tryBuildOutlinedSubtitleStrip(const CapturedImage& img, CapturedImage& outS
     outStrip = CapturedImage{};
     if (!img.valid()) return false;
 
-    const float dpiScale = std::max(1.0f, (static_cast<float>(img.dpi) / 96.0f) * std::max(1.0f, img.pixelScale));
+    const float pxScale = std::max(1.0f, img.pixelScale);
+    const float dpiScale = std::max(1.0f, (static_cast<float>(img.dpi) / 96.0f) * pxScale);
     const int halfW = static_cast<int>(std::round(360.0f * dpiScale));
     const int halfH = static_cast<int>(std::round(56.0f * dpiScale));
-    const int localCx = img.cursorX - img.screenX;
-    const int localCy = img.cursorY - img.screenY;
+    const int localCx = static_cast<int>(std::lround(static_cast<double>(img.cursorX - img.screenX) * pxScale));
+    const int localCy = static_cast<int>(std::lround(static_cast<double>(img.cursorY - img.screenY) * pxScale));
 
-    const RectI strip = clampAndRebalanceRect(localCx, localCy, halfW, halfH, { 0, 0, img.width, img.height });
+    RectI strip = clampAndRebalanceRect(localCx, localCy, halfW, halfH, { 0, 0, img.width, img.height });
+    const int pxStep = static_cast<int>(std::lround(pxScale));
+    if (pxStep > 1) {
+        strip.left -= (strip.left % pxStep);
+        strip.top -= (strip.top % pxStep);
+    }
     const int w = strip.width();
     const int h = strip.height();
     if (w < 24 || h < 12) return false;
@@ -317,8 +323,8 @@ bool tryBuildOutlinedSubtitleStrip(const CapturedImage& img, CapturedImage& outS
     outStrip = img.cloneMetadata();
     outStrip.width = w;
     outStrip.height = h;
-    outStrip.screenX = img.screenX + strip.left;
-    outStrip.screenY = img.screenY + strip.top;
+    outStrip.screenX = img.screenX + static_cast<int>(std::lround(static_cast<double>(strip.left) / pxScale));
+    outStrip.screenY = img.screenY + static_cast<int>(std::lround(static_cast<double>(strip.top) / pxScale));
     outStrip.bgra.assign(n * 4u, 255u);
 
     for (int y = 0; y < h; ++y) {

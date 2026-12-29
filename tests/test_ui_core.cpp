@@ -3,6 +3,7 @@
 #include "capture/screen_capture.h"
 #include "common/i18n.h"
 #include "common/types.h"
+#include "dict/system_dict.h"
 #include "platform/platform.h"
 #include "ui/dict_sense_match.h"
 #include "ui/dict_view_model.h"
@@ -84,6 +85,85 @@ void testThemeTypographyAndLayoutInvariants() {
     EXPECT_TRUE(darkPal.canvasBg.r < 0.2f && lightPal.canvasBg.r > 0.9f);
     EXPECT_TRUE(darkPal.textPrimary.r > 0.9f && lightPal.textPrimary.r < 0.2f);
     EXPECT_TRUE(ui::resolveDarkTheme("dark") && !ui::resolveDarkTheme("light"));
+
+    // 1b. Translucent floating popup WCAG contrast & zero-opaque-subcomponent invariants
+    //     across (Light, Dark) x (Normal, HighContrast) x (Translucent, ReduceTransparency)
+    //     over BOTH pure #000000 black and pure #FFFFFF white desktop backgrounds.
+    auto srgbToLin = [](float c) -> float {
+        const float x = std::clamp(c, 0.0f, 1.0f);
+        return (x <= 0.04045f) ? (x / 12.92f) : std::pow((x + 0.055f) / 1.055f, 2.4f);
+    };
+    auto relLum = [&](const ui::RgbaColor& c) -> float {
+        return 0.2126f * srgbToLin(c.r) + 0.7152f * srgbToLin(c.g) + 0.0722f * srgbToLin(c.b);
+    };
+    auto wcagContrast = [&](const ui::RgbaColor& a, const ui::RgbaColor& b) -> float {
+        const float la = relLum(a), lb = relLum(b);
+        return (std::max(la, lb) + 0.05f) / (std::min(la, lb) + 0.05f);
+    };
+    auto alphaOver = [](const ui::RgbaColor& dst, const ui::RgbaColor& src) -> ui::RgbaColor {
+        const float a = std::clamp(src.a, 0.0f, 1.0f);
+        return { dst.r * (1.0f - a) + src.r * a,
+                 dst.g * (1.0f - a) + src.g * a,
+                 dst.b * (1.0f - a) + src.b * a, 1.0f };
+    };
+    auto simCoreUiMenuBackdrop = [&](const ui::RgbaColor& bg, bool dark, bool reduceTrans) -> ui::RgbaColor {
+        if (reduceTrans) {
+            return dark ? ui::RgbaColor{ 0.145f, 0.145f, 0.145f, 1.0f }
+                        : ui::RgbaColor{ 0.955f, 0.955f, 0.955f, 1.0f };
+        }
+        if (!dark) {
+            const auto filled = alphaOver(bg, { 0.965f, 0.965f, 0.965f, 0.72f });
+            return { std::min(filled.r, 0.930f), std::min(filled.g, 0.930f), std::min(filled.b, 0.930f), 1.0f };
+        }
+        const auto filled = alphaOver(bg, { 0.157f, 0.157f, 0.157f, 0.70f });
+        return { std::max(filled.r, 0.125f), std::max(filled.g, 0.125f), std::max(filled.b, 0.125f), 1.0f };
+    };
+
+    const ui::RgbaColor kBgs[2] = { { 0.0f, 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f, 1.0f, 1.0f } };
+    const char* kPosSamples[4] = { "n.", "v.", "adj.", "adv." };
+    for (int darkIdx = 0; darkIdx < 2; ++darkIdx) {
+        const bool dark = (darkIdx == 1);
+        for (int hcIdx = 0; hcIdx < 2; ++hcIdx) {
+            const bool hc = (hcIdx == 1);
+            const auto popPal = ui::getTranslucentPopupPalette(dark, hc);
+
+            // Every interior pill/chip/highlight/hover/inset/divider must stay translucent (never alpha == 1.0 opaque patch!)
+            const ui::RgbaColor interiorFills[] = {
+                popPal.controlBg, popPal.controlHover, popPal.accentSoft, popPal.accentBorder,
+                popPal.divider, popPal.insetBg, popPal.insetBorder, popPal.tagBg, popPal.tagBorder,
+                popPal.lemmaBg, popPal.lemmaBorder, popPal.hlBg, popPal.hlHoverBg, popPal.senseMatchBg
+            };
+            for (const auto& f : interiorFills) {
+                EXPECT_TRUE(f.a > 0.0f && f.a <= 0.60f);
+            }
+
+            for (int rtIdx = 0; rtIdx < 2; ++rtIdx) {
+                const bool rt = (rtIdx == 1);
+                const auto spec = ui::getPopupBackdropSpec(dark, hc, rt);
+                EXPECT_TRUE(rt ? (spec.surfaceVeil.a >= 0.99f) : (spec.surfaceVeil.a >= 0.45f && spec.surfaceVeil.a <= 0.75f));
+                EXPECT_TRUE(spec.outerRim.a >= 0.12f && spec.innerRim.a >= 0.18f);
+
+                for (const auto& bg : kBgs) {
+                    const auto mat = simCoreUiMenuBackdrop(bg, dark, rt);
+                    const auto surf = alphaOver(mat, spec.surfaceVeil);
+                    const auto insetSurf = alphaOver(surf, popPal.insetBg);
+                    EXPECT_TRUE(wcagContrast(popPal.textPrimary, surf) >= 9.0f);
+                    EXPECT_TRUE(wcagContrast(popPal.textSecondary, surf) >= 6.5f);
+                    EXPECT_TRUE(wcagContrast(popPal.textMuted, surf) >= 4.5f);
+                    EXPECT_TRUE(wcagContrast(popPal.accentText, surf) >= 4.5f);
+                    EXPECT_TRUE(wcagContrast(popPal.lemmaText, alphaOver(surf, popPal.lemmaBg)) >= 4.5f);
+                    EXPECT_TRUE(wcagContrast(popPal.textPrimary, insetSurf) >= 7.5f);
+                    EXPECT_TRUE(wcagContrast(popPal.textSecondary, insetSurf) >= 5.5f);
+
+                    for (const char* pos : kPosSamples) {
+                        const auto pb = ui::translucentPopupPosBadgeColors(pos, dark, hc);
+                        EXPECT_TRUE(pb.bg.a > 0.0f && pb.bg.a <= 0.30f && pb.border.a > 0.0f && pb.border.a <= 0.50f);
+                        EXPECT_TRUE(wcagContrast(pb.fg, alphaOver(surf, pb.bg)) >= 4.5f);
+                    }
+                }
+            }
+        }
+    }
 
     // 2. Typography role specs & weight-invariant layout metrics
     for (size_t i = 0; i < ui::kTextRoleCount; ++i) {
@@ -355,6 +435,64 @@ void testContextSenseMatchAndReelInvariants() {
     ui::applyAiSenseMatchesToCardModel(leftModel, leftEntry, aiRemaining, "Simplified Chinese");
     EXPECT_EQ(leftModel.blocks[0].matchedLineIdx, -1);
     EXPECT_EQ(leftModel.blocks[0].matchedReelIdx, -1);
+
+    // 6. Cross-dictionary sense matching across bilingual + monolingual macOS dictionaries & Chinese POS tags
+    DictEntry oxEnZhRec, odeRec, noadRec;
+    EXPECT_TRUE(parseMacSystemDictDefinition(
+        "record",
+        "record A. noun | AmE \xCB\x88r\xC9\x9Bk\xC9\x99rd | "
+        "\xE2\x91\xA0 (of facts) \xE8\xAE\xB0\xE5\xBD\x95 "
+        "\xE2\x91\xA1 (disc) \xE5\x94\xB1\xE7\x89\x87 "
+        "\xE2\x91\xA2 (in sports) \xE6\x9C\x80\xE9\xAB\x98\xE7\xBA\xAA\xE5\xBD\x95 "
+        "B. transitive verb | AmE r\xC9\x99\xCB\x88k\xC9\x94rd | "
+        "\xE2\x91\xA0 (keep account of) \xE8\xAE\xB0\xE5\xBD\x95 "
+        "\xE2\x91\xA1 (on tape, video, CD) \xE5\xBD\x95\xE5\x88\xB6 \xE2\x80\xB9music, sound, album, performance\xE2\x80\xBA",
+        "us", oxEnZhRec, "\xE7\x89\x9B\xE6\xB4\xA5\xE8\x8B\xB1\xE6\xB1\x89\xE6\xB1\x89\xE8\x8B\xB1\xE8\xAF\x8D\xE5\x85\xB8"));
+    EXPECT_TRUE(parseMacSystemDictDefinition(
+        "record",
+        "record noun | \xCB\x88r\xC9\x9Bk\xC9\x94\xCB\x90""d | 1 a piece of evidence about the past. "
+        "2 the best performance of its kind: he held the world record. "
+        "verb [with object] | r\xC9\xAA\xCB\x88k\xC9\x94\xCB\x90""d | 1 set down in writing for later reference. "
+        "2 convert (sound or a performance) into a permanent form for reproduction: recording a live album.",
+        "uk", odeRec, "Oxford Dictionary of English"));
+    EXPECT_TRUE(parseMacSystemDictDefinition(
+        "record",
+        "record rec\xC2\xB7ordnoun | \xCB\x88rek\xC9\x99rd | 1 an account kept in writing. "
+        "2 the best performance in sports: world record. "
+        "verb [with object] | r\xC9\x99\xCB\x88k\xC3\xB4rd | 1 set down in writing officially. "
+        "2 convert (sound or music performance) into permanent form for later reproduction.",
+        "us", noadRec, "New Oxford American Dictionary"));
+
+    DictEntry multiSys = oxEnZhRec;
+    multiSys.dictBlocks.push_back(odeRec.dictBlocks[0]);
+    multiSys.dictBlocks.push_back(noadRec.dictBlocks[0]);
+
+    auto multiCollapsed = ui::buildDictCardModel(multiSys, "Simplified Chinese", UiLang::ZhHans, {}, ui::DictCollapsePolicy::CompactPopup);
+    EXPECT_EQ(multiCollapsed.blocks.size(), static_cast<size_t>(3));
+    ui::applyAiSenseMatchesToCardModel(multiCollapsed, multiSys, aiVerb, "Simplified Chinese");
+    EXPECT_EQ(multiCollapsed.blocks[0].matchedReelIdx, 4); // 牛津英汉汉英词典: vt. ② 录制
+    EXPECT_EQ(multiCollapsed.blocks[1].matchedReelIdx, 3); // Oxford Dictionary of English: v. 2 convert (sound...)
+    EXPECT_EQ(multiCollapsed.blocks[2].matchedReelIdx, 3); // New Oxford American Dictionary: v. 2 convert (sound...)
+
+    // 7. Chinese monolingual system dictionary ("现代汉语规范词典") inline POS tags ("①动 ... ②名 ...")
+    DictEntry zhMono;
+    EXPECT_TRUE(parseMacSystemDictDefinition(
+        "\xE8\xAE\xB0\xE5\xBD\x95",
+        "\xE8\xAE\xB0\xE5\xBD\x95 j\xC3\xAC""l\xC3\xB9 "
+        "\xE2\x91\xA0\xE5\x8A\xA8 \xE6\x8A\x8A\xE5\x90\xAC\xE5\x88\xB0\xE7\x9A\x84\xE8\xAF\x9D\xE7\x94\xA8\xE6\x96\x87\xE5\xAD\x97\xE8\xAE\xB0\xE4\xB8\x8B\xE6\x9D\xA5 "
+        "\xE2\x91\xA1\xE5\x90\x8D \xE8\xAE\xB0\xE5\xBD\x95\xE4\xB8\x8B\xE6\x9D\xA5\xE7\x9A\x84\xE6\x96\x87\xE5\xAD\x97\xE6\x9D\x90\xE6\x96\x99 "
+        "\xE2\x91\xA2\xE5\x90\x8D \xE5\x81\x9A\xE8\xAE\xB0\xE5\xBD\x95\xE7\x9A\x84\xE4\xBA\xBA",
+        "us", zhMono, "\xE7\x8E\xB0\xE4\xBB\xA3\xE6\xB1\x89\xE8\xAF\xAD\xE8\xA7\x84\xE8\x8C\x83\xE8\xAF\x8D\xE5\x85\xB8"));
+    auto zhMonoModel = ui::buildDictCardModel(zhMono, "English", UiLang::ZhHans, { true }, ui::DictCollapsePolicy::CompactPopup);
+    EXPECT_EQ(zhMonoModel.blocks[0].lines.size(), static_cast<size_t>(3));
+    EXPECT_EQ(zhMonoModel.blocks[0].lines[0].pos, std::string("v."));
+    EXPECT_EQ(zhMonoModel.blocks[0].lines[1].pos, std::string("n."));
+    AiExplainResult aiNoteTaker;
+    aiNoteTaker.ok = true;
+    aiNoteTaker.word = "\xE8\xAE\xB0\xE5\xBD\x95";
+    aiNoteTaker.contextMeaning = "n. \xE5\x81\x9A\xE8\xAE\xB0\xE5\xBD\x95\xE7\x9A\x84\xE4\xBA\xBA";
+    ui::applyAiSenseMatchesToCardModel(zhMonoModel, zhMono, aiNoteTaker, "Simplified Chinese");
+    EXPECT_EQ(zhMonoModel.blocks[0].matchedLineIdx, 2);
 }
 
 void testWordHighlightCoreAndContentLoss() {

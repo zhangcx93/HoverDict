@@ -92,6 +92,11 @@ void ScreenCapture::releaseIdleDuplicator(uint64_t idleMs) {
     }
 }
 
+bool ScreenCapture::hasActiveDuplicator() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return duplication_ != nullptr;
+}
+
 void ScreenCapture::releaseDuplicator(bool resetDevice) {
     duplication_.Reset();
     cachedFrame_.Reset();

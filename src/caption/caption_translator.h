@@ -17,6 +17,26 @@
 
 namespace hoverdict {
 
+// Joins retired worker threads outside `mu` while guarding against self-join if invoked from a retiring thread.
+inline void reapRetiredCaptionThreads(std::mutex& mu, std::vector<std::thread>& retired) {
+    std::vector<std::thread> toJoin;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (retired.empty()) return;
+        toJoin.swap(retired);
+    }
+    const auto selfId = std::this_thread::get_id();
+    for (auto& t : toJoin) {
+        if (!t.joinable()) continue;
+        if (t.get_id() == selfId) {
+            std::lock_guard<std::mutex> lk(mu);
+            retired.push_back(std::move(t));
+        } else {
+            t.join();
+        }
+    }
+}
+
 // Returns true when `text` is ALREADY purely in the user's `targetLanguage` (plain-text/MT fallback routes only).
 bool captionTextAlreadyPureTargetLang(const std::string& text, const std::string& targetLang);
 
@@ -144,8 +164,19 @@ public:
     // Cancels all queued and in-flight jobs for a single segment (optionally bounded by `maxRev`).
     void cancelSegment(uint64_t sessionGen, uint64_t segId, bool markFinal, uint64_t maxRev = 0);
 
-    // Cancels all in-flight and pending jobs immediately (non-blocking) for a new session or display-mode switch.
+    // Cancels all in-flight and pending jobs immediately (non-blocking) for an active session reset.
     void resetSession(uint64_t newSessionGen);
+
+    // Stops the session (`sessionActive_ = false`), cancels queue/inFlight_, and retires idle workers immediately (0ms).
+    void stopSession(uint64_t newSessionGen);
+
+    void shutdownBlocking();
+    void reapRetiredThreads();
+    size_t liveWorkerCount() const;
+    bool hasUnreapedWorkers() const;
+    void setIdleTimeoutMsForTests(uint32_t ms);
+    void setForceCloudConcurrencyForTests(bool force);
+    void setOnWorkerRetired(std::function<void()> fn);
 
     // Seeds a freshly opened live tail segment's cache after `onCommittedSplit` advances the turn cursor.
     // Pass `fromHeldMultiLine = true` when seeding a held single-row preview so a subsequent `FINAL`
@@ -199,10 +230,18 @@ private:
         uint64_t revision = 0;
     };
 
+    struct WorkerNode {
+        std::thread thread;
+    };
+
     void resetQueueAndCachesLocked();
-    void ensureWorkersStartedLocked();
-    void workerMain();
-    bool popNextJob(QueuedEntry& outEntry,
+    int findBestRunnablePendingLocked() const;
+    size_t countRunnablePendingLocked() const;
+    void scaleWorkersLocked();
+    void workerMain(WorkerNode* selfNode);
+    bool popNextJob(WorkerNode* selfNode,
+                    bool& inOutWasBusy,
+                    QueuedEntry& outEntry,
                     std::shared_ptr<std::atomic<bool>>& outCancel,
                     std::shared_ptr<std::atomic<bool>>& outPromotedFinal);
     std::string resolveEffectiveModelLocked(const std::string& endpoint,
@@ -211,13 +250,17 @@ private:
     mutable std::mutex mu_;
     std::mutex cbEmitMu_; // Lock order: cbEmitMu_ -> stateMu_ -> mu_ (serializes monotonic callbacks)
     std::condition_variable cv_;
+    std::condition_variable retiredCv_;
 
     AppConfig cfgSnap_;
     CaptionTranslateCallbacks cbs_;
     uint64_t activeSessionGen_ = 0;
     uint64_t poolEpoch_ = 1;
     uint64_t nextJobRev_ = 0; // Strictly process-monotonic across all segments, sessions, and map prunings
+    bool sessionActive_ = false;
     bool exit_ = false;
+    uint32_t idleTimeoutMs_ = 12000;
+    bool forceCloudConcurrencyForTests_ = false;
 
     std::deque<QueuedEntry> pending_;
     std::unordered_map<uint64_t, uint64_t> latestRevBySeg_;
@@ -229,8 +272,12 @@ private:
     std::unordered_map<std::string, std::string> activeModelFallback_;
     std::vector<InFlightSlot> inFlight_;
     size_t activeLocalCount_ = 0;
+    size_t liveWorkers_ = 0;
+    size_t busyWorkers_ = 0;
 
-    std::vector<std::thread> workers_;
+    std::vector<std::unique_ptr<WorkerNode>> workers_;
+    std::vector<std::thread> retiredWorkers_;
+    std::function<void()> onWorkerRetired_;
 };
 
 } // namespace hoverdict

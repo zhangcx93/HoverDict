@@ -165,27 +165,33 @@ void TtsEngine::start(StateCallback onStateChanged) {
     stop();
     std::lock_guard<std::mutex> lock(mu_);
     onState_ = std::move(onStateChanged);
+    processedGen_ = pendingGen_;
+    unloadLocalRequested_ = false;
+    idleUnloadCheckNowMs_ = 0;
+    workerActive_ = false;
     running_ = true;
     // Lazy initialization: defer worker thread + WinRT SpeechSynthesizer creation until the
     // first speakAsync() call so standby consumes 0 threads and 0 audio subsystem resources.
 }
 
 void TtsEngine::stop() {
+    std::thread toJoin;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (localRuntime_) localRuntime_->requestAbort();
-        if (!running_ && !worker_.joinable()) {
-            // Still ensure any managed local TTS process is torn down
-        } else {
-            running_ = false;
-            pendingText_.clear();
-            pendingLangHint_.clear();
-            ++pendingGen_;
-            if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
-        }
+        running_ = false;
+        workerActive_ = false;
+        pendingText_.clear();
+        pendingLangHint_.clear();
+        unloadLocalRequested_ = false;
+        idleUnloadCheckNowMs_ = 0;
+        ++pendingGen_;
+        processedGen_ = pendingGen_;
+        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        toJoin = std::move(worker_);
     }
     cv_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    if (toJoin.joinable()) toJoin.join();
     if (localRuntime_) localRuntime_->stopImmediate();
 }
 
@@ -202,54 +208,90 @@ void TtsEngine::updateCloudConfig(const TtsCloudConfig& cloudCfg) {
 
 void TtsEngine::updateLocalConfig(const TtsLocalConfig& localCfg) {
     bool needUnload = false;
+    bool stopDirect = false;
+    std::thread retired;
     {
         std::lock_guard<std::mutex> lock(mu_);
         const bool targetChanged = !localCfg_.sameRuntimeTarget(localCfg);
         localCfg_ = localCfg;
         if (targetChanged && localRuntime_ && localRuntime_->isRunning()) {
             localRuntime_->requestAbort();
-            unloadLocalRequested_ = true;
-            needUnload = true;
+            if (running_) {
+                unloadLocalRequested_ = true;
+                needUnload = true;
+                if (!workerActive_) {
+                    retired = std::move(worker_);
+                    worker_ = std::thread([this]() { workerLoop(); });
+                    workerActive_ = true;
+                }
+            } else {
+                stopDirect = true;
+            }
         }
     }
     if (needUnload) cv_.notify_one();
+    if (retired.joinable()) retired.join();
+    if (stopDirect && localRuntime_) localRuntime_->stopImmediate();
 }
 
 void TtsEngine::checkLocalIdleUnload(uint64_t nowMs, uint64_t idleTimeoutMs) {
     if (!localRuntime_ || !localRuntime_->isRunning()) return;
     bool notify = false;
+    std::thread retired;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (running_ && worker_.joinable()) {
+        if (running_) {
             idleUnloadCheckNowMs_ = nowMs;
             idleUnloadTimeoutMs_ = idleTimeoutMs;
             notify = true;
+            if (!workerActive_) {
+                retired = std::move(worker_);
+                worker_ = std::thread([this]() { workerLoop(); });
+                workerActive_ = true;
+            }
         }
     }
     if (notify) cv_.notify_one();
+    if (retired.joinable()) retired.join();
 }
 
 void TtsEngine::unloadLocalRuntimeAsync() {
     if (!localRuntime_ || !localRuntime_->isRunning()) return;
     bool notify = false;
+    bool stopDirect = false;
+    std::thread retired;
     {
         std::lock_guard<std::mutex> lock(mu_);
         localRuntime_->requestAbort();
-        if (running_ && worker_.joinable()) {
+        if (running_) {
             unloadLocalRequested_ = true;
             notify = true;
+            if (!workerActive_) {
+                retired = std::move(worker_);
+                worker_ = std::thread([this]() { workerLoop(); });
+                workerActive_ = true;
+            }
+        } else {
+            stopDirect = true;
         }
     }
     if (notify) cv_.notify_one();
+    if (retired.joinable()) retired.join();
+    if (stopDirect && localRuntime_) localRuntime_->stopImmediate();
 }
 
 void TtsEngine::unloadLocalRuntimeBlocking() {
     if (localRuntime_) localRuntime_->stopImmediate();
 }
 
+bool TtsEngine::isLocalRuntimeRunning() const {
+    return localRuntime_ && localRuntime_->isRunning();
+}
+
 uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langHint) {
     if (text.empty()) return 0;
     uint64_t gen = 0;
+    std::thread retired;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!running_) return 0;
@@ -258,22 +300,29 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
         gen = ++pendingGen_;
         if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
         activeCancel_ = std::make_shared<std::atomic<bool>>(false);
-        if (!worker_.joinable()) {
+        if (!workerActive_) {
+            retired = std::move(worker_);
             worker_ = std::thread([this]() { workerLoop(); });
+            workerActive_ = true;
         }
     }
     // Never call PlaySoundW/waveOut on the UI thread; worker wakes immediately and cancels any active sound
     cv_.notify_one();
+    if (retired.joinable()) retired.join();
     return gen;
 }
 
 void TtsEngine::cancelPlayback() {
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!running_ || !worker_.joinable()) return;
+        if (!running_) return;
         pendingText_.clear();
         pendingLangHint_.clear();
         ++pendingGen_;
+        if (!workerActive_) {
+            processedGen_ = pendingGen_;
+            return;
+        }
         if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
     }
     cv_.notify_one();
@@ -347,11 +396,13 @@ void TtsEngine::workerLoop() {
         } catch (...) {}
     };
 
-    uint64_t lastGen = 0;
     std::string lastAccent, lastHint;
     std::wstring lastTargetBcp47;
+    bool retiredOnIdle = false;
 
     while (true) {
+        uint64_t curGen = 0;
+        StateCallback stateCb;
         std::string text, langHint;
         std::string accent, hint;
         TtsCloudConfig cloudSnap;
@@ -363,19 +414,32 @@ void TtsEngine::workerLoop() {
         bool hasSpeakEvent = false;
         {
             std::unique_lock<std::mutex> lock(mu_);
-            cv_.wait(lock, [&]() {
-                return !running_ || pendingGen_ != lastGen ||
+            auto pred = [&]() {
+                return !running_ || pendingGen_ != processedGen_ ||
                        unloadLocalRequested_ || idleUnloadCheckNowMs_ != 0;
-            });
-            if (!running_) break;
+            };
+            if (!cv_.wait_for(lock, std::chrono::milliseconds(25000), pred)) {
+                if (running_ && pendingGen_ == processedGen_ &&
+                    !unloadLocalRequested_ && idleUnloadCheckNowMs_ == 0) {
+                    workerActive_ = false;
+                    retiredOnIdle = true;
+                    break;
+                }
+            }
+            if (!running_) {
+                workerActive_ = false;
+                break;
+            }
             doUnloadLocal = unloadLocalRequested_;
             unloadLocalRequested_ = false;
             idleCheckNowMs = idleUnloadCheckNowMs_;
             idleCheckTimeoutMs = idleUnloadTimeoutMs_;
             idleUnloadCheckNowMs_ = 0;
-            if (pendingGen_ != lastGen) {
+            if (pendingGen_ != processedGen_) {
                 hasSpeakEvent = true;
-                lastGen = pendingGen_;
+                processedGen_ = pendingGen_;
+                curGen = processedGen_;
+                stateCb = onState_;
                 text = std::move(pendingText_);
                 langHint = std::move(pendingLangHint_);
                 pendingText_.clear();
@@ -403,7 +467,7 @@ void TtsEngine::workerLoop() {
         auto isSuperseded = [&]() {
             if (cancelSnap && cancelSnap->load(std::memory_order_acquire)) return true;
             std::lock_guard<std::mutex> lock(mu_);
-            return !running_ || pendingGen_ != lastGen;
+            return !running_ || pendingGen_ != curGen;
         };
 
         auto streamPcmPlayback = [&](const std::function<TtsStreamResult(TtsPcmChunkCallback)>& synthFn,
@@ -416,7 +480,7 @@ void TtsEngine::workerLoop() {
                 if (!streamer.pushChunk(pcm, len, sr)) return false;
                 if (!signaledSpeaking) {
                     signaledSpeaking = true;
-                    if (onState_) onState_(lastGen, true);
+                    if (stateCb) stateCb(curGen, true);
                 }
                 return true;
             };
@@ -424,7 +488,7 @@ void TtsEngine::workerLoop() {
             TtsStreamResult res = synthFn(onChunk);
             if (res.ok && !isSuperseded()) {
                 streamer.drainOrAbort(isSuperseded);
-                if (onState_) onState_(lastGen, false);
+                if (stateCb) stateCb(curGen, false);
                 logInfo(std::string(kindLabel) + " OK (" + modelLabel +
                         (res.fromCache ? ", cache 0ms)" :
                             (", TTFA=" + std::to_string(static_cast<int>(res.ttfaMs)) +
@@ -433,10 +497,10 @@ void TtsEngine::workerLoop() {
             }
             streamer.abortImmediate();
             if (isSuperseded() || res.cancelled) {
-                if (onState_) onState_(lastGen, false);
+                if (stateCb) stateCb(curGen, false);
                 return true;
             }
-            if (signaledSpeaking && onState_) onState_(lastGen, false);
+            if (signaledSpeaking && stateCb) stateCb(curGen, false);
             if (res.unsupportedLanguage) {
                 logInfo(std::string(kindLabel) + " (" + modelLabel +
                         ") skipped unsupported script; using Windows TTS");
@@ -468,7 +532,7 @@ void TtsEngine::workerLoop() {
 
         // 2. Local WinRT SpeechSynthesizer (primary when System TTS selected, automatic fallback if Cloud TTS fails)
         if (!ensureWinRtSynth()) {
-            if (onState_) onState_(lastGen, false);
+            if (stateCb) stateCb(curGen, false);
             continue;
         }
 
@@ -487,7 +551,7 @@ void TtsEngine::workerLoop() {
             SpeechSynthesisStream stream = synth.SynthesizeTextToStreamAsync(wtext).get();
             if (isSuperseded()) {
                 stream.Close();
-                if (onState_) onState_(lastGen, false);
+                if (stateCb) stateCb(curGen, false);
                 continue;
             }
             uint64_t sz = stream.Size();
@@ -500,38 +564,38 @@ void TtsEngine::workerLoop() {
                 stream.Close();
 
                 if (isSuperseded()) {
-                    if (onState_) onState_(lastGen, false);
+                    if (stateCb) stateCb(curGen, false);
                     continue;
                 }
 
                 int durationMs = computeWavDurationMs(wav);
-                if (onState_) onState_(lastGen, true);
+                if (stateCb) stateCb(curGen, true);
                 if (PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr,
                                SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) {
                     {
                         std::unique_lock<std::mutex> lock(mu_);
                         cv_.wait_for(lock, std::chrono::milliseconds(durationMs),
-                                     [&]() { return !running_ || pendingGen_ != lastGen; });
+                                     [&]() { return !running_ || pendingGen_ != curGen; });
                     }
                     PlaySoundW(nullptr, nullptr, 0);
                 }
-                if (onState_) onState_(lastGen, false);
+                if (stateCb) stateCb(curGen, false);
             } else {
                 stream.Close();
-                if (onState_) onState_(lastGen, false);
+                if (stateCb) stateCb(curGen, false);
             }
         } catch (const hresult_error& e) {
             logWarn("TTS synthesis error: " + wideToUtf8(std::wstring(e.message().c_str())));
             PlaySoundW(nullptr, nullptr, 0);
-            if (onState_) onState_(lastGen, false);
+            if (stateCb) stateCb(curGen, false);
         } catch (...) {
             logWarn("TTS synthesis unknown error");
             PlaySoundW(nullptr, nullptr, 0);
-            if (onState_) onState_(lastGen, false);
+            if (stateCb) stateCb(curGen, false);
         }
     }
 
-    PlaySoundW(nullptr, nullptr, 0);
+    if (!retiredOnIdle) PlaySoundW(nullptr, nullptr, 0);
     if (synth) synth.Close();
     uninit_apartment();
 }

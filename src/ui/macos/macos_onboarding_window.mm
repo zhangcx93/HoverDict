@@ -41,6 +41,8 @@
 - (void)onChooseOfflineOnly:(id)sender;
 - (void)onCloudOfficialModeChanged:(id)sender;
 - (void)onTestCloudKey:(id)sender;
+- (void)applicationDidHide:(NSNotification*)notification;
+- (void)applicationDidUnhide:(NSNotification*)notification;
 @end
 
 namespace hoverdict {
@@ -97,6 +99,8 @@ struct MacOnboardingWindow::Impl {
     FinishCallback onFinish;
     std::function<void()> onPermissionsGranted;
     ProgressCallback onSaveProgress;
+    std::function<void()> onClosed;
+    bool open = false;
     int step = 0; // 0=Languages, 1=Permissions, 2=Dict&AI, 3=Ready
     std::shared_ptr<std::atomic<bool>> aliveToken = std::make_shared<std::atomic<bool>>(true);
 
@@ -110,6 +114,7 @@ struct MacOnboardingWindow::Impl {
             [window orderOut:nil];
         }
         if (delegate) {
+            [[NSNotificationCenter defaultCenter] removeObserver:delegate];
             delegate.owner = nullptr;
             delegate = nil;
         }
@@ -127,11 +132,18 @@ struct MacOnboardingWindow::Impl {
         }
     }
 
-    void startPermTimer() {
-        stopPermTimer();
+    void syncPermTimer() {
+        if (!open || !window || window.isMiniaturized || [NSApp isHidden]) {
+            stopPermTimer();
+            return;
+        }
         lastScreenGranted = MacScreenCapture::hasScreenCapturePermission();
         lastAxGranted = AXIsProcessTrusted() == true;
-        if (lastScreenGranted && lastAxGranted) return;
+        if (lastScreenGranted && lastAxGranted) {
+            stopPermTimer();
+            return;
+        }
+        if (permTimer) return;
         Impl* self = this;
         permTimer = [NSTimer scheduledTimerWithTimeInterval:0.75 repeats:YES block:^(NSTimer* /*t*/) {
             self->pollPermissions();
@@ -199,6 +211,9 @@ struct MacOnboardingWindow::Impl {
         window.delegate = delegate;
         window.releasedWhenClosed = NO;
         [window center];
+        NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:delegate selector:@selector(applicationDidHide:) name:NSApplicationDidHideNotification object:NSApp];
+        [nc addObserver:delegate selector:@selector(applicationDidUnhide:) name:NSApplicationDidUnhideNotification object:NSApp];
 
         macui::installWindowBackdrop(window, NSVisualEffectMaterialUnderWindowBackground);
         NSView* root = window.contentView;
@@ -270,15 +285,23 @@ struct MacOnboardingWindow::Impl {
         [subtitleLabel.widthAnchor constraintEqualToAnchor:outer.widthAnchor constant:-56.0].active = YES;
         [outer setCustomSpacing:16.0 afterView:subtitleLabel];
 
-        // Dynamic step content container
+        // Dynamic step content container (hugs intrinsic card height while bottomSpacer absorbs vertical slack)
         stepStack = [[NSStackView alloc] init];
         stepStack.orientation = NSUserInterfaceLayoutOrientationVertical;
         stepStack.alignment = NSLayoutAttributeLeading;
         stepStack.spacing = 12.0;
         stepStack.translatesAutoresizingMaskIntoConstraints = NO;
-        [stepStack setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+        [stepStack setContentHuggingPriority:NSLayoutPriorityDefaultHigh
+                              forOrientation:NSLayoutConstraintOrientationVertical];
         [outer addArrangedSubview:stepStack];
         [stepStack.widthAnchor constraintEqualToAnchor:outer.widthAnchor constant:-56.0].active = YES;
+        [outer setCustomSpacing:0.0 afterView:stepStack];
+
+        NSView* bottomSpacer = [[NSView alloc] init];
+        bottomSpacer.translatesAutoresizingMaskIntoConstraints = NO;
+        [bottomSpacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+        [bottomSpacer setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+        [outer addArrangedSubview:bottomSpacer];
 
         // Footer capsule glass/primary navigation buttons
         backBtn = [NSButton buttonWithTitle:@"" target:delegate action:@selector(onBack:)];
@@ -486,6 +509,9 @@ struct MacOnboardingWindow::Impl {
         grid.rowSpacing = 8.0;
         grid.columnSpacing = 12.0;
         grid.xPlacement = NSGridCellPlacementLeading;
+        grid.yPlacement = NSGridCellPlacementCenter;
+        [grid setContentHuggingPriority:NSLayoutPriorityRequired
+                         forOrientation:NSLayoutConstraintOrientationVertical];
         for (NSInteger c = 0; c < grid.numberOfColumns; ++c) {
             [grid columnAtIndex:c].width = 136.0;
         }
@@ -801,9 +827,14 @@ struct MacOnboardingWindow::Impl {
     void complete(bool openSettingsAfter) {
         draftCfg.onboardingCompleted = true;
         draftCfg.onboardingStep = 0;
+        open = false;
         stopPermTimer();
-        if (window) [window orderOut:nil];
+        if (window) {
+            [window makeFirstResponder:nil];
+            [window orderOut:nil];
+        }
         if (onFinish) onFinish(draftCfg, openSettingsAfter);
+        if (onClosed) onClosed();
     }
 };
 
@@ -1181,8 +1212,43 @@ struct MacOnboardingWindow::Impl {
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification;
     if (self.owner) {
+        self.owner->open = false;
+        if (self.owner->window) [self.owner->window makeFirstResponder:nil];
         self.owner->persistDraftProgress();
         self.owner->stopPermTimer();
+        if (self.owner->onClosed) self.owner->onClosed();
+    }
+}
+
+- (void)windowDidMiniaturize:(NSNotification*)notification {
+    (void)notification;
+    if (self.owner) {
+        if (self.owner->window) [self.owner->window makeFirstResponder:nil];
+        self.owner->stopPermTimer();
+    }
+}
+
+- (void)windowDidDeminiaturize:(NSNotification*)notification {
+    (void)notification;
+    if (self.owner && self.owner->open) {
+        self.owner->pollPermissions();
+        self.owner->syncPermTimer();
+    }
+}
+
+- (void)applicationDidHide:(NSNotification*)notification {
+    (void)notification;
+    if (self.owner) {
+        if (self.owner->window) [self.owner->window makeFirstResponder:nil];
+        self.owner->stopPermTimer();
+    }
+}
+
+- (void)applicationDidUnhide:(NSNotification*)notification {
+    (void)notification;
+    if (self.owner && self.owner->open) {
+        self.owner->pollPermissions();
+        self.owner->syncPermTimer();
     }
 }
 
@@ -1209,20 +1275,33 @@ void MacOnboardingWindow::show(const AppConfig& currentCfg,
         impl_->onPermissionsGranted = std::move(onPermissionsGranted);
         impl_->onSaveProgress = std::move(onSaveProgress);
         impl_->step = currentCfg.onboardingCompleted ? 0 : std::clamp(currentCfg.onboardingStep, 0, 3);
+        impl_->open = true;
         impl_->ensureWindow();
         impl_->rebuildStep();
-        impl_->startPermTimer();
         macui::presentStandardWindow(impl_->window);
+        impl_->syncPermTimer();
     }
 }
 
 void MacOnboardingWindow::close() {
     @autoreleasepool {
         if (impl_) {
+            impl_->open = false;
             impl_->stopPermTimer();
-            if (impl_->window) [impl_->window orderOut:nil];
+            if (impl_->window) {
+                [impl_->window makeFirstResponder:nil];
+                [impl_->window orderOut:nil];
+            }
         }
     }
+}
+
+void MacOnboardingWindow::setClosedCallback(std::function<void()> cb) {
+    if (impl_) impl_->onClosed = std::move(cb);
+}
+
+bool MacOnboardingWindow::isOpen() const {
+    return impl_ && impl_->open;
 }
 
 bool MacOnboardingWindow::isVisible() const {
@@ -1231,8 +1310,10 @@ bool MacOnboardingWindow::isVisible() const {
 
 void MacOnboardingWindow::refreshPermissions() {
     @autoreleasepool {
-        if (impl_ && impl_->window && impl_->window.isVisible) {
+        if (impl_ && impl_->open && impl_->window && impl_->window.isVisible &&
+            !impl_->window.isMiniaturized && ![NSApp isHidden]) {
             impl_->pollPermissions();
+            impl_->syncPermTimer();
         }
     }
 }

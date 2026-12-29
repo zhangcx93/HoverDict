@@ -5,6 +5,7 @@
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
+#include "platform/display.h"
 #include "ui/dict_sense_match.h"
 #include "ui/dict_view_model.h"
 #include "ui/layout.h"
@@ -277,15 +278,49 @@ static std::vector<NSRange> subtractNsRanges(const std::vector<NSRange>& base,
     return cur;
 }
 
+static NSImage* popupContinuousMaskImage(CGFloat radius) {
+    static NSImage* sMask = nil;
+    static CGFloat sRadius = 0.0;
+    if (sMask && std::fabs(sRadius - radius) < 0.01) return sMask;
+
+    // Continuous superellipse curvature extends ~1.53*R along each straight edge; use cap = ceil(1.6*R)
+    // so the 9-slice mask matches CALayer(kCACornerCurveContinuous) & shapes WindowServer's shadow cleanly.
+    const CGFloat cap = std::ceil(radius * 1.6);
+    const CGFloat side = cap * 2.0 + 2.0;
+    NSImage* img = [NSImage imageWithSize:NSMakeSize(side, side)
+                                  flipped:NO
+                           drawingHandler:^BOOL(NSRect rect) {
+        CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+        if (!ctx) return NO;
+        CALayer* maskLayer = [CALayer layer];
+        maskLayer.frame = NSRectToCGRect(rect);
+        maskLayer.cornerRadius = radius;
+        maskLayer.cornerCurve = kCACornerCurveContinuous;
+        maskLayer.masksToBounds = YES;
+        maskLayer.backgroundColor = [NSColor blackColor].CGColor;
+        [maskLayer renderInContext:ctx];
+        return YES;
+    }];
+    img.capInsets = NSEdgeInsetsMake(cap, cap, cap, cap);
+    img.resizingMode = NSImageResizingModeStretch;
+    sMask = img;
+    sRadius = radius;
+    return sMask;
+}
+
 } // namespace
 
 } // namespace hoverdict
 
 @interface HoverDictPopupRootView : NSView
+@property (nonatomic, assign) void* ownerImpl;
 @end
 
-@implementation HoverDictPopupRootView
-- (BOOL)isFlipped { return YES; }
+@interface HoverDictPopupRimView : NSView
+- (void)applyRimWithRadius:(CGFloat)radius
+                outerColor:(NSColor*)outerColor
+                innerColor:(NSColor*)innerColor
+              backingScale:(CGFloat)scale;
 @end
 
 @interface HoverDictPopupHeaderView : NSView
@@ -298,19 +333,24 @@ static std::vector<NSRange> subtractNsRanges(const std::vector<NSRange>& base,
 
 @interface HoverDictPopupShimmerView : NSView
 @property (nonatomic, assign) void* ownerImpl;
+- (void)updateGradientWithAccent:(const hoverdict::ui::RgbaColor&)accent
+                            glow:(const hoverdict::ui::RgbaColor&)glow;
+- (void)updatePhase:(float)phase;
 @end
 
 @interface HoverDictPopupScrollObserver : NSObject
 @property (nonatomic, assign) void* ownerImpl;
 - (void)onScrollBoundsChanged:(NSNotification*)note;
+- (void)onAccessibilityDisplayChanged:(NSNotification*)note;
 @end
 
 namespace hoverdict {
 
 struct MacPopupPresenter::Impl {
     NSPanel* panel = nil;
-    NSView* glassSurface = nil;
+    NSVisualEffectView* backdropView = nil;
     HoverDictPopupRootView* rootView = nil;
+    HoverDictPopupRimView* rimView = nil;
     HoverDictPopupHeaderView* headerView = nil;
     NSScrollView* bodyScroll = nil;
     HoverDictPopupBodyView* bodyView = nil;
@@ -327,10 +367,14 @@ struct MacPopupPresenter::Impl {
     // Active state
     uint64_t activeReqId = 0;
     bool visible = false;
+    bool initializingShow = false;
     bool paragraphMode = false;
     bool visionFallbackPending = false;
     bool pinned = false;
     bool dark = false;
+    bool highContrast = false;
+    bool reduceTransparency = false;
+    bool paraLayoutDirty = false;
     UiLang uiLang = UiLang::ZhHans;
     std::string targetLang = "Simplified Chinese";
     AppConfig lastCfg{};
@@ -528,12 +572,46 @@ struct MacPopupPresenter::Impl {
         alignRanges.clear();
     }
 
+    ui::ThemePalette popupPalette() const {
+        return ui::getTranslucentPopupPalette(dark, highContrast);
+    }
+
+    bool resolveEffectiveDark() const {
+        if (lastCfg.theme == "dark") return true;
+        if (lastCfg.theme == "light") return false;
+        NSAppearance* app = (panel && panel.effectiveAppearance)
+            ? panel.effectiveAppearance
+            : [NSApp effectiveAppearance];
+        if (app) return macui::isDarkAppearance(app);
+        return platform::isSystemDarkMode();
+    }
+
+    bool resolveHighContrast() const {
+        if ([[NSWorkspace sharedWorkspace] accessibilityDisplayShouldIncreaseContrast]) return true;
+        NSAppearance* app = (panel && panel.effectiveAppearance)
+            ? panel.effectiveAppearance
+            : [NSApp effectiveAppearance];
+        if (!app) return false;
+        NSAppearanceName best = [app bestMatchFromAppearancesWithNames:@[
+            NSAppearanceNameAqua,
+            NSAppearanceNameDarkAqua,
+            NSAppearanceNameAccessibilityHighContrastAqua,
+            NSAppearanceNameAccessibilityHighContrastDarkAqua
+        ]];
+        return [best isEqualToString:NSAppearanceNameAccessibilityHighContrastAqua] ||
+               [best isEqualToString:NSAppearanceNameAccessibilityHighContrastDarkAqua];
+    }
+
+    bool resolveReduceTransparency() const {
+        return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceTransparency] ? true : false;
+    }
+
     void redrawAll() {
         if (headerView) [headerView setNeedsDisplay:YES];
         if (bodyView) [bodyView setNeedsDisplay:YES];
         if (shimmerView) {
             shimmerView.hidden = !aiPending;
-            if (aiPending) [shimmerView setNeedsDisplay:YES];
+            if (aiPending) [shimmerView updatePhase:shimmerPhase];
         }
     }
 
@@ -549,7 +627,10 @@ struct MacPopupPresenter::Impl {
         panel.canHide = NO;
         panel.worksWhenModal = YES;
         panel.becomesKeyOnlyIfNeeded = YES;
-        panel.level = NSFloatingWindowLevel + 1;
+        // Sit cleanly above macOS Dock (kCGDockWindowLevel = 20), borderless fullscreen games (<= 25),
+        // and MacWordHighlightPresenter (NSPopUpMenuWindowLevel = 101) so auto-hide/magnified Dock
+        // never covers popup content even near screen edges.
+        panel.level = NSPopUpMenuWindowLevel + 1;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
                                    NSWindowCollectionBehaviorStationary |
@@ -559,30 +640,40 @@ struct MacPopupPresenter::Impl {
         panel.backgroundColor = [NSColor clearColor];
         panel.ignoresMouseEvents = NO;
         panel.sharingType = NSWindowSharingNone;
-        panel.acceptsMouseMovedEvents = YES;
+        panel.acceptsMouseMovedEvents = NO;
 
         NSRect bounds = NSMakeRect(0, 0, frame.size.width, frame.size.height);
-        // IMPORTANT: interactive=false on the container panel surface!
-        // On macOS 26/27, interactive=true on NSGlassEffectView is strictly for clickable glass buttons;
-        // setting it on a whole popup container makes macOS spring-zoom the entire window on any click!
-        glassSurface = macui::makeGlassSurface(bounds, kCardRadius, /*interactive=*/false,
-                                               nil, NSVisualEffectMaterialPopover);
-        glassSurface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        // Single out-of-process WindowServer NSVisualEffectView (.menu, BehindWindow, Active) with a
+        // cached 9-slice continuous squircle maskImage: avoids NSGlassEffectView's 15-layer SwiftUI SDF
+        // metaball overhead and non-key subdued-rim state while guaranteeing a stable reading frost floor.
+        backdropView = [[NSVisualEffectView alloc] initWithFrame:bounds];
+        backdropView.material = NSVisualEffectMaterialMenu;
+        backdropView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        backdropView.state = NSVisualEffectStateActive;
+        backdropView.maskImage = popupContinuousMaskImage(kCardRadius);
+        backdropView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
         rootView = [[HoverDictPopupRootView alloc] initWithFrame:bounds];
+        rootView.ownerImpl = this;
         rootView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         rootView.wantsLayer = YES;
         rootView.layer.cornerRadius = kCardRadius;
+        rootView.layer.cornerCurve = kCACornerCurveContinuous;
         rootView.layer.masksToBounds = YES;
 
         headerView = [[HoverDictPopupHeaderView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, 56)];
         headerView.ownerImpl = this;
+        headerView.wantsLayer = YES;
+        headerView.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         [rootView addSubview:headerView];
 
         // Genuine native macOS NSScrollView -> authentic continuous trackpad scroll,
         // inertial momentum, rubber-band elasticity, and native auto-hiding overlay scroller!
         bodyScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 56, frame.size.width, frame.size.height - 56)];
         bodyScroll.drawsBackground = NO;
+        bodyScroll.backgroundColor = [NSColor clearColor];
+        bodyScroll.contentView.drawsBackground = NO;
+        bodyScroll.contentView.backgroundColor = [NSColor clearColor];
         bodyScroll.borderType = NSNoBorder;
         bodyScroll.hasVerticalScroller = YES;
         bodyScroll.hasHorizontalScroller = NO;
@@ -594,6 +685,8 @@ struct MacPopupPresenter::Impl {
 
         bodyView = [[HoverDictPopupBodyView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height - 56)];
         bodyView.ownerImpl = this;
+        bodyView.wantsLayer = YES;
+        bodyView.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
         bodyScroll.documentView = bodyView;
         bodyScroll.contentView.postsBoundsChangedNotifications = YES;
 
@@ -603,25 +696,118 @@ struct MacPopupPresenter::Impl {
                                                  selector:@selector(onScrollBoundsChanged:)
                                                      name:NSViewBoundsDidChangeNotification
                                                    object:bodyScroll.contentView];
+        [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:scrollObserver
+                                                               selector:@selector(onAccessibilityDisplayChanged:)
+                                                                   name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                                                                 object:nil];
 
         [rootView addSubview:bodyScroll];
         shimmerView = [[HoverDictPopupShimmerView alloc] initWithFrame:NSMakeRect(0, frame.size.height - 2.5, frame.size.width, 2.5)];
         shimmerView.ownerImpl = this;
         shimmerView.hidden = YES;
         [rootView addSubview:shimmerView];
-        macui::attachContentToGlassSurface(glassSurface, rootView, /*useAutoLayout=*/false);
-        panel.contentView = glassSurface;
+
+        rimView = [[HoverDictPopupRimView alloc] initWithFrame:bounds];
+        rimView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+        [backdropView addSubview:rootView];
+        [backdropView addSubview:rimView];
+        panel.contentView = backdropView;
+    }
+
+    void refreshLivePlacementBounds(PointI anchorPt, const CapturedImage& capInfo) {
+        // Refresh NSScreen.visibleFrame live on the main thread so Dock size, edge (bottom/left/right),
+        // and auto-hide changes are always reflected immediately when placing & sizing the popup.
+        platform::refreshDisplayCache();
+        const auto liveDisp = platform::getDisplayInfoAtPoint(anchorPt);
+        monitorRect = !liveDisp.monitorRect.empty() ? liveDisp.monitorRect : capInfo.monitorRect;
+        workRect = !liveDisp.workRect.empty() ? liveDisp.workRect : capInfo.workRect;
+        isFullscreenApp = capInfo.isFullscreenApp;
+        capDpi = (capInfo.dpi > 0) ? capInfo.dpi : liveDisp.dpi;
+    }
+
+    void syncChromeLayers() {
+        if (!panel) return;
+        const ui::PopupBackdropSpec spec = ui::getPopupBackdropSpec(dark, highContrast, reduceTransparency);
+        const ui::ThemePalette pal = popupPalette();
+
+        NSColor* veilColor = macui::toNsColor(spec.surfaceVeil);
+        NSColor* outerColor = macui::toNsColor(spec.outerRim);
+        NSColor* innerColor = macui::toNsColor(spec.innerRim);
+
+        if (pinned) {
+            NSAppearance* drawApp = panel.effectiveAppearance ?: [NSApp effectiveAppearance];
+            __block NSColor* resolvedAccent = nil;
+            if (drawApp) {
+                [drawApp performAsCurrentDrawingAppearance:^{
+                    resolvedAccent = [[NSColor controlAccentColor] colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+                }];
+            }
+            if (!resolvedAccent) resolvedAccent = macui::toNsColor(pal.accent);
+
+            if (NSColor* tintedVeil = [veilColor blendedColorWithFraction:(dark ? 0.11 : 0.07) ofColor:resolvedAccent]) {
+                veilColor = [tintedVeil colorWithAlphaComponent:std::min<CGFloat>(1.0, spec.surfaceVeil.a + 0.03)];
+            }
+            NSColor* brightAccent = [resolvedAccent blendedColorWithFraction:(dark ? 0.36 : 0.20)
+                                                                     ofColor:[NSColor whiteColor]] ?: resolvedAccent;
+            outerColor = [resolvedAccent colorWithAlphaComponent:(dark ? 0.66 : 0.50)];
+            innerColor = [brightAccent colorWithAlphaComponent:(dark ? 0.42 : 0.36)];
+        }
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (rootView && rootView.layer) {
+            rootView.layer.backgroundColor = veilColor.CGColor;
+        }
+        [CATransaction commit];
+
+        if (rimView) {
+            const CGFloat scale = (panel.backingScaleFactor > 0.5) ? panel.backingScaleFactor : 2.0;
+            [rimView applyRimWithRadius:kCardRadius
+                             outerColor:outerColor
+                             innerColor:innerColor
+                           backingScale:scale];
+        }
+        if (bodyScroll) {
+            bodyScroll.scrollerKnobStyle = dark ? NSScrollerKnobStyleLight : NSScrollerKnobStyleDark;
+        }
+        if (shimmerView) {
+            [shimmerView updateGradientWithAccent:pal.accent glow:pal.accentGlow];
+        }
     }
 
     void syncGlassAppearance() {
         if (!panel) return;
         macui::applyWindowAppearanceForTheme(panel, lastCfg.theme);
-        if (glassSurface) {
-            NSColor* tint = pinned
-                ? [[NSColor controlAccentColor] colorWithAlphaComponent:(dark ? 0.22 : 0.16)]
-                : (dark ? [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.12 alpha:0.24]
-                        : [NSColor colorWithSRGBRed:1.00 green:1.00 blue:1.00 alpha:0.28]);
-            macui::updateGlassTint(glassSurface, tint);
+        dark = resolveEffectiveDark();
+        highContrast = resolveHighContrast();
+        reduceTransparency = resolveReduceTransparency();
+        syncChromeLayers();
+    }
+
+    void handleAppearanceOrAccessibilityChanged() {
+        if (!panel || initializingShow) return;
+        const bool nextDark = resolveEffectiveDark();
+        const bool nextHiContrast = resolveHighContrast();
+        const bool nextReduceTrans = resolveReduceTransparency();
+        const bool paletteChanged = (nextDark != dark) || (nextHiContrast != highContrast);
+        const bool backdropChanged = paletteChanged || (nextReduceTrans != reduceTransparency);
+        if (!backdropChanged) return;
+
+        dark = nextDark;
+        highContrast = nextHiContrast;
+        reduceTransparency = nextReduceTrans;
+        syncChromeLayers();
+
+        if (visible && paletteChanged) {
+            if (paragraphMode) {
+                buildParagraphLayouts();
+            } else {
+                buildOfflineLayouts();
+                buildOnlineLayouts();
+            }
+            syncSubviewFrames(placement.cardWidthDip, currentCardH, /*preserveScroll=*/true);
+            redrawAll();
         }
     }
 
@@ -630,14 +816,32 @@ struct MacPopupPresenter::Impl {
         CGFloat hdrH = std::min<CGFloat>(stickyHeaderH, cardH);
         CGFloat viewportH = std::max<CGFloat>(0.0, cardH - hdrH);
         CGFloat docH = std::max<CGFloat>(viewportH, std::ceil(bodyContentH));
+        const CGFloat prevHdrH = headerView ? headerView.frame.size.height : 0.0;
+        const CGFloat prevHdrW = headerView ? headerView.frame.size.width : 0.0;
+        const CGFloat prevDocH = bodyView ? bodyView.frame.size.height : 0.0;
+        const CGFloat prevDocW = bodyView ? bodyView.frame.size.width : 0.0;
 
         if (rootView) rootView.frame = NSMakeRect(0, 0, cardW, cardH);
-        if (headerView) headerView.frame = NSMakeRect(0, 0, cardW, hdrH);
+        if (rimView) rimView.frame = NSMakeRect(0, 0, cardW, cardH);
+        if (headerView) {
+            headerView.frame = NSMakeRect(0, 0, cardW, hdrH);
+            if (std::fabs(prevHdrW - cardW) > 0.01 || std::fabs(prevHdrH - hdrH) > 0.01) {
+                [headerView setNeedsDisplay:YES];
+            }
+        }
         if (bodyScroll) bodyScroll.frame = NSMakeRect(0, hdrH, cardW, viewportH);
-        if (bodyView) bodyView.frame = NSMakeRect(0, 0, cardW, docH);
+        if (bodyView) {
+            bodyView.frame = NSMakeRect(0, 0, cardW, docH);
+            if (std::fabs(prevDocW - cardW) > 0.01) {
+                [bodyView setNeedsDisplay:YES];
+            } else if (docH > prevDocH + 0.5 && prevDocH > 0.0) {
+                [bodyView setNeedsDisplayInRect:NSMakeRect(0.0, prevDocH - 1.0, cardW, (docH - prevDocH) + 2.0)];
+            }
+        }
         if (shimmerView) {
             shimmerView.frame = NSMakeRect(0, std::max<CGFloat>(0.0, cardH - 2.5), cardW, 2.5);
             shimmerView.hidden = !aiPending;
+            if (aiPending) [shimmerView updatePhase:shimmerPhase];
         }
         if (bodyScroll) {
             CGFloat maxY = std::max<CGFloat>(0.0, docH - viewportH);
@@ -655,9 +859,14 @@ struct MacPopupPresenter::Impl {
             ? static_cast<CGFloat>(placement.cardTopPx)
             : (static_cast<CGFloat>(placement.anchorBottomPx) - clampedH);
         NSRect frame = macui::quartzRectToAppKitF(static_cast<CGFloat>(placement.cardLeftPx), topQuartz, w, clampedH);
+        if (NSEqualRects(panel.frame, frame) && rootView &&
+            std::fabs(rootView.frame.size.height - frame.size.height) < 0.01 &&
+            std::fabs(rootView.frame.size.width - frame.size.width) < 0.01) {
+            return;
+        }
         [panel setFrame:frame display:NO];
         NSRect bounds = NSMakeRect(0, 0, frame.size.width, frame.size.height);
-        if (glassSurface) glassSurface.frame = bounds;
+        if (backdropView) backdropView.frame = bounds;
         syncSubviewFrames(bounds.size.width, bounds.size.height, preserveScroll);
     }
 
@@ -734,8 +943,8 @@ struct MacPopupPresenter::Impl {
     }
 
     void ensureAnimTimer() {
-        const bool needTimer = visible && (heightAnimating || streamingHeightLerp || aiPending ||
-                                           aiRevealProgress < 0.999f || isAnyReelAnimating() ||
+        const bool needTimer = visible && (heightAnimating || streamingHeightLerp || paraLayoutDirty ||
+                                           aiPending || aiRevealProgress < 0.999f || isAnyReelAnimating() ||
                                            speaker.speaking || copiedToastActive);
         if (needTimer) {
             if (!animPacer.isRunning()) {
@@ -747,6 +956,22 @@ struct MacPopupPresenter::Impl {
         } else if (animPacer.isRunning()) {
             animPacer.stop();
         }
+    }
+
+    void flushPendingParagraphLayout(bool& outBodyChanged) {
+        if (!paraLayoutDirty || !paragraphMode || !visible) return;
+        paraLayoutDirty = false;
+        updateParagraphBodyLayout();
+        const CGFloat desiredH = std::clamp<CGFloat>(totalContentH,
+                                                     static_cast<CGFloat>(lastCfg.popupMinHeight),
+                                                     static_cast<CGFloat>(placement.maxExpandHeightDip));
+        syncSubviewFrames(placement.cardWidthDip, currentCardH, true);
+        if (std::fabs(desiredH - currentCardH) > 0.45) {
+            animTargetH = desiredH;
+            heightAnimating = false;
+            streamingHeightLerp = true;
+        }
+        outBodyChanged = true;
     }
 
     void onAnimTick() {
@@ -764,6 +989,9 @@ struct MacPopupPresenter::Impl {
         bool shimmerChanged = false;
         bool pulseWordSpeakerOnly = false;
         bool pulseSentenceSpeakerOnly = false;
+
+        flushPendingParagraphLayout(bodyChanged);
+
         if (aiPending) {
             shimmerPhase = std::fmod(shimmerPhase + dt * 1.15f, 1.0f);
             shimmerChanged = true;
@@ -794,8 +1022,6 @@ struct MacPopupPresenter::Impl {
             }
             applyPanelFrame(currentCardH, true);
             notifyState(false, paragraphMode);
-            headerChanged = true;
-            bodyChanged = true;
         } else if (heightAnimating) {
             float t = static_cast<float>((nowSec - animStartSec) / kAnimDurationSec);
             float e = easeOutCubic(t);
@@ -806,8 +1032,6 @@ struct MacPopupPresenter::Impl {
             }
             applyPanelFrame(currentCardH, true);
             notifyState(false, paragraphMode);
-            headerChanged = true;
-            bodyChanged = true;
         }
 
         if (headerView) {
@@ -849,7 +1073,7 @@ struct MacPopupPresenter::Impl {
         }
         if (shimmerView) {
             shimmerView.hidden = !aiPending;
-            if (shimmerChanged) [shimmerView setNeedsDisplay:YES];
+            if (shimmerChanged && aiPending) [shimmerView updatePhase:shimmerPhase];
         }
         ensureAnimTimer();
     }
@@ -876,7 +1100,7 @@ struct MacPopupPresenter::Impl {
     // Word Mode Layout (Sticky Header + Universal Compact Multi-Dict Body)
     // -----------------------------------------------------------------------
     void buildOfflineLayouts() {
-        const ui::ThemePalette pal = ui::getThemePalette(dark);
+        const ui::ThemePalette pal = popupPalette();
         dictBlockLayouts.clear();
         layHeadword.clear();
         layPhonetic.clear();
@@ -1345,7 +1569,7 @@ struct MacPopupPresenter::Impl {
     }
 
     void buildOnlineLayouts() {
-        const ui::ThemePalette pal = ui::getThemePalette(dark);
+        const ui::ThemePalette pal = popupPalette();
         layAiHeader.clear();
         layAiProvider.clear();
         layContextMeaning.clear();
@@ -1478,7 +1702,7 @@ struct MacPopupPresenter::Impl {
     // Paragraph Mode Layout (Sticky Header + Scrollable Translation Body)
     // -----------------------------------------------------------------------
     void buildParagraphLayouts() {
-        const ui::ThemePalette pal = ui::getThemePalette(dark);
+        const ui::ThemePalette pal = popupPalette();
         layParaTitle.clear();
         layParaProvider.clear();
         layParaBody.clear();
@@ -1522,7 +1746,7 @@ struct MacPopupPresenter::Impl {
             buildParagraphLayouts();
             return;
         }
-        const ui::ThemePalette pal = ui::getThemePalette(dark);
+        const ui::ThemePalette pal = popupPalette();
         layParaBody.clear();
         layParaStatus.clear();
         paraBoxRect = CGRectZero;
@@ -1587,7 +1811,7 @@ struct MacPopupPresenter::Impl {
     // Sticky top header drawing (headerView coordinates)
     void drawHeader(CGContextRef ctx, NSRect bounds) {
         if (!visible) return;
-        const ui::ThemePalette pal = ui::getThemePalette(dark);
+        const ui::ThemePalette pal = popupPalette();
         const CGFloat cardW = bounds.size.width;
 
         if (paragraphMode) {
@@ -1623,12 +1847,13 @@ struct MacPopupPresenter::Impl {
                 layHeadword.drawAt(NSMakePoint(kPadX, kPadTop));
             }
             if (layLemma.valid() && !CGRectIsEmpty(lemmaChipRect)) {
+                const bool hovLem = hoverLemma && lemmaChipClickable;
                 const ui::RgbaColor chipBg = lemmaChipIsTypo
                     ? pal.warningSoft
-                    : ((hoverLemma && lemmaChipClickable) ? pal.accentSoft : pal.lemmaBg);
+                    : (hovLem ? pal.lemmaBg.withAlpha(1.45f) : pal.lemmaBg);
                 const ui::RgbaColor chipBd = lemmaChipIsTypo
                     ? pal.warningBorder
-                    : ((hoverLemma && lemmaChipClickable) ? pal.accentBorder : pal.lemmaBorder);
+                    : (hovLem ? pal.accentBorder : pal.lemmaBorder);
                 macui::fillRoundedRect(ctx, lemmaChipRect, ui::kRadiusPill, chipBg);
                 macui::strokeRoundedRect(ctx, CGRectInset(lemmaChipRect, 0.4, 0.4), ui::kRadiusPill, 0.8, chipBd);
                 layLemma.drawAt(NSMakePoint(lemmaChipRect.origin.x + 7.0,
@@ -1659,9 +1884,7 @@ struct MacPopupPresenter::Impl {
         const float alpha = computeHeaderScrollHairlineAlpha();
         lastHeaderScrollHairlineAlpha = alpha;
         if (alpha > 0.0f) {
-            ui::RgbaColor sheen = dark
-                ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.12f * alpha }
-                : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.08f * alpha };
+            const ui::RgbaColor sheen = pal.divider.withAlpha(alpha);
             CGContextSetRGBStrokeColor(ctx, sheen.r, sheen.g, sheen.b, sheen.a);
             CGContextSetLineWidth(ctx, 0.5);
             CGContextMoveToPoint(ctx, kPadX, bounds.size.height - 0.5);
@@ -1673,17 +1896,15 @@ struct MacPopupPresenter::Impl {
     // Scrollable body drawing (bodyView coordinates, natively clipped by NSScrollView)
     void drawBody(CGContextRef ctx, NSRect dirtyRect) {
         if (!visible) return;
-        const ui::ThemePalette pal = ui::getThemePalette(dark);
+        const ui::ThemePalette pal = popupPalette();
         const CGFloat cardW = placement.cardWidthDip;
         const CGFloat visTop = NSMinY(dirtyRect) - 24.0;
         const CGFloat visBot = NSMaxY(dirtyRect) + 24.0;
 
         if (paragraphMode) {
             if (!CGRectIsEmpty(paraBoxRect)) {
-                ui::RgbaColor glassInsetBg = dark
-                    ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.065f }
-                    : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.038f };
-                macui::fillRoundedRect(ctx, paraBoxRect, kInsetRadius, glassInsetBg);
+                macui::fillRoundedRect(ctx, paraBoxRect, kInsetRadius, pal.insetBg);
+                macui::strokeRoundedRect(ctx, CGRectInset(paraBoxRect, 0.375, 0.375), kInsetRadius, 0.75, pal.insetBorder);
                 const CGFloat tx = kPadX + 12.0;
                 if (layParaBody.valid()) {
                     layParaBody.drawAt(NSMakePoint(tx, paraBodyY));
@@ -1710,13 +1931,12 @@ struct MacPopupPresenter::Impl {
         if (hasOfflineContent) {
             NSFont* posFont = macui::uiFont(kFontBadge, NSFontWeightSemibold);
             NSFont* toggleFont = macui::uiFont(kFontMeta, NSFontWeightMedium);
-            ui::RgbaColor softCardBg = dark
-                ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.055f }
-                : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.032f };
+            const ui::RgbaColor softCardBg = pal.insetBg.withAlpha(0.88f);
+            const ui::RgbaColor softCardBd = pal.insetBorder.withAlpha(0.80f);
 
             auto drawPosPill = [&](const std::string& pos, CGFloat x, CGFloat pillTop, CGFloat pillW, float alphaMul = 1.0f) {
                 if (alphaMul <= 0.02f) return;
-                macui::MacPosStyle st = macui::posBadgeStyle(pos, dark);
+                const ui::PosBadgeColors st = ui::translucentPopupPosBadgeColors(pos, dark, highContrast);
                 CGRect pill = CGRectMake(x, pillTop, pillW, kPosPillH);
                 macui::fillRoundedRect(ctx, pill, ui::kRadiusPill, st.bg, alphaMul);
                 macui::strokeRoundedRect(ctx, CGRectInset(pill, 0.4, 0.4), ui::kRadiusPill, 0.7, st.border.withAlpha(alphaMul));
@@ -1822,6 +2042,7 @@ struct MacPopupPresenter::Impl {
                 if (CGRectGetMaxY(bl.cardRect) < visTop || CGRectGetMinY(bl.cardRect) > visBot) continue;
                 if (bl.drawCardBg) {
                     macui::fillRoundedRect(ctx, bl.cardRect, kInsetRadius, softCardBg);
+                    macui::strokeRoundedRect(ctx, CGRectInset(bl.cardRect, 0.375, 0.375), kInsetRadius, 0.75, softCardBd);
                 }
                 if (bl.useReel && !bl.reelLines.empty() && (bl.reelScrollY > 0.05 || bl.matchedReelIdx >= 0)) {
                     CGContextSaveGState(ctx);
@@ -1902,9 +2123,7 @@ struct MacPopupPresenter::Impl {
             CGContextTranslateCTM(ctx, 0.0, slideY);
             CGContextSetAlpha(ctx, eased);
 
-            ui::RgbaColor softSep = dark
-                ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.10f }
-                : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.07f };
+            const ui::RgbaColor softSep = pal.divider;
             CGContextSetRGBStrokeColor(ctx, softSep.r, softSep.g, softSep.b, softSep.a);
             CGContextSetLineWidth(ctx, 0.5);
             CGContextMoveToPoint(ctx, kPadX, onlineStartBodyY);
@@ -1922,10 +2141,8 @@ struct MacPopupPresenter::Impl {
                 layContextMeaning.drawAt(NSMakePoint(kPadX, contextMeaningBodyY));
             }
             if (!CGRectIsEmpty(sentenceBoxRect)) {
-                ui::RgbaColor glassInsetBg = dark
-                    ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.065f }
-                    : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.038f };
-                macui::fillRoundedRect(ctx, sentenceBoxRect, kInsetRadius, glassInsetBg, 1.0f);
+                macui::fillRoundedRect(ctx, sentenceBoxRect, kInsetRadius, pal.insetBg, 1.0f);
+                macui::strokeRoundedRect(ctx, CGRectInset(sentenceBoxRect, 0.375, 0.375), kInsetRadius, 0.75, pal.insetBorder, 1.0f);
 
                 const CGFloat tx = kPadX + 12.0;
                 const bool hasHover = (hoveredAlignIdx >= 0 && hoveredAlignIdx < static_cast<int>(alignRanges.size()));
@@ -1962,9 +2179,7 @@ struct MacPopupPresenter::Impl {
             }
             CGContextRestoreGState(ctx);
         } else if (hasOfflineContent && aiPending && layAiLoading.valid()) {
-            ui::RgbaColor softSep = dark
-                ? ui::RgbaColor{ 1.0f, 1.0f, 1.0f, 0.08f }
-                : ui::RgbaColor{ 0.0f, 0.0f, 0.0f, 0.06f };
+            const ui::RgbaColor softSep = pal.divider.withAlpha(0.85f);
             CGContextSetRGBStrokeColor(ctx, softSep.r, softSep.g, softSep.b, softSep.a);
             CGContextSetLineWidth(ctx, 0.5);
             CGContextMoveToPoint(ctx, kPadX, onlineStartBodyY);
@@ -1977,30 +2192,6 @@ struct MacPopupPresenter::Impl {
         } else if (hasOfflineContent && !aiPending && layAiError.valid()) {
             drawStatusDot(ctx, kPadX, aiErrorBodyY + 7.5, 3.2, pal.warning.withAlpha(0.88f));
             layAiError.drawAt(NSMakePoint(kPadX + 12.0, aiErrorBodyY));
-        }
-    }
-
-    void drawShimmerBar(CGContextRef ctx, NSRect bounds) const {
-        if (!visible || !aiPending || bounds.size.width <= 1.0) return;
-        const ui::ThemePalette pal = ui::getThemePalette(dark);
-        const CGFloat w = bounds.size.width;
-        const CGFloat barW = w * 0.36;
-        const CGFloat x0 = -barW + static_cast<CGFloat>(shimmerPhase) * (w + barW);
-        static CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        if (!cs) return;
-        const CGFloat comps[12] = {
-            pal.accent.r, pal.accent.g, pal.accent.b, 0.0,
-            pal.accentGlow.r, pal.accentGlow.g, pal.accentGlow.b, 0.92,
-            pal.accent.r, pal.accent.g, pal.accent.b, 0.0
-        };
-        const CGFloat locs[3] = { 0.0, 0.5, 1.0 };
-        CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, 3);
-        if (grad) {
-            CGContextSaveGState(ctx);
-            CGContextClipToRect(ctx, CGRectMake(x0, 0.0, barW, bounds.size.height));
-            CGContextDrawLinearGradient(ctx, grad, CGPointMake(x0, 0.0), CGPointMake(x0 + barW, 0.0), 0);
-            CGContextRestoreGState(ctx);
-            CGGradientRelease(grad);
         }
     }
 
@@ -2061,18 +2252,48 @@ struct MacPopupPresenter::Impl {
         }
     }
 
+    CGRect toggleRectForBlockIndex(int blockIdx) const {
+        if (blockIdx < 0) return CGRectZero;
+        for (const auto& bl : dictBlockLayouts) {
+            if (static_cast<int>(bl.blockIndex) == blockIdx && !CGRectIsEmpty(bl.toggleBtnRect)) {
+                return bl.toggleBtnRect;
+            }
+        }
+        return CGRectZero;
+    }
+
+    void invalidateBodyHoverRect(int toggleIdx, bool spkHover, int alignIdx) {
+        if (!bodyView) return;
+        auto mark = [&](CGRect r, CGFloat pad) {
+            if (!CGRectIsEmpty(r)) {
+                [bodyView setNeedsDisplayInRect:NSInsetRect(NSRectFromCGRect(r), -pad, -pad)];
+            }
+        };
+        if (toggleIdx >= 0) mark(toggleRectForBlockIndex(toggleIdx), 2.5);
+        if (spkHover) mark(sentenceSpeakerRect, 3.0);
+        if (alignIdx >= 0) mark(sentenceBoxRect, 2.5);
+    }
+
     void updateBodyHoverAt(NSPoint pt) {
         int nToggle = !paragraphMode ? findToggleBlockAtBodyPoint(pt) : -1;
         bool nSSpk = !paragraphMode && CGRectContainsPoint(sentenceSpeakerRect, pt);
         int nAl = (!paragraphMode && hasAi && ai.ok && !nSSpk && nToggle < 0) ? findAlignmentAtBodyPoint(pt) : -1;
 
         if (nToggle != hoveredToggleBlockIdx || nSSpk != hoverSentenceSpeaker || nAl != hoveredAlignIdx) {
+            const int prevToggle = hoveredToggleBlockIdx;
+            const bool prevSSpk = hoverSentenceSpeaker;
+            const int prevAl = hoveredAlignIdx;
             hoveredToggleBlockIdx = nToggle;
             hoverSentenceSpeaker = nSSpk;
             hoveredAlignIdx = nAl;
             if (nToggle >= 0 || nSSpk || nAl >= 0) [[NSCursor pointingHandCursor] set];
             else [[NSCursor arrowCursor] set];
-            if (bodyView) [bodyView setNeedsDisplay:YES];
+            if (prevToggle != nToggle) {
+                invalidateBodyHoverRect(prevToggle, false, -1);
+                invalidateBodyHoverRect(nToggle, false, -1);
+            }
+            if (prevSSpk != nSSpk) invalidateBodyHoverRect(-1, true, -1);
+            if (prevAl != nAl) invalidateBodyHoverRect(-1, false, 0);
         }
     }
 
@@ -2080,13 +2301,16 @@ struct MacPopupPresenter::Impl {
         bool hadHeader = hoverHeadword || hoverLemma || hoverWordSpeaker || hoverPin || hoverParaCopy;
         bool hadBody = hoverSentenceSpeaker || hoveredToggleBlockIdx >= 0 || hoveredAlignIdx >= 0;
         if (hadHeader || hadBody) {
+            const int prevToggle = hoveredToggleBlockIdx;
+            const bool prevSSpk = hoverSentenceSpeaker;
+            const int prevAl = hoveredAlignIdx;
             hoverHeadword = hoverLemma = hoverWordSpeaker = hoverPin = hoverParaCopy = false;
             hoverSentenceSpeaker = false;
             hoveredToggleBlockIdx = -1;
             hoveredAlignIdx = -1;
             [[NSCursor arrowCursor] set];
             if (hadHeader && headerView) [headerView setNeedsDisplay:YES];
-            if (hadBody && bodyView) [bodyView setNeedsDisplay:YES];
+            if (hadBody) invalidateBodyHoverRect(prevToggle, prevSSpk, prevAl);
         }
     }
 
@@ -2217,12 +2441,96 @@ struct MacPopupPresenter::Impl {
 
 } // namespace hoverdict
 
+@implementation HoverDictPopupRootView
+- (BOOL)isFlipped { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    auto* impl = static_cast<hoverdict::MacPopupPresenter::Impl*>(self.ownerImpl);
+    if (impl) impl->handleAppearanceOrAccessibilityChanged();
+}
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    auto* impl = static_cast<hoverdict::MacPopupPresenter::Impl*>(self.ownerImpl);
+    if (impl) impl->syncChromeLayers();
+}
+@end
+
+@implementation HoverDictPopupRimView {
+    CALayer* _outerRimLayer;
+    CALayer* _innerRimLayer;
+    CGFloat _radius;
+    CGFloat _backingScale;
+}
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        _radius = 15.0;
+        _backingScale = 2.0;
+        _outerRimLayer = [CALayer layer];
+        _innerRimLayer = [CALayer layer];
+        _outerRimLayer.cornerCurve = kCACornerCurveContinuous;
+        _innerRimLayer.cornerCurve = kCACornerCurveContinuous;
+        [self.layer addSublayer:_outerRimLayer];
+        [self.layer addSublayer:_innerRimLayer];
+    }
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {}
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (void)syncRimGeometry {
+    if (!self.layer || !_outerRimLayer || !_innerRimLayer) return;
+    const CGFloat px = 1.0 / std::max<CGFloat>(1.0, _backingScale);
+    const CGRect b = NSRectToCGRect(self.bounds);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _outerRimLayer.frame = b;
+    _outerRimLayer.cornerRadius = _radius;
+    _outerRimLayer.borderWidth = px;
+
+    const CGRect innerRect = (b.size.width > px * 2.0 && b.size.height > px * 2.0)
+        ? CGRectInset(b, px, px)
+        : b;
+    _innerRimLayer.frame = innerRect;
+    _innerRimLayer.cornerRadius = std::max<CGFloat>(0.0, _radius - px);
+    _innerRimLayer.borderWidth = px;
+    [CATransaction commit];
+}
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    [self syncRimGeometry];
+}
+- (void)applyRimWithRadius:(CGFloat)radius
+                outerColor:(NSColor*)outerColor
+                innerColor:(NSColor*)innerColor
+              backingScale:(CGFloat)scale {
+    if (!self.layer || !_outerRimLayer || !_innerRimLayer) return;
+    _radius = radius;
+    _backingScale = std::max<CGFloat>(1.0, scale);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _outerRimLayer.borderColor = outerColor ? outerColor.CGColor : nil;
+    _innerRimLayer.borderColor = innerColor ? innerColor.CGColor : nil;
+    [CATransaction commit];
+    [self syncRimGeometry];
+}
+@end
+
 @implementation HoverDictPopupScrollObserver
 - (void)onScrollBoundsChanged:(NSNotification*)note {
     (void)note;
     auto* impl = static_cast<hoverdict::MacPopupPresenter::Impl*>(self.ownerImpl);
     if (impl) {
         impl->syncHeaderScrollHairline();
+    }
+}
+- (void)onAccessibilityDisplayChanged:(NSNotification*)note {
+    (void)note;
+    auto* impl = static_cast<hoverdict::MacPopupPresenter::Impl*>(self.ownerImpl);
+    if (impl) {
+        impl->handleAppearanceOrAccessibilityChanged();
     }
 }
 @end
@@ -2302,16 +2610,54 @@ struct MacPopupPresenter::Impl {
 }
 @end
 
-@implementation HoverDictPopupShimmerView
+@implementation HoverDictPopupShimmerView {
+    CAGradientLayer* _barLayer;
+    float _lastPhase;
+}
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.masksToBounds = YES;
+        _barLayer = [CAGradientLayer layer];
+        _barLayer.startPoint = CGPointMake(0.0, 0.5);
+        _barLayer.endPoint = CGPointMake(1.0, 0.5);
+        _barLayer.locations = @[ @0.0, @0.5, @1.0 ];
+        [self.layer addSublayer:_barLayer];
+        _lastPhase = 0.0f;
+    }
+    return self;
+}
 - (BOOL)isFlipped { return YES; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {}
 - (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-    auto* impl = static_cast<hoverdict::MacPopupPresenter::Impl*>(self.ownerImpl);
-    if (!impl || !impl->visible || !impl->aiPending) return;
-    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
-    if (!ctx) return;
-    impl->drawShimmerBar(ctx, self.bounds);
+- (void)updateGradientWithAccent:(const hoverdict::ui::RgbaColor&)accent
+                            glow:(const hoverdict::ui::RgbaColor&)glow {
+    if (!_barLayer) return;
+    NSColor* c0 = hoverdict::macui::toNsColor(accent, 0.0f);
+    NSColor* c1 = hoverdict::macui::toNsColor(glow, 0.92f);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _barLayer.colors = @[ (id)c0.CGColor, (id)c1.CGColor, (id)c0.CGColor ];
+    [CATransaction commit];
+}
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    [self updatePhase:_lastPhase];
+}
+- (void)updatePhase:(float)phase {
+    if (!_barLayer) return;
+    _lastPhase = phase;
+    const CGFloat w = self.bounds.size.width;
+    const CGFloat h = self.bounds.size.height;
+    if (w <= 1.0 || h <= 0.1) return;
+    const CGFloat barW = w * 0.36;
+    const CGFloat x0 = -barW + static_cast<CGFloat>(phase) * (w + barW);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _barLayer.frame = CGRectMake(x0, 0.0, barW, h);
+    [CATransaction commit];
 }
 @end
 
@@ -2321,6 +2667,7 @@ MacPopupPresenter::MacPopupPresenter() : impl_(std::make_unique<Impl>()) {}
 MacPopupPresenter::~MacPopupPresenter() {
     if (impl_ && impl_->scrollObserver) {
         [[NSNotificationCenter defaultCenter] removeObserver:impl_->scrollObserver];
+        [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:impl_->scrollObserver];
     }
     hide();
 }
@@ -2349,6 +2696,7 @@ void MacPopupPresenter::handleScrollWheelDelta(int wheelDelta) {
 void MacPopupPresenter::showOffline(uint64_t requestId, const DictEntry& entry, const OcrHit& ocrHit,
                                     const CapturedImage& capInfo, const AppConfig& cfg, bool aiPending) {
     @autoreleasepool {
+        impl_->initializingShow = true;
         impl_->ensurePanel();
         impl_->activeReqId = requestId;
         impl_->visible = true;
@@ -2358,10 +2706,11 @@ void MacPopupPresenter::showOffline(uint64_t requestId, const DictEntry& entry, 
         impl_->viewingLemma = false;
         impl_->expandedBlocks.clear();
         impl_->copiedToastActive = false;
-        impl_->dark = ui::resolveDarkTheme(cfg.theme);
+        impl_->paraLayoutDirty = false;
         impl_->uiLang = resolveUiLanguage(cfg.uiLanguage);
         impl_->targetLang = cfg.targetLanguage;
         impl_->lastCfg = cfg;
+        impl_->syncGlassAppearance();
         impl_->dict = entry;
         impl_->preLemmaDict = {};
         impl_->ocrHit = ocrHit;
@@ -2371,31 +2720,34 @@ void MacPopupPresenter::showOffline(uint64_t requestId, const DictEntry& entry, 
         impl_->aiPending = aiPending;
         impl_->aiRevealProgress = 1.0f;
         impl_->wordRect = ocrHit.wordRect;
-        impl_->monitorRect = capInfo.monitorRect;
-        impl_->workRect = capInfo.workRect;
-        impl_->isFullscreenApp = capInfo.isFullscreenApp;
-        impl_->capDpi = capInfo.dpi;
+        const PointI anchorPt{
+            !ocrHit.wordRect.empty() ? (ocrHit.wordRect.left + ocrHit.wordRect.right) / 2 : capInfo.cursorX,
+            !ocrHit.wordRect.empty() ? (ocrHit.wordRect.top + ocrHit.wordRect.bottom) / 2 : capInfo.cursorY
+        };
+        impl_->refreshLivePlacementBounds(anchorPt, capInfo);
         impl_->speaker.reset();
         impl_->clearHover();
 
         impl_->placement = computePopupPlacement(
-            ocrHit.wordRect, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp,
-            capInfo.dpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
+            ocrHit.wordRect, impl_->monitorRect, impl_->workRect, impl_->isFullscreenApp,
+            impl_->capDpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
             static_cast<float>(cfg.popupMaxHeight), 150.0f);
         impl_->buildOfflineLayouts();
         impl_->buildOnlineLayouts();
         impl_->placement = computePopupPlacement(
-            ocrHit.wordRect, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp,
-            capInfo.dpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
+            ocrHit.wordRect, impl_->monitorRect, impl_->workRect, impl_->isFullscreenApp,
+            impl_->capDpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
             static_cast<float>(cfg.popupMaxHeight), static_cast<float>(impl_->totalContentH));
 
         impl_->heightAnimating = false;
         impl_->streamingHeightLerp = false;
         impl_->currentCardH = impl_->placement.initialHeightDip;
-        impl_->syncGlassAppearance();
         impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/false);
         impl_->resetScrollToTop();
+        impl_->panel.acceptsMouseMovedEvents = YES;
         [impl_->panel orderFrontRegardless];
+        impl_->initializingShow = false;
+        impl_->syncChromeLayers();
         impl_->redrawAll();
         impl_->ensureAnimTimer();
         impl_->notifyState(true, false);
@@ -2404,6 +2756,7 @@ void MacPopupPresenter::showOffline(uint64_t requestId, const DictEntry& entry, 
 
 void MacPopupPresenter::showVisionFallbackPending(uint64_t requestId, const CapturedImage& capInfo, const AppConfig& cfg) {
     @autoreleasepool {
+        impl_->initializingShow = true;
         impl_->ensurePanel();
         impl_->activeReqId = requestId;
         impl_->visible = true;
@@ -2413,18 +2766,16 @@ void MacPopupPresenter::showVisionFallbackPending(uint64_t requestId, const Capt
         impl_->viewingLemma = false;
         impl_->expandedBlocks.clear();
         impl_->copiedToastActive = false;
-        impl_->dark = ui::resolveDarkTheme(cfg.theme);
+        impl_->paraLayoutDirty = false;
         impl_->uiLang = resolveUiLanguage(cfg.uiLanguage);
         impl_->targetLang = cfg.targetLanguage;
         impl_->lastCfg = cfg;
+        impl_->syncGlassAppearance();
         impl_->dict = {};
         impl_->ocrHit = {};
         impl_->ocrHit.wordRect = { capInfo.cursorX - 24, capInfo.cursorY - 12, capInfo.cursorX + 24, capInfo.cursorY + 12 };
         impl_->wordRect = impl_->ocrHit.wordRect;
-        impl_->monitorRect = capInfo.monitorRect;
-        impl_->workRect = capInfo.workRect;
-        impl_->isFullscreenApp = capInfo.isFullscreenApp;
-        impl_->capDpi = capInfo.dpi;
+        impl_->refreshLivePlacementBounds({ capInfo.cursorX, capInfo.cursorY }, capInfo);
         impl_->ai = {};
         impl_->aiErrorText.clear();
         impl_->hasAi = false;
@@ -2433,23 +2784,25 @@ void MacPopupPresenter::showVisionFallbackPending(uint64_t requestId, const Capt
         impl_->clearHover();
 
         impl_->placement = computePopupPlacement(
-            impl_->wordRect, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp,
-            capInfo.dpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
+            impl_->wordRect, impl_->monitorRect, impl_->workRect, impl_->isFullscreenApp,
+            impl_->capDpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
             static_cast<float>(cfg.popupMaxHeight), 110.0f);
         impl_->buildOfflineLayouts();
         impl_->buildOnlineLayouts();
         impl_->placement = computePopupPlacement(
-            impl_->wordRect, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp,
-            capInfo.dpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
+            impl_->wordRect, impl_->monitorRect, impl_->workRect, impl_->isFullscreenApp,
+            impl_->capDpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
             static_cast<float>(cfg.popupMaxHeight), static_cast<float>(impl_->totalContentH));
 
         impl_->heightAnimating = false;
         impl_->streamingHeightLerp = false;
         impl_->currentCardH = impl_->placement.initialHeightDip;
-        impl_->syncGlassAppearance();
         impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/false);
         impl_->resetScrollToTop();
+        impl_->panel.acceptsMouseMovedEvents = YES;
         [impl_->panel orderFrontRegardless];
+        impl_->initializingShow = false;
+        impl_->syncChromeLayers();
         impl_->redrawAll();
         impl_->ensureAnimTimer();
         impl_->notifyState(true, false);
@@ -2583,6 +2936,13 @@ void MacPopupPresenter::updateAnchorWordRect(uint64_t requestId, const RectI& wo
             wordRect.bottom > cardR.top - 2 && wordRect.top < cardR.bottom + 2;
         if (overlaps) {
             @autoreleasepool {
+                platform::refreshDisplayCache();
+                const auto liveDisp = platform::getDisplayInfoAtPoint({
+                    (wordRect.left + wordRect.right) / 2,
+                    (wordRect.top + wordRect.bottom) / 2
+                });
+                if (!liveDisp.monitorRect.empty()) impl_->monitorRect = liveDisp.monitorRect;
+                if (!liveDisp.workRect.empty()) impl_->workRect = liveDisp.workRect;
                 impl_->placement = computePopupPlacement(
                     impl_->wordRect, impl_->monitorRect, impl_->workRect, impl_->isFullscreenApp,
                     impl_->capDpi, static_cast<float>(impl_->lastCfg.popupWidth),
@@ -2624,6 +2984,7 @@ void MacPopupPresenter::showParagraphPending(uint64_t requestId, const RectI& re
                                              const CapturedImage& capInfo, const AppConfig& cfg,
                                              const std::string& providerLabel) {
     @autoreleasepool {
+        impl_->initializingShow = true;
         impl_->ensurePanel();
         impl_->activeReqId = requestId;
         impl_->visible = true;
@@ -2631,14 +2992,17 @@ void MacPopupPresenter::showParagraphPending(uint64_t requestId, const RectI& re
         impl_->visionFallbackPending = false;
         impl_->pinned = false;
         impl_->copiedToastActive = false;
-        impl_->dark = ui::resolveDarkTheme(cfg.theme);
+        impl_->paraLayoutDirty = false;
         impl_->uiLang = resolveUiLanguage(cfg.uiLanguage);
         impl_->targetLang = cfg.targetLanguage;
         impl_->lastCfg = cfg;
+        impl_->syncGlassAppearance();
         impl_->wordRect = regionRect;
-        impl_->monitorRect = capInfo.monitorRect;
-        impl_->workRect = capInfo.workRect;
-        impl_->isFullscreenApp = capInfo.isFullscreenApp;
+        const PointI regionCenter{
+            (regionRect.left + regionRect.right) / 2,
+            (regionRect.top + regionRect.bottom) / 2
+        };
+        impl_->refreshLivePlacementBounds(regionCenter, capInfo);
         impl_->paraProviderLabel = providerLabel;
         impl_->paraText.clear();
         impl_->paraStatusText.clear();
@@ -2648,22 +3012,24 @@ void MacPopupPresenter::showParagraphPending(uint64_t requestId, const RectI& re
         impl_->clearHover();
 
         impl_->placement = computeSidePopupPlacement(
-            regionRect, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp,
-            capInfo.dpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
+            regionRect, impl_->monitorRect, impl_->workRect, impl_->isFullscreenApp,
+            impl_->capDpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
             static_cast<float>(cfg.popupMaxHeight), 140.0f);
         impl_->buildParagraphLayouts();
         impl_->placement = computeSidePopupPlacement(
-            regionRect, capInfo.monitorRect, capInfo.workRect, capInfo.isFullscreenApp,
-            capInfo.dpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
+            regionRect, impl_->monitorRect, impl_->workRect, impl_->isFullscreenApp,
+            impl_->capDpi, static_cast<float>(cfg.popupWidth), static_cast<float>(cfg.popupMinHeight),
             static_cast<float>(cfg.popupMaxHeight), static_cast<float>(impl_->totalContentH));
 
         impl_->heightAnimating = false;
         impl_->streamingHeightLerp = false;
         impl_->currentCardH = impl_->placement.initialHeightDip;
-        impl_->syncGlassAppearance();
         impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/false);
         impl_->resetScrollToTop();
+        impl_->panel.acceptsMouseMovedEvents = YES;
         [impl_->panel orderFrontRegardless];
+        impl_->initializingShow = false;
+        impl_->syncChromeLayers();
         impl_->redrawAll();
         impl_->ensureAnimTimer();
         impl_->notifyState(true, true);
@@ -2676,22 +3042,24 @@ void MacPopupPresenter::appendParagraphStreamChunk(uint64_t requestId, const std
         const bool wasEmpty = impl_->paraText.empty();
         impl_->paraText += deltaUtf8;
         if (wasEmpty) {
+            impl_->paraLayoutDirty = false;
             impl_->buildParagraphLayouts();
+            CGFloat desiredH = std::clamp<CGFloat>(impl_->totalContentH,
+                                                   static_cast<CGFloat>(impl_->lastCfg.popupMinHeight),
+                                                   static_cast<CGFloat>(impl_->placement.maxExpandHeightDip));
+            impl_->syncSubviewFrames(impl_->placement.cardWidthDip, impl_->currentCardH, true);
+            if (std::fabs(desiredH - impl_->currentCardH) > 0.45) {
+                impl_->animTargetH = desiredH;
+                impl_->heightAnimating = false;
+                impl_->streamingHeightLerp = true;
+            }
+            impl_->ensureAnimTimer();
+            impl_->redrawAll();
         } else {
-            impl_->updateParagraphBodyLayout();
+            // Coalesce bursty SSE tokens to at most one NSTextStorage/NSLayoutManager rebuild per VBlank tick.
+            impl_->paraLayoutDirty = true;
+            impl_->ensureAnimTimer();
         }
-        CGFloat desiredH = std::clamp<CGFloat>(impl_->totalContentH,
-                                               static_cast<CGFloat>(impl_->lastCfg.popupMinHeight),
-                                               static_cast<CGFloat>(impl_->placement.maxExpandHeightDip));
-        impl_->syncSubviewFrames(impl_->placement.cardWidthDip, impl_->currentCardH, true);
-        if (std::fabs(desiredH - impl_->currentCardH) > 0.45) {
-            impl_->animTargetH = desiredH;
-            impl_->heightAnimating = false;
-            impl_->streamingHeightLerp = true;
-        }
-        impl_->ensureAnimTimer();
-        if (wasEmpty) impl_->redrawAll();
-        else if (impl_->bodyView) [impl_->bodyView setNeedsDisplay:YES];
     }
 }
 
@@ -2701,6 +3069,7 @@ void MacPopupPresenter::finishParagraphStream(uint64_t requestId, bool ok,
     if (requestId != impl_->activeReqId || !impl_->visible || !impl_->paragraphMode) return;
     @autoreleasepool {
         impl_->aiPending = false;
+        impl_->paraLayoutDirty = false;
         if (!finalProviderLabel.empty()) impl_->paraProviderLabel = finalProviderLabel;
         impl_->paraError = !ok;
         impl_->paraStatusText = errorMessage;
@@ -2730,14 +3099,19 @@ void MacPopupPresenter::speakWord() {
 void MacPopupPresenter::hide() {
     @autoreleasepool {
         impl_->visible = false;
+        impl_->initializingShow = false;
         impl_->pinned = false;
         impl_->aiPending = false;
+        impl_->paraLayoutDirty = false;
         impl_->heightAnimating = false;
         impl_->streamingHeightLerp = false;
         impl_->speaker.reset();
         impl_->clearHover();
         impl_->animPacer.stop();
-        if (impl_->panel) [impl_->panel orderOut:nil];
+        if (impl_->panel) {
+            impl_->panel.acceptsMouseMovedEvents = NO;
+            [impl_->panel orderOut:nil];
+        }
         impl_->releaseCachedLayouts();
     }
     impl_->notifyState(false, false);

@@ -262,6 +262,7 @@ void testWebSocketTransportAndSessionLifecycle() {
         hLt.startGemini(RealtimeStreamKind::GeminiLiveTranslate, 0, 0, 0, 1);
         hLt.pushVoiced(200);
         EXPECT_TRUE(holdOpenTurnGate.waitEntered(1));
+        EXPECT_TRUE(hLt.waitUntil([&]() { return hLt.finals.size() == 3u && !hLt.turns.empty() && !hLt.turns.back().isFinal; }));
         hLt.session.updateSessionContext("The Selfish Gene, Dawkins", {}, "Context: Dawkins.");
         hLt.pushSilence(500);
         EXPECT_TRUE(hLt.waitForSetups(2));

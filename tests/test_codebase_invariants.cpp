@@ -310,12 +310,20 @@ void testNonBlockingUiSourceInvariants() {
     collectSourceFilesRecursive(srcRoot / "ui" / "macos", macUiFiles, false, false, true);
     EXPECT_TRUE(macUiFiles.size() >= 8);
     const Rule macUiRules[] = {
-        { "1.0 / 60.0",   nullptr, "Hardcoded 60Hz NSTimer caps are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
-        { "1.0/60.0",     nullptr, "Hardcoded 60Hz NSTimer caps are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
-        { "1.0f / 60.0f", nullptr, "Hardcoded 60Hz timer caps are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
-        { "0.016",        nullptr, "Hardcoded ~16.6ms (60Hz) timer intervals are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
+        { "1.0 / 60.0",             nullptr, "Hardcoded 60Hz NSTimer caps are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
+        { "1.0/60.0",               nullptr, "Hardcoded 60Hz NSTimer caps are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
+        { "1.0f / 60.0f",           nullptr, "Hardcoded 60Hz timer caps are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
+        { "0.016",                  nullptr, "Hardcoded ~16.6ms (60Hz) timer intervals are forbidden in src/ui/macos/; use macui::MacDisplayFramePacer" },
+        { "showsBaselineSeparator", nullptr, "Deprecated NSToolbar.showsBaselineSeparator is forbidden; use window.titlebarSeparatorStyle" },
     };
     checkRules(macUiFiles, macUiRules, sizeof(macUiRules) / sizeof(macUiRules[0]), "macOS UI native-Hz");
+    {
+        const std::string mainWinMac = stripCppComments(readFileUtf8(srcRoot / "ui" / "macos" / "macos_main_window.mm"));
+        if (mainWinMac.find("NSTrackingActiveAlways") != std::string::npos) {
+            std::cerr << "[FAIL] macOS idle mouse invariant violated in macos_main_window.mm: use NSTrackingActiveInKeyWindow so unfocused Main Window does not wake on mouse move\n";
+            ++gFailures;
+        }
+    }
 
     std::vector<std::filesystem::path> nonMacUiFiles;
     collectSourceFilesRecursive(srcRoot / "ui", nonMacUiFiles, false, true);
@@ -344,8 +352,17 @@ void testNonBlockingUiSourceInvariants() {
         { ".detach(",               nullptr, "Input hook layer must never spawn detached threads" },
         { "SetupDiGetClassDevs",    nullptr, "SetupAPI PnP registry enumeration is forbidden in input hook layer (risks LowLevelHooksTimeout)" },
         { "CGEventCreate(nullptr)", nullptr, "Use CGEventGetLocation(event) or display cursor query instead of CGEventCreate(nullptr) IPC in event taps" },
+        { "CGCursorIsVisible",      nullptr, "Deprecated CGCursorIsVisible() stub is forbidden; use event-driven mouselook cursor-lock tracking" },
+        { "NSEventMaskPressure",    nullptr, "Do not install AppKit NSEventMaskPressure monitors in input layer; use on-demand forceGestureTap" },
     };
     checkRules(allInputFiles, inputHookRules, sizeof(inputHookRules) / sizeof(inputHookRules[0]), "Input hook non-blocking");
+
+    std::vector<std::filesystem::path> macPlatformFiles;
+    collectSourceFilesRecursive(srcRoot / "platform" / "macos", macPlatformFiles, false, false, true);
+    const Rule macPlatformRules[] = {
+        { "CGCursorIsVisible", nullptr, "Deprecated CGCursorIsVisible() stub is forbidden on macOS" },
+    };
+    checkRules(macPlatformFiles, macPlatformRules, sizeof(macPlatformRules) / sizeof(macPlatformRules[0]), "macOS platform SDK compliance");
 }
 
 void testCrossPlatformSourceInvariants() {

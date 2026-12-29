@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace hoverdict {
 namespace platform {
@@ -29,18 +30,57 @@ std::string nsStrUtf8(NSString* s, const char* fallback = "") {
     return p ? std::string(p) : (fallback ? std::string(fallback) : std::string{});
 }
 
+struct MacWsSendWait {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::string err;
+};
+
 struct MacWsShared {
     std::mutex mu;
     std::condition_variable openCv;
     bool openResolved = false;
     bool openOk = false;
     std::string openError;
+    std::vector<std::shared_ptr<MacWsSendWait>> activeSendWaits;
 
     std::atomic<bool> open{ false };
     std::atomic<bool> closing{ false };
 
     std::mutex cbMu;
     WebSocketCallbacks cbs;
+
+    bool registerSendWait(const std::shared_ptr<MacWsSendWait>& sw) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (closing.load(std::memory_order_acquire) || !open.load(std::memory_order_acquire)) {
+            return false;
+        }
+        activeSendWaits.push_back(sw);
+        return true;
+    }
+
+    void unregisterSendWait(const std::shared_ptr<MacWsSendWait>& sw) {
+        std::lock_guard<std::mutex> lk(mu);
+        activeSendWaits.erase(
+            std::remove(activeSendWaits.begin(), activeSendWaits.end(), sw),
+            activeSendWaits.end());
+    }
+
+    void wakeSendWaiters() {
+        std::vector<std::shared_ptr<MacWsSendWait>> waits;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            waits = activeSendWaits;
+        }
+        for (const auto& sw : waits) {
+            if (!sw) continue;
+            {
+                std::lock_guard<std::mutex> slk(sw->mu);
+            }
+            sw->cv.notify_all();
+        }
+    }
 
     void notifyText(const std::string& msg) {
         std::function<void(const std::string&)> fn;
@@ -127,6 +167,7 @@ didOpenWithProtocol:(NSString*)protocol {
         reasonStr.assign(static_cast<const char*>(reason.bytes), reason.length);
     }
     _shared->open.store(false, std::memory_order_release);
+    _shared->wakeSendWaiters();
     {
         std::lock_guard<std::mutex> lk(_shared->mu);
         if (!_shared->openResolved) {
@@ -146,6 +187,7 @@ didOpenWithProtocol:(NSString*)protocol {
     (void)session;
     if (!_shared) return;
     _shared->open.store(false, std::memory_order_release);
+    _shared->wakeSendWaiters();
     std::string errMsg = (error && error.localizedDescription)
         ? hoverdict::platform::nsStrUtf8(error.localizedDescription, "WebSocket disconnected")
         : "WebSocket disconnected";
@@ -297,11 +339,14 @@ struct WebSocketClient::Impl {
                         outError = "Cancelled";
                         break;
                     }
-                    if (monotonicMs() >= deadline) {
+                    const uint64_t now = monotonicMs();
+                    if (now >= deadline) {
                         outError = "WebSocket handshake timed out";
                         break;
                     }
-                    st->openCv.wait_for(lk, std::chrono::milliseconds(20));
+                    const uint64_t remMs = deadline - now;
+                    const uint64_t waitMs = cancelFlag ? std::min<uint64_t>(remMs, 35ULL) : remMs;
+                    st->openCv.wait_for(lk, std::chrono::milliseconds(waitMs));
                 }
                 if (st->openResolved) {
                     ok = st->openOk;
@@ -335,13 +380,16 @@ struct WebSocketClient::Impl {
             return false;
         }
 
-        struct SendWait {
-            std::mutex mu;
-            std::condition_variable cv;
-            bool done = false;
-            std::string err;
-        };
-        auto sw = std::make_shared<SendWait>();
+        auto sw = std::make_shared<MacWsSendWait>();
+        if (!st->registerSendWait(sw)) {
+            outError = "WebSocket closed";
+            return false;
+        }
+        struct UnregGuard {
+            std::shared_ptr<MacWsShared> st;
+            std::shared_ptr<MacWsSendWait> sw;
+            ~UnregGuard() { st->unregisterSendWait(sw); }
+        } unreg{ st, sw };
 
         [activeTask sendMessage:msg completionHandler:^(NSError* error) {
             {
@@ -357,15 +405,17 @@ struct WebSocketClient::Impl {
         const uint64_t deadline = monotonicMs() + 10000ULL;
         std::unique_lock<std::mutex> lk(sw->mu);
         while (!sw->done) {
-            if (st->closing.load(std::memory_order_acquire)) {
+            if (st->closing.load(std::memory_order_acquire) ||
+                !st->open.load(std::memory_order_acquire)) {
                 outError = "WebSocket closed";
                 return false;
             }
-            if (monotonicMs() >= deadline) {
+            const uint64_t now = monotonicMs();
+            if (now >= deadline) {
                 outError = "WebSocket send timed out";
                 return false;
             }
-            sw->cv.wait_for(lk, std::chrono::milliseconds(20));
+            sw->cv.wait_for(lk, std::chrono::milliseconds(deadline - now));
         }
         if (!sw->err.empty()) {
             outError = sw->err;
@@ -391,6 +441,7 @@ struct WebSocketClient::Impl {
             st->closing.store(true, std::memory_order_release);
             st->open.store(false, std::memory_order_release);
             st->openCv.notify_all();
+            st->wakeSendWaiters();
         }
         if (oldTask) {
             [oldTask cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];

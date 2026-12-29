@@ -24,6 +24,11 @@ constexpr CGFloat kMaxWidth = 372.0;
 struct RowLayout {
     size_t entryIdx = 0;
     NSRect rect = NSZeroRect;
+    NSString* nsTitle = nil;
+    NSString* nsKey = nil;
+    CGFloat titleH = 0.0;
+    CGFloat keyW = 0.0;
+    CGFloat keyH = 0.0;
 };
 
 } // namespace
@@ -89,18 +94,22 @@ struct RowLayout {
     for (size_t i = 0; i < _entries.size(); ++i) {
         const auto& e = _entries[i];
         if (e.isSeparator) {
-            _rows.push_back({ i, NSMakeRect(0, y, 0, kSepHeight) });
+            _rows.push_back({ i, NSMakeRect(0, y, 0, kSepHeight), nil, nil, 0.0, 0.0, 0.0 });
             y += kSepHeight;
         } else {
             NSString* nsTitle = hoverdict::macui::nsFromUtf8(e.title);
+            NSSize ts = [nsTitle sizeWithAttributes:titleAttrs];
             CGFloat w = kMenuPadX * 2.0 + kRowInsetX * 2.0 + leftGutter +
-                        std::ceil([nsTitle sizeWithAttributes:titleAttrs].width) + 10.0;
+                        std::ceil(ts.width) + 10.0;
+            NSString* nsKey = nil;
+            NSSize ks = NSZeroSize;
             if (!e.shortcutHint.empty()) {
-                NSString* nsKey = hoverdict::macui::nsFromUtf8(e.shortcutHint);
-                w += kShortcutGap + std::ceil([nsKey sizeWithAttributes:keyAttrs].width);
+                nsKey = hoverdict::macui::nsFromUtf8(e.shortcutHint);
+                ks = [nsKey sizeWithAttributes:keyAttrs];
+                w += kShortcutGap + std::ceil(ks.width);
             }
             maxRowW = std::max(maxRowW, w);
-            _rows.push_back({ i, NSMakeRect(0, y, 0, kRowHeight) });
+            _rows.push_back({ i, NSMakeRect(0, y, 0, kRowHeight), nsTitle, nsKey, ts.height, std::ceil(ks.width), ks.height });
             y += kRowHeight;
         }
     }
@@ -233,43 +242,43 @@ struct RowLayout {
         CGFloat rightLimit = self.bounds.size.width - kMenuPadX - kRowInsetX - 2.0;
 
         if (e.checkable && e.checked) {
-            if (NSImage* chk = hoverdict::macui::symbolImage(@"checkmark", nil, 11.0)) {
-                NSRect imgR = NSMakeRect(kMenuPadX + kRowInsetX + 1.0,
-                                         r.rect.origin.y + std::round((r.rect.size.height - 12.0) * 0.5),
-                                         12.0, 12.0);
-                NSImage* drawImg = [NSImage imageWithSize:NSMakeSize(12.0, 12.0) flipped:NO drawingHandler:^BOOL(NSRect dst) {
-                    [chk drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-                    [(sel ? textSelected : textNormal) setFill];
-                    NSRectFillUsingOperation(dst, NSCompositingOperationSourceAtop);
-                    return YES;
-                }];
-                [drawImg drawInRect:imgR fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0
-                     respectFlipped:YES hints:nil];
+            CGContextRef cg = [[NSGraphicsContext currentContext] CGContext];
+            if (cg) {
+                const CGFloat cx = kMenuPadX + kRowInsetX + 2.0;
+                const CGFloat cy = r.rect.origin.y + r.rect.size.height * 0.5;
+                CGContextSaveGState(cg);
+                [(sel ? textSelected : textNormal) setStroke];
+                CGContextSetLineWidth(cg, 1.65);
+                CGContextSetLineCap(cg, kCGLineCapRound);
+                CGContextSetLineJoin(cg, kCGLineJoinRound);
+                CGContextBeginPath(cg);
+                CGContextMoveToPoint(cg, cx + 0.5, cy + 0.3);
+                CGContextAddLineToPoint(cg, cx + 3.4, cy + 3.3);
+                CGContextAddLineToPoint(cg, cx + 8.8, cy - 3.3);
+                CGContextStrokePath(cg);
+                CGContextRestoreGState(cg);
             }
         }
 
-        if (!e.shortcutHint.empty()) {
-            NSString* nsKey = hoverdict::macui::nsFromUtf8(e.shortcutHint);
+        if (r.nsKey) {
             NSDictionary* kAttrs = @{
                 NSFontAttributeName : keyFont,
                 NSForegroundColorAttributeName : (sel ? keySelected : keyNormal)
             };
-            NSSize ks = [nsKey sizeWithAttributes:kAttrs];
-            CGFloat kx = rightLimit - std::ceil(ks.width);
-            CGFloat ky = r.rect.origin.y + std::round((r.rect.size.height - ks.height) * 0.5) - 0.5;
-            [nsKey drawAtPoint:NSMakePoint(kx, ky) withAttributes:kAttrs];
+            CGFloat kx = rightLimit - r.keyW;
+            CGFloat ky = r.rect.origin.y + std::round((r.rect.size.height - r.keyH) * 0.5) - 0.5;
+            [r.nsKey drawAtPoint:NSMakePoint(kx, ky) withAttributes:kAttrs];
             rightLimit = kx - 10.0;
         }
 
-        NSString* nsTitle = hoverdict::macui::nsFromUtf8(e.title);
+        NSString* nsTitle = r.nsTitle ? r.nsTitle : hoverdict::macui::nsFromUtf8(e.title);
         NSDictionary* tAttrs = @{
             NSFontAttributeName : titleFont,
             NSForegroundColorAttributeName : (sel ? textSelected : textNormal),
             NSParagraphStyleAttributeName : ps
         };
-        NSSize ts = [nsTitle sizeWithAttributes:tAttrs];
-        CGFloat ty = r.rect.origin.y + std::round((r.rect.size.height - ts.height) * 0.5) - 0.5;
-        NSRect tRect = NSMakeRect(textX, ty, std::max<CGFloat>(20.0, rightLimit - textX), std::ceil(ts.height) + 2.0);
+        CGFloat ty = r.rect.origin.y + std::round((r.rect.size.height - r.titleH) * 0.5) - 0.5;
+        NSRect tRect = NSMakeRect(textX, ty, std::max<CGFloat>(20.0, rightLimit - textX), std::ceil(r.titleH) + 2.0);
         [nsTitle drawInRect:tRect withAttributes:tAttrs];
     }
 }
@@ -314,7 +323,7 @@ struct MacStatusMenuPanel::Impl {
         panel.hidesOnDeactivate = NO;
         panel.canHide = NO;
         panel.worksWhenModal = YES;
-        panel.level = NSPopUpMenuWindowLevel + 1;
+        panel.level = NSPopUpMenuWindowLevel + 2;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
                                    NSWindowCollectionBehaviorTransient |
@@ -324,7 +333,7 @@ struct MacStatusMenuPanel::Impl {
         panel.backgroundColor = [NSColor clearColor];
         panel.ignoresMouseEvents = NO;
         panel.sharingType = NSWindowSharingNone;
-        panel.acceptsMouseMovedEvents = YES;
+        panel.acceptsMouseMovedEvents = NO;
 
         NSRect bounds = NSMakeRect(0, 0, frame.size.width, frame.size.height);
         glassSurface = macui::makeGlassSurface(bounds, kCornerRadius, /*interactive=*/false,
@@ -351,6 +360,7 @@ struct MacStatusMenuPanel::Impl {
             anchorButton = nil;
         }
         if (panel && visible) {
+            panel.acceptsMouseMovedEvents = NO;
             [panel orderOut:nil];
         }
         visible = false;
@@ -510,6 +520,7 @@ void MacStatusMenuPanel::toggle(NSStatusBarButton* anchorButton,
         impl_->anchorButton = anchorButton;
         if (anchorButton) anchorButton.highlighted = YES;
         impl_->visible = true;
+        impl_->panel.acceptsMouseMovedEvents = YES;
         [impl_->panel orderFrontRegardless];
         impl_->installMonitors();
     }

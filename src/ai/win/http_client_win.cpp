@@ -466,7 +466,11 @@ public:
                 outErr = std::string(activeStep) + " timed out" + describePhaseTag(activePhase);
                 return false;
             }
-            DWORD slice = static_cast<DWORD>(std::min<uint64_t>(pollSliceMs, activeDeadline - now));
+            const uint64_t remainingMs = activeDeadline - now;
+            const uint64_t waitMs = cancelFlag
+                ? std::min<uint64_t>(remainingMs, std::min<uint64_t>(35ULL, std::max<uint64_t>(1ULL, pollSliceMs)))
+                : std::min<uint64_t>(remainingMs, 0x7FFFFFFFULL);
+            DWORD slice = static_cast<DWORD>(waitMs);
             if (WaitForSingleObject(state_.stepEvent, slice) == WAIT_OBJECT_0) {
                 DWORD st = state_.lastStatus.load(std::memory_order_acquire);
                 if (st == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
@@ -731,7 +735,7 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
         WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
     };
     bool cancelled = false;
-    if (!req.sendAndReceive(headers, body, transportDeadline, hdrDeadline, 15, cancelFlag, cancelled, resp.error)) {
+    if (!req.sendAndReceive(headers, body, transportDeadline, hdrDeadline, 35, cancelFlag, cancelled, resp.error)) {
         if (!cancelled && req.hasTransportFailure()) evictConnection();
         return resp;
     }
@@ -746,7 +750,7 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
             : hdrDeadline;
         DWORD read = 0;
         std::string chunkErr;
-        int rc = req.readChunk(chunk, maxReadBytes, stepDeadline, 15, cancelFlag, read, cancelled, chunkErr);
+        int rc = req.readChunk(chunk, maxReadBytes, stepDeadline, 35, cancelFlag, read, cancelled, chunkErr);
         if (rc == 0) break;
         if (rc < 0) {
             resp.error = chunkErr;
@@ -826,7 +830,7 @@ HttpDownloadResult httpDownloadFile(const std::string& url, const std::wstring& 
         if (!req.openIsolated(u, L"GET", 10000, 15000, 30000, 60000, res.error)) return res;
 
         uint64_t now0 = GetTickCount64();
-        if (!req.sendAndReceive(headers, nullptr, now0 + 30000, now0 + 45000, 20,
+        if (!req.sendAndReceive(headers, nullptr, now0 + 30000, now0 + 45000, 35,
                                 cancelFlag, res.cancelled, res.error)) {
             if (res.cancelled && deletePartOnCancel) DeleteFileW(partPath.c_str());
             return res;
@@ -867,7 +871,7 @@ HttpDownloadResult httpDownloadFile(const std::string& url, const std::wstring& 
         while (true) {
             DWORD read = 0;
             int rc = req.readChunk(chunk, static_cast<DWORD>(chunk.size()), GetTickCount64() + 60000,
-                                   20, cancelFlag, read, res.cancelled, res.error);
+                                   35, cancelFlag, read, res.cancelled, res.error);
             if (rc == 0) { res.ok = true; break; }
             if (rc < 0) break;
 

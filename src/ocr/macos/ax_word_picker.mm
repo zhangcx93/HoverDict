@@ -163,13 +163,22 @@ OcrHit tryAxWordPickupAtPoint(int cursorX,
 
         AXUIElementSetMessagingTimeout(elem, 0.08f);
 
-        // Skip explicit AXImage roles so Vision OCR + VLM handle embedded images
+        // Skip non-text container and explicit image roles immediately so Vision OCR + VLM handle
+        // embedded images and non-AX Electron/Canvas/Game containers avoid extra XPC round-trips.
         CFTypeRef roleRef = nullptr;
         if (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute, &roleRef) == kAXErrorSuccess && roleRef) {
-            bool isImg = (CFGetTypeID(roleRef) == CFStringGetTypeID()) &&
-                         CFEqual(static_cast<CFStringRef>(roleRef), kAXImageRole);
+            bool skipRole = false;
+            if (CFGetTypeID(roleRef) == CFStringGetTypeID()) {
+                CFStringRef r = static_cast<CFStringRef>(roleRef);
+                skipRole = CFEqual(r, kAXImageRole) ||
+                           CFEqual(r, kAXScrollAreaRole) ||
+                           CFEqual(r, kAXWindowRole) ||
+                           CFEqual(r, kAXSplitGroupRole) ||
+                           CFEqual(r, kAXToolbarRole) ||
+                           CFEqual(r, kAXMenuBarRole);
+            }
             CFRelease(roleRef);
-            if (isImg) {
+            if (skipRole) {
                 CFRelease(elem);
                 return hit;
             }

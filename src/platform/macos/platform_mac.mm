@@ -1,4 +1,5 @@
 #include "platform/platform.h"
+#include "platform/macos/cursor_state_mac.h"
 #include "common/utf8.h"
 
 #import <AppKit/AppKit.h>
@@ -11,11 +12,13 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -201,7 +204,11 @@ std::vector<std::string> detectSystemNpuDevices() {
     return names;
 }
 
-TouchpadCapabilities detectTouchpadCapabilities() {
+namespace {
+
+std::atomic<bool> gMacMouselookCursorLocked{ false };
+
+TouchpadCapabilities queryTouchpadCapabilitiesUncached() {
     TouchpadCapabilities caps{};
 
     // 1) Built-in MacBook trackpad & external Bluetooth/USB Apple Magic Trackpad
@@ -266,25 +273,88 @@ TouchpadCapabilities detectTouchpadCapabilities() {
     return caps;
 }
 
-uint32_t toSimplifiedChineseCodepoint(uint32_t cp) {
-    if (cp < 0x3400 || cp > 0x9FFF) return cp;
-    @autoreleasepool {
-        unichar ch = static_cast<unichar>(cp);
-        NSString* s = [NSString stringWithCharacters:&ch length:1];
-        NSString* simp = [s stringByApplyingTransform:@"Traditional-Simplified" reverse:NO];
-        if (simp && simp.length >= 1) {
-            return static_cast<uint32_t>([simp characterAtIndex:0]);
+} // namespace
+
+TouchpadCapabilities detectTouchpadCapabilities() {
+    static std::mutex sMu;
+    static TouchpadCapabilities sCached{};
+    static uint64_t sCachedAtMs = 0;
+    static bool sInitialized = false;
+
+    const uint64_t now = monotonicMs();
+    {
+        std::lock_guard<std::mutex> lk(sMu);
+        if (sInitialized && now >= sCachedAtMs && (now - sCachedAtMs) < 60000ULL) {
+            return sCached;
         }
     }
-    return cp;
+    TouchpadCapabilities fresh = queryTouchpadCapabilitiesUncached();
+    {
+        std::lock_guard<std::mutex> lk(sMu);
+        sCached = fresh;
+        sCachedAtMs = now;
+        sInitialized = true;
+    }
+    return fresh;
+}
+
+uint32_t toSimplifiedChineseCodepoint(uint32_t cp) {
+    static constexpr uint32_t kBase = 0x3400u;
+    static constexpr uint32_t kEnd  = 0x9FFFu;
+    static constexpr uint32_t kCount = kEnd - kBase + 1u;
+    if (cp < kBase || cp > kEnd) return cp;
+
+    static uint16_t sTable[kCount];
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+        for (uint32_t i = 0; i < kCount; ++i) {
+            sTable[i] = static_cast<uint16_t>(kBase + i);
+        }
+        @autoreleasepool {
+            // Separate each codepoint with '\n' so ICU "Traditional-Simplified" processes all
+            // 27,648 BMP CJK codepoints in a single batch call without cross-character phrase rules.
+            std::vector<unichar> inBuf(static_cast<size_t>(kCount) * 2u);
+            for (uint32_t i = 0; i < kCount; ++i) {
+                inBuf[static_cast<size_t>(i) * 2u] = static_cast<unichar>(kBase + i);
+                inBuf[static_cast<size_t>(i) * 2u + 1u] = static_cast<unichar>('\n');
+            }
+            NSString* src = [[NSString alloc] initWithCharacters:inBuf.data() length:inBuf.size()];
+            NSString* simp = [src stringByApplyingTransform:@"Traditional-Simplified" reverse:NO];
+            if (simp && simp.length > 0) {
+                const NSUInteger len = simp.length;
+                std::vector<unichar> outBuf(len);
+                [simp getCharacters:outBuf.data() range:NSMakeRange(0, len)];
+                uint32_t idx = 0;
+                NSUInteger segStart = 0;
+                for (NSUInteger p = 0; p < len && idx < kCount; ++p) {
+                    if (outBuf[p] == static_cast<unichar>('\n')) {
+                        if (p == segStart + 1u) {
+                            sTable[idx] = static_cast<uint16_t>(outBuf[segStart]);
+                        }
+                        segStart = p + 1u;
+                        ++idx;
+                    }
+                }
+            }
+        }
+    });
+    return static_cast<uint32_t>(sTable[cp - kBase]);
 }
 
 void setCurrentThreadLowPriority() {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 }
 
+void setMacMouselookCursorLocked(bool locked) {
+    gMacMouselookCursorLocked.store(locked, std::memory_order_release);
+}
+
+bool isMacMouselookCursorLocked() {
+    return gMacMouselookCursorLocked.load(std::memory_order_acquire);
+}
+
 bool isCursorVisible() {
-    return CGCursorIsVisible() != 0;
+    return !isMacMouselookCursorLocked();
 }
 
 ScopedThreadInit::ScopedThreadInit(bool /*comMta*/) : initialized_(false) {}

@@ -130,7 +130,7 @@ public:
 
 private:
     void notifyLocked(std::unique_lock<std::mutex>& lk);
-    void joinWorkerIfDone();
+    void joinWorkerIfDone() const;
 
     mutable std::mutex mu_;
     UpdateSnapshot state_;
@@ -138,7 +138,10 @@ private:
     uint64_t nextObserverId_ = 0;
     std::vector<std::pair<uint64_t, Observer>> extraObservers_;
     std::atomic<bool> cancelFlag_{ false };
-    std::thread worker_;
+    bool shuttingDown_ = false;
+    uint32_t cancellingCount_ = 0;
+    uint64_t cancelEpoch_ = 0;
+    mutable std::thread worker_;
 };
 
 } // namespace hoverdict

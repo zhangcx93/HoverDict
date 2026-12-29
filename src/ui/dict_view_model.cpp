@@ -189,6 +189,35 @@ DictViewLine parseStructuredDictLine(DictLineKind kind,
         }
     }
 
+    // 1b) Extract inline single-character Chinese POS marker ("名 ", "动 ", "形 ", ...) in Chinese dictionaries
+    if (s.size() > 4 && s[3] == ' ') {
+        static constexpr std::pair<const char*, const char*> kCjkPos[] = {
+            { "\xE5\x90\x8D", "n." },    // 名
+            { "\xE5\x8B\x95", "v." },    // 動
+            { "\xE5\x8A\xA8", "v." },    // 动
+            { "\xE5\xBD\xA2", "adj." },  // 形
+            { "\xE5\x89\xAF", "adv." },  // 副
+            { "\xE9\x87\x8F", "mw." },   // 量
+            { "\xE4\xBB\xA3", "pron." }, // 代
+            { "\xE4\xBB\x8B", "prep." }, // 介
+            { "\xE8\xBF\x9E", "conj." }, // 连
+            { "\xE9\x80\xA3", "conj." }, // 連
+            { "\xE5\x8A\xA9", "aux." },  // 助
+            { "\xE5\x8F\xB9", "int." },  // 叹
+            { "\xE6\x95\xB0", "num." },  // 数
+        };
+        for (const auto& kv : kCjkPos) {
+            if (s.compare(0, 3, kv.first, 3) == 0) {
+                std::string rest = trimAscii(s.substr(4));
+                if (!rest.empty()) {
+                    if (out.pos.empty()) out.pos = kv.second;
+                    s = std::move(rest);
+                }
+                break;
+            }
+        }
+    }
+
     // 2) Split bilingual primary gloss vs secondary defining gloss ("zhDef  ·  enDef")
     std::string headBody = s;
     size_t midDot = s.find("  \xC2\xB7  ");

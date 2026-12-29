@@ -234,20 +234,20 @@ void AppServices::startWorkers() {
             ev.ai = std::move(payload);
             emitUiEvent(std::move(ev));
         }
-    }, /*comMta=*/false, /*lazy=*/true);
+    }, /*comMta=*/false, /*lazy=*/true, /*idleTimeoutMs=*/5000);
     historySaveWorker_.start([](HistorySaveJob& job, const std::atomic<bool>&) {
         if (job.path.empty()) return;
         JsonValue snap = LookupHistoryStore::serializeItemsToJson(job.items);
         LookupHistoryStore::saveJsonSnapshotAtomic(job.path, snap);
-    }, /*comMta=*/false, /*lazy=*/true);
+    }, /*comMta=*/false, /*lazy=*/true, /*idleTimeoutMs=*/2000);
     configSaveWorker_.start([](ConfigSaveJob& job, const std::atomic<bool>&) {
         if (!job.pathW.empty()) saveConfig(job.pathW, job.cfg);
         else if (!job.pathUtf8.empty()) saveConfigUtf8(job.pathUtf8, job.cfg);
-    }, /*comMta=*/false, /*lazy=*/true);
-    bgWorker_.start();
+    }, /*comMta=*/false, /*lazy=*/true, /*idleTimeoutMs=*/2000);
+    bgWorker_.start(/*idleTimeoutMs=*/3000);
     runtimeWorker_.start([](BoundedTaskWorker::Task& task, const std::atomic<bool>& stop) {
         if (task) task(stop);
-    }, /*comMta=*/false, /*lazy=*/true);
+    }, /*comMta=*/false, /*lazy=*/true, /*idleTimeoutMs=*/3000);
 }
 
 void AppServices::stopWorkers() {
@@ -420,13 +420,17 @@ void AppServices::enqueueBgDictLoad(const std::vector<std::string>& paths,
         ev.flag = dictMgr_.hasSystemDictionary();
         emitUiEvent(std::move(ev));
 
-        // Warm up local CJK pixel-stroke glyph index asynchronously (disk-cached, non-blocking).
-        auto cps = CjkGlyphMatcher::collectCodepoints([this](const std::string& w) {
-            return dictMgr_.hasLocalOfflineEntry(w);
+        // Warm up local CJK pixel-stroke glyph index as a follow-up bgWorker_ task (disk-cached, 0 extra threads).
+        if (stop.load(std::memory_order_acquire)) return;
+        bgWorker_.submit([this](const std::atomic<bool>& warmupStop) {
+            if (warmupStop.load(std::memory_order_acquire)) return;
+            auto cps = CjkGlyphMatcher::collectCodepoints([this](const std::string& w) {
+                return dictMgr_.hasLocalOfflineEntry(w);
+            });
+            if (!warmupStop.load(std::memory_order_acquire)) {
+                cjkGlyphMatcher_.warmup(std::move(cps), CjkGlyphMatcher::defaultCachePath(), &warmupStop);
+            }
         });
-        if (!stop.load(std::memory_order_acquire)) {
-            cjkGlyphMatcher_.warmupAsync(std::move(cps), CjkGlyphMatcher::defaultCachePath());
-        }
     });
 }
 
@@ -464,10 +468,12 @@ void AppServices::startManagedAiOrProbe(const AppConfig& cfg,
 
     if (prov == AiProvider::Off || prov == AiProvider::CloudApi || !isAiEffectivelyConfigured(snap)) {
         const bool unloadSpeech = (prov == AiProvider::Off || !isAiEffectivelyConfigured(snap)) && !caption_.isActive();
-        enqueueRuntimeTask([this, unloadSpeech](const std::atomic<bool>&) {
-            localRuntime_.stopManagedLlama();
-            if (unloadSpeech) caption_.unloadIdleSpeechRuntime(0);
-        });
+        if (unloadSpeech) caption_.unloadIdleSpeechRuntime(0);
+        if (localRuntime_.isRunningOrStarting()) {
+            enqueueRuntimeTask([this](const std::atomic<bool>&) {
+                localRuntime_.stopManagedLlama();
+            });
+        }
         return;
     }
 
@@ -518,9 +524,8 @@ void AppServices::startManagedAiOrProbe(const AppConfig& cfg,
     }
 
     // Built-in local managed llama-server
-    if (snap.ai.managedLlama.autoStart || snap.ai.managedLlama.translateAutoStart) {
-        ManagedLlamaConfig mlCfg = buildManagedLlamaConfig(snap);
-
+    ManagedLlamaConfig mlCfg = buildManagedLlamaConfig(snap);
+    if (mlCfg.autoStart || mlCfg.translateAutoStart) {
         enqueueRuntimeTask([this, mlCfg](const std::atomic<bool>& stop) {
             if (stop.load(std::memory_order_acquire)) return;
             localRuntime_.startManagedLlamaAsync(mlCfg, [this](bool ready, const std::string& detail) {
@@ -531,7 +536,7 @@ void AppServices::startManagedAiOrProbe(const AppConfig& cfg,
                 emitUiEvent(std::move(ev));
             });
         });
-    } else {
+    } else if (localRuntime_.isRunningOrStarting()) {
         enqueueRuntimeTask([this](const std::atomic<bool>&) { localRuntime_.stopManagedLlama(); });
     }
 }

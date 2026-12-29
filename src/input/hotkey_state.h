@@ -42,12 +42,16 @@ public:
     bool isRegionDragActive() const { return regionDragActive_; }
     bool autoDismissOnLeave() const { return activeCfg_.autoDismissOnLeave; }
     bool hasMouseTriggerConfigured() const;
+    bool hasActiveState() const;
     bool needsMouseMoveTracking(const PopupSnapshot& snap) const;
+    bool needsKeyDownUpTap(const PopupSnapshot& snap, bool snipActive = false) const;
     bool needsMouseHook(const PopupSnapshot& snap, const HotkeyOps* ops = nullptr) const;
+    bool needsMouseButtonTapMac(const PopupSnapshot& snap, const HotkeyOps* ops = nullptr) const;
 
 private:
     bool isTargetVk(int vk) const;
     bool targetHasNonModifierKey() const;
+    bool isBlockedByPreHeldMouseButton(const HotkeyOps& ops) const;
     bool canTolerateGameAltUnlockFor(const uint8_t* vks, uint8_t count, const HotkeyOps& ops) const;
     bool hasUnassignedModifierDown(const uint8_t* vks, uint8_t count, bool allowGameAltUnlock = false) const;
     bool isBareMouseDragSuppressed(const HotkeyOps& ops) const;
@@ -100,6 +104,7 @@ private:
     int swallowedParaKeyVk_ = 0;
     bool captionShortcutFired_ = false;
     int swallowedCaptionKeyVk_ = 0;
+    bool swallowedEscapeKey_ = false;
 };
 
 } // namespace hoverdict

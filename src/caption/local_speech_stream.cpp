@@ -205,8 +205,29 @@ LocalSpeechStream::Callbacks LocalSpeechStream::copyCallbacks() const {
 }
 
 void LocalSpeechStream::ensureWorkerStartedLocked() {
-    if (workerExit_ || worker_.joinable()) return;
+    if (workerExit_ || workerRunning_) return;
+    if (worker_.joinable()) retiredWorkers_.push_back(std::move(worker_));
+    workerRunning_ = true;
     worker_ = std::thread([this]() { workerLoop(); });
+}
+
+void LocalSpeechStream::reapRetiredThreads() {
+    reapRetiredCaptionThreads(mu_, retiredWorkers_);
+}
+
+bool LocalSpeechStream::hasLiveWorkers() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return workerRunning_;
+}
+
+bool LocalSpeechStream::hasUnreapedWorkers() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return !retiredWorkers_.empty();
+}
+
+void LocalSpeechStream::setOnWorkerRetired(std::function<void()> fn) {
+    std::lock_guard<std::mutex> lk(mu_);
+    onWorkerRetired_ = std::move(fn);
 }
 
 void LocalSpeechStream::setEndpointOverrideForTests(const std::string& endpoint,
@@ -226,6 +247,7 @@ void LocalSpeechStream::configureSession(uint64_t gen,
                                          const std::string& externalEndpoint,
                                          const std::string& externalModel,
                                          const std::string& externalApiKey) {
+    reapRetiredThreads();
     const bool useExternal = !trimAscii(externalEndpoint).empty();
     if (useExternal && speechRuntime_.isRunning()) {
         speechRuntime_.requestAbort();
@@ -269,6 +291,7 @@ bool LocalSpeechStream::pushPcm16(const int16_t* samples, size_t count, bool acc
         hearing = window_.isHearingSpeech();
         notify = window_.hasPendingWork();
         if (hearing || notify || window_.isInUtterance()) lastActivityMs_ = platform::monotonicMs();
+        if (notify) ensureWorkerStartedLocked();
     }
     if (notify) cv_.notify_one();
     return hearing;
@@ -290,6 +313,7 @@ void LocalSpeechStream::flushActiveSpeech() {
         std::lock_guard<std::mutex> lk(mu_);
         window_.flush();
         notify = window_.hasPendingWork();
+        if (notify && sessionReady_) ensureWorkerStartedLocked();
     }
     if (notify) cv_.notify_one();
 }
@@ -312,7 +336,10 @@ void LocalSpeechStream::requestStopAndUnload(uint64_t newGen) {
         paused_ = false;
         warmupPending_ = false;
         window_.reset();
-        if (worker_.joinable() || speechRuntime_.isRunning()) unloadRequested_ = true;
+        if (!workerExit_ && (workerRunning_ || speechRuntime_.isRunning())) {
+            unloadRequested_ = true;
+            ensureWorkerStartedLocked();
+        }
     }
     cv_.notify_all();
 }
@@ -346,21 +373,24 @@ void LocalSpeechStream::shutdownBlocking() {
         sessionReady_ = paused_ = warmupPending_ = unloadRequested_ = false;
         window_.reset();
         cv_.notify_all();
-        idleCv_.wait(lk, [&]() { return !workerBusy_ && !warmupPending_ && !unloadRequested_; });
+        idleCv_.wait(lk, [&]() { return !workerRunning_ && !workerBusy_ && !warmupPending_ && !unloadRequested_; });
     }
+    reapRetiredThreads();
     speechRuntime_.stopImmediate();
 }
 
 void LocalSpeechStream::shutdownWorker() {
     speechRuntime_.requestAbort();
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::unique_lock<std::mutex> lk(mu_);
         workerExit_ = true;
         rotateWindowEpochLocked();
         sessionReady_ = warmupPending_ = unloadRequested_ = false;
         window_.reset();
+        cv_.notify_all();
+        idleCv_.wait(lk, [&]() { return !workerRunning_; });
     }
-    cv_.notify_all();
+    reapRetiredThreads();
     if (worker_.joinable()) worker_.join();
     setCallbacks({});
 }
@@ -406,9 +436,18 @@ void LocalSpeechStream::workerLoop() {
             cv_.wait(lk, [&]() {
                 if (workerExit_) return true;
                 if (unloadRequested_ || warmupPending_) return true;
-                return sessionReady_ && window_.hasPendingWork();
+                if (!sessionReady_) return true;
+                return window_.hasPendingWork();
             });
-            if (workerExit_) break;
+            if (workerExit_ || (!sessionReady_ && !warmupPending_ && !unloadRequested_)) {
+                workerRunning_ = false;
+                if (worker_.joinable()) retiredWorkers_.push_back(std::move(worker_));
+                idleCv_.notify_all();
+                auto onRetire = onWorkerRetired_;
+                lk.unlock();
+                if (onRetire) onRetire();
+                return;
+            }
 
             if (unloadRequested_) {
                 unloadRequested_ = false; unloadGen = unloadReqGen_; doUnload = true;

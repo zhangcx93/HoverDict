@@ -33,6 +33,7 @@ public:
                               uint64_t idleTimeoutMs = LocalTtsRuntime::kDefaultIdleUnloadMs);
     void unloadLocalRuntimeAsync();
     void unloadLocalRuntimeBlocking();
+    bool isLocalRuntimeRunning() const;
     // Queues `text` (with optional contextual/LLM `langHint`, e.g. "ja", "ko", "fr", "de", "zh-CN")
     // for async synthesis/playback and returns its monotonic generation ID (0 if empty or not running).
     uint64_t speakAsync(const std::string& text, const std::string& langHint = {});
@@ -52,6 +53,8 @@ private:
     bool running_ = false;
 #ifndef __APPLE__
     std::condition_variable cv_;
+    uint64_t processedGen_ = 0;
+    bool workerActive_ = false;
     std::string pendingText_;
     std::string pendingLangHint_;
     bool unloadLocalRequested_ = false;

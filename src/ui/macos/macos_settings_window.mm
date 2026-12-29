@@ -7,6 +7,7 @@
 #include "caption/caption_client.h"
 #include "capture/macos/screen_capture_mac.h"
 #include "common/config.h"
+#include "common/fs_utils.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "common/version.h"
@@ -26,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 @interface HoverDictFlippedView : NSView
@@ -53,7 +55,7 @@
 }
 @end
 
-@interface HoverDictSettingsDelegate : NSObject <NSWindowDelegate, NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate>
+@interface HoverDictSettingsDelegate : NSObject <NSWindowDelegate, NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate>
 @property (nonatomic, assign) hoverdict::MacSettingsWindow::Impl* owner;
 - (void)onSwitchChanged:(id)sender;
 - (void)onSelectProvider:(id)sender;
@@ -96,13 +98,24 @@
 - (void)onAccentChanged:(id)sender;
 - (void)onTtsProviderChanged:(id)sender;
 - (void)onOpenSetupGuide:(id)sender;
-- (void)onToggleSystemDict:(id)sender;
+- (void)onDictMatchModeChanged:(id)sender;
 - (void)onAddDictFile:(id)sender;
 - (void)onRemoveDictAtRow:(id)sender;
 - (void)onMoveDictUpAtRow:(id)sender;
 - (void)onMoveDictDownAtRow:(id)sender;
+- (void)onOpenDictCatalog:(id)sender;
+- (void)onCloseDictCatalog:(id)sender;
+- (void)onDictCatalogSourceChanged:(id)sender;
+- (void)onDictCatalogTargetChanged:(id)sender;
+- (void)onSwapDictCatalogLangs:(id)sender;
+- (void)onResetDictCatalogFilters:(id)sender;
 - (void)onDownloadCatalogDict:(id)sender;
 - (void)onCancelDictDownload:(id)sender;
+- (void)onOpenSysDictPicker:(id)sender;
+- (void)onCloseSysDictPicker:(id)sender;
+- (void)onIncludeSysDictAtRow:(id)sender;
+- (void)onRemoveSysDictAtRow:(id)sender;
+- (void)onIncludeAllActiveSysDicts:(id)sender;
 - (void)onCheckUpdates:(id)sender;
 - (void)onDownloadUpdate:(id)sender;
 - (void)onCancelUpdate:(id)sender;
@@ -185,8 +198,49 @@ std::string basenameFromPath(const std::string& p) {
     return (pos == std::string::npos) ? p : p.substr(pos + 1);
 }
 
+std::string upperAsciiCode(std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+std::string formatBytesPerSecUtf8(double bps) {
+    if (!(bps > 1024.0)) return {};
+    char buf[32];
+    if (bps >= 1024.0 * 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB/s", bps / (1024.0 * 1024.0));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.0f KB/s", bps / 1024.0);
+    }
+    return buf;
+}
+
+std::string localizeDictStageUtf8(UiLang lang, const std::string& rawStage) {
+    std::string low = toLowerAscii(rawStage);
+    if (low.find("extract") != std::string::npos) return trUtf8(lang, StrId::DictStageExtracting);
+    if (low.find("index") != std::string::npos || low.find("build") != std::string::npos ||
+        low.find("pack") != std::string::npos) return trUtf8(lang, StrId::DictStageIndexing);
+    if (low.find("download") != std::string::npos || low.empty()) return trUtf8(lang, StrId::DictStageDownloading);
+    return rawStage;
+}
+
 bool isHfChinaMirror(const std::string& url) {
     return toLowerAscii(url).find("hf-mirror.com") != std::string::npos;
+}
+
+bool sameInstalledModelList(const std::vector<InstalledModel>& a,
+                            const std::vector<InstalledModel>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].id != b[i].id ||
+            a[i].displayName != b[i].displayName ||
+            a[i].role != b[i].role ||
+            a[i].totalBytes != b[i].totalBytes ||
+            a[i].modelPath != b[i].modelPath ||
+            a[i].mmprojPath != b[i].mmprojPath) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -224,6 +278,9 @@ struct MacSettingsWindow::Impl {
     NSSwitch* historyEnabledSw = nil;
     NSSwitch* launchStartupSw = nil;
     NSSwitch* startMinimizedSw = nil;
+    NSStackView* permRowView = nil;
+    NSView* permBadgeView = nil;
+    NSTextField* permSummaryLbl = nil;
 
     // Tab 1: Languages
     NSSwitch* autoReadSw = nil;
@@ -264,8 +321,38 @@ struct MacSettingsWindow::Impl {
     NSTextField* cloudDecisionModelTf = nil;
 
     // Tab 3: Dictionaries
-    NSSwitch* useSystemDictSw = nil;
     NSTextField* dictDlStatusLbl = nil;
+    NSProgressIndicator* dictTabProgressBar = nil;
+
+    // Dictionary Catalog Popup Window (Source -> Target filter + search + live 320+ FreeDict catalog)
+    NSWindow* dictCatalogWindow = nil;
+    NSScrollView* dictCatalogScroll = nil;
+    NSLayoutConstraint* dictCatalogDocWidthConstraint = nil;
+    NSTextField* dictCatalogTitleLbl = nil;
+    NSTextField* dictCatalogSubLbl = nil;
+    NSTextField* dictCatalogCountLbl = nil;
+    NSTextField* dictSourceLbl = nil;
+    NSPopUpButton* dictSourcePop = nil;
+    NSButton* dictSwapBtn = nil;
+    NSTextField* dictTargetLbl = nil;
+    NSPopUpButton* dictTargetPop = nil;
+    NSSearchField* dictSearchField = nil;
+    NSButton* dictShowAllBtn = nil;
+    NSButton* dictImportLocalBtn = nil;
+    NSTextField* dictCatalogStatusLbl = nil;
+    NSButton* dictCatalogDoneBtn = nil;
+    NSTextField* dictActiveRowStageLbl = nil;
+    NSProgressIndicator* dictActiveRowBar = nil;
+
+    // Include macOS Dictionaries Picker Window
+    NSWindow* sysDictWindow = nil;
+    NSScrollView* sysDictScroll = nil;
+    NSLayoutConstraint* sysDictDocWidthConstraint = nil;
+    NSTextField* sysDictTitleLbl = nil;
+    NSTextField* sysDictSubLbl = nil;
+    NSSearchField* sysDictSearchField = nil;
+    NSButton* sysDictIncludeAllBtn = nil;
+    NSButton* sysDictDoneBtn = nil;
 
     // Tab 4: About & Updates
     NSSwitch* autoCheckUpdatesSw = nil;
@@ -291,12 +378,48 @@ struct MacSettingsWindow::Impl {
     BeforeDeleteModelCallback onBeforeDelete;
     OpenOnboardingCallback onOpenOnboarding;
     ApplyUpdateRestartCallback onApplyUpdateAndRestart;
+    std::function<void()> onClosed;
+    bool open = false;
 
     int activeTab = 0;       // 0=General, 1=Languages, 2=AI Setup, 3=Offline Dictionaries, 4=About
     int libSubtab = 0;       // 0=Installed, 1=Official Catalog, 2=Hugging Face
     int catalogFilter = 0;   // 0=All, 1=Vision, 2=Translators, 3=Speech, 4=Voice (TTS)
     UiLang lastSidebarLang = UiLang::En;
     bool sidebarLangInitialized = false;
+    bool hasShownOnce = false;
+    HoverDictFlippedView* tabDocs[5] = { nil, nil, nil, nil, nil };
+    bool tabDirty[5] = { true, true, true, true, true };
+    NSLayoutConstraint* activeDocWidthConstraint = nil;
+    NSLayoutConstraint* modelLibDocWidthConstraint = nil;
+
+    // Async-populated system, model, & dictionary caches (zero synchronous disk/IPC stalls on UI thread)
+    platform::TouchpadCapabilities cachedTpCaps{ true, true, true };
+    bool tpCapsKnown = false;
+    bool cachedHasScreenPerm = true;
+    bool cachedHasAxPerm = true;
+    bool permsKnown = false;
+    std::vector<SystemDictInfo> cachedInstalledSysDicts;
+    std::vector<SystemDictInfo> filteredSysDicts;
+    std::unordered_map<std::string, std::string> cachedCatalogDictPaths;
+    std::unordered_map<std::string, uint64_t> cachedLocalDictSizes;
+    std::vector<OfficialDictSpec> dictFullCatalog;
+    std::vector<OfficialDictSpec> dictFilteredCatalog;
+    std::vector<std::string> dictSourceLangCodes;
+    std::vector<std::string> dictTargetLangCodes;
+    std::string dictSourceFilter;
+    std::string dictTargetFilter;
+    std::string dictSearchQuery;
+    std::string dictCatalogNotice;
+    bool dictCatalogFiltersInitialized = false;
+    bool dictCatalogLoading = false;
+    bool dictLiveCatalogLoaded = false;
+    uint64_t dictObsToken = 0;
+    uint64_t dictLiveFetchGen = 0;
+    std::string sysDictSearchQuery;
+    uint64_t modelScanGen = 0;
+    uint64_t dictProbeGen = 0;
+    uint64_t sysCapsGen = 0;
+
     std::vector<InstalledModel> installedModels;
     std::vector<InstalledModel> visionModels;
     std::vector<InstalledModel> transModels;
@@ -313,10 +436,24 @@ struct MacSettingsWindow::Impl {
     ~Impl() {
         aliveToken->store(false, std::memory_order_release);
         ++aiTestGen;
+        if (dictDl && dictObsToken != 0) {
+            dictDl->removeProgressObserver(dictObsToken);
+            dictObsToken = 0;
+        }
         if (updateMgr) updateMgr->setObserver(nullptr);
         if (sidebarTable) {
             sidebarTable.delegate = nil;
             sidebarTable.dataSource = nil;
+        }
+        if (dictSearchField) dictSearchField.delegate = nil;
+        if (sysDictSearchField) sysDictSearchField.delegate = nil;
+        if (sysDictWindow) {
+            sysDictWindow.delegate = nil;
+            [sysDictWindow orderOut:nil];
+        }
+        if (dictCatalogWindow) {
+            dictCatalogWindow.delegate = nil;
+            [dictCatalogWindow orderOut:nil];
         }
         if (modelLibWindow) {
             modelLibWindow.delegate = nil;
@@ -349,49 +486,88 @@ struct MacSettingsWindow::Impl {
         return true;
     }
 
+    void syncUseSystemDictionaryFlag() {
+        draft.useSystemDictionary = std::any_of(
+            draft.dictionaries.begin(), draft.dictionaries.end(),
+            [](const std::string& p) { return isMacSystemDictToken(p); });
+    }
+
     // Returns the effective ordered dictionary priority list matching DictManager::loadFromPaths().
     std::vector<std::string> effectiveDictPriorityList() const {
         std::vector<std::string> list;
-        bool hasSys = false;
         for (const auto& d : draft.dictionaries) {
-            if (isMacSystemDictToken(d)) {
-                if (draft.useSystemDictionary && !hasSys) {
-                    list.push_back(d);
-                    hasSys = true;
-                }
-            } else {
+            if (!d.empty() && std::find(list.begin(), list.end(), d) == list.end()) {
                 list.push_back(d);
             }
-        }
-        if (draft.useSystemDictionary && !hasSys) {
-            list.insert(list.begin(), kMacSystemDictToken);
         }
         return list;
     }
 
-    void clearMainTabControlRefs() {
-        holdMsTf = nil;
-        autoDismissSw = highlightWordSw = paraEnabledSw = historyEnabledSw = nil;
-        launchStartupSw = startMinimizedSw = nil;
-        autoReadSw = nil;
-        ttsCloudModelTf = ttsCloudVoiceTf = nil;
-        visionModelPop = transModelPop = speechModelPop = ttsModelPop = geminiTransModelPop = nil;
-        hwSummaryLbl = aiTestStatusLbl = nil;
-        aiTestStatusRow = nil;
-        aiTestStatusIcon = nil;
-        aiTestStatusLeading = aiTestStatusTrailing = nil;
-        extEndpointTf = extModelTf = extTransEpTf = extTransModelTf = nil;
-        extAsrEndpointTf = extAsrModelTf = extTtsEndpointTf = extTtsModelTf = extTtsVoiceTf = nil;
-        extKeyTf = nil;
-        extVisionSw = nil;
-        cloudEndpointTf = cloudModelTf = cloudTransModelTf = cloudDecisionModelTf = nil;
-        cloudKeyTf = nil;
-        cloudVisionSw = cloudFastSw = nil;
-        useSystemDictSw = nil;
-        dictDlStatusLbl = nil;
-        autoCheckUpdatesSw = nil;
-        aboutStatusLbl = nil;
-        aboutProgressBar = nil;
+    const SystemDictInfo* findInstalledSysDictByToken(const std::string& tok) const {
+        const std::string id = extractMacSystemDictId(tok);
+        for (const auto& info : cachedInstalledSysDicts) {
+            if (info.token == tok || (!id.empty() && info.id == id)) return &info;
+        }
+        return nullptr;
+    }
+
+    bool isCatalogSpecInstalled(const OfficialDictSpec& sp) const {
+        auto it = cachedCatalogDictPaths.find(sp.id);
+        if (it != cachedCatalogDictPaths.end() && !it->second.empty()) return true;
+        std::string hintLow = toLowerAscii(sp.installedHintRelPath);
+        if (!hintLow.empty()) {
+            for (const auto& d : draft.dictionaries) {
+                std::string dn = toLowerAscii(d);
+                std::replace(dn.begin(), dn.end(), '\\', '/');
+                if (dn.find(hintLow) != std::string::npos) return true;
+            }
+        }
+        return false;
+    }
+
+    void clearTabControlRefs(int tab) {
+        if (tab == 0) {
+            holdMsTf = nil;
+            autoDismissSw = highlightWordSw = paraEnabledSw = historyEnabledSw = nil;
+            launchStartupSw = startMinimizedSw = nil;
+            permRowView = nil;
+            permBadgeView = nil;
+            permSummaryLbl = nil;
+        } else if (tab == 1) {
+            autoReadSw = nil;
+        } else if (tab == 2) {
+            ttsCloudModelTf = ttsCloudVoiceTf = nil;
+            visionModelPop = transModelPop = speechModelPop = ttsModelPop = geminiTransModelPop = nil;
+            hwSummaryLbl = aiTestStatusLbl = nil;
+            aiTestStatusRow = nil;
+            aiTestStatusIcon = nil;
+            aiTestStatusLeading = aiTestStatusTrailing = nil;
+            extEndpointTf = extModelTf = extTransEpTf = extTransModelTf = nil;
+            extAsrEndpointTf = extAsrModelTf = extTtsEndpointTf = extTtsModelTf = extTtsVoiceTf = nil;
+            extKeyTf = nil;
+            extVisionSw = nil;
+            cloudEndpointTf = cloudModelTf = cloudTransModelTf = cloudDecisionModelTf = nil;
+            cloudKeyTf = nil;
+            cloudVisionSw = cloudFastSw = nil;
+        } else if (tab == 3) {
+            dictDlStatusLbl = nil;
+            dictTabProgressBar = nil;
+        } else if (tab == 4) {
+            autoCheckUpdatesSw = nil;
+            aboutStatusLbl = nil;
+            aboutProgressBar = nil;
+        }
+    }
+
+    void invalidateTab(int tab) {
+        if (tab < 0 || tab >= 5) return;
+        tabDirty[tab] = true;
+        tabDocs[tab] = nil;
+        clearTabControlRefs(tab);
+    }
+
+    void invalidateAllTabs() {
+        for (int i = 0; i < 5; ++i) invalidateTab(i);
     }
 
     void clearModelLibContentRefs() {
@@ -399,12 +575,33 @@ struct MacSettingsWindow::Impl {
         hfQuantPop = nil;
     }
 
-    void autoBindInstalledLocalModel(const std::string& preferModelId, bool applyImmediately) {
-        refreshInstalledModels();
-        if (draft.ai.effectiveProvider() != AiProvider::BuiltinLocal) return;
+    bool applyScannedModels(std::vector<InstalledModel> scanned) {
+        const bool changed = !sameInstalledModelList(installedModels, scanned);
+        installedModels = std::move(scanned);
+        visionModels.clear();
+        transModels.clear();
+        speechModels.clear();
+        ttsModels.clear();
+        for (const auto& m : installedModels) {
+            if (m.role == ModelRole::SpeechRecognition) {
+                speechModels.push_back(m);
+                continue;
+            }
+            if (m.role == ModelRole::TextToSpeech) {
+                ttsModels.push_back(m);
+                continue;
+            }
+            if (m.role == ModelRole::VisionAndTranslate || m.hasVision()) visionModels.push_back(m);
+            transModels.push_back(m);
+        }
+        return changed;
+    }
+
+    bool autoBindFromCachedModels(const std::string& preferModelId, bool applyImmediately) {
+        if (draft.ai.effectiveProvider() != AiProvider::BuiltinLocal) return false;
         if (!draft.ai.managedLlama.modelPath.empty() &&
             fileExistsUtf8(resolvePathUtf8(draft.ai.managedLlama.modelPath))) {
-            return;
+            return false;
         }
         const InstalledModel* chosen = nullptr;
         if (!preferModelId.empty()) {
@@ -414,11 +611,150 @@ struct MacSettingsWindow::Impl {
         }
         if (!chosen && !visionModels.empty()) chosen = &visionModels[0];
         if (!chosen && !transModels.empty()) chosen = &transModels[0];
-        if (!chosen) return;
+        if (!chosen) return false;
         ModelManager::applyLocalModelSelection(draft, chosen, nullptr);
         if (applyImmediately) {
             applyDraftIfChanged(false);
         }
+        return true;
+    }
+
+    void refreshInstalledModelsAsync(std::string preferBindModelId = {},
+                                     bool applyBindImmediately = false,
+                                     bool forceUiRefresh = false) {
+        ModelManager* mgr = modelMgr;
+        if (!mgr) return;
+        const uint64_t gen = ++modelScanGen;
+        auto token = aliveToken;
+        Impl* self = this;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            std::vector<InstalledModel> scanned = mgr->scanInstalledModels();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!token->load(std::memory_order_acquire) || self->modelScanGen != gen) return;
+                const bool changed = self->applyScannedModels(std::move(scanned));
+                const bool bound = (!preferBindModelId.empty() || applyBindImmediately)
+                    ? self->autoBindFromCachedModels(preferBindModelId, applyBindImmediately)
+                    : false;
+                if (changed || bound || forceUiRefresh) {
+                    self->tabDirty[1] = true;
+                    self->tabDirty[2] = true;
+                    if (self->open && (self->activeTab == 1 || self->activeTab == 2)) {
+                        self->presentActiveTab(false, false);
+                    }
+                    if (self->modelLibWindow && self->modelLibWindow.isVisible) {
+                        self->rebuildModelLibraryContent();
+                    }
+                }
+            });
+        });
+    }
+
+    void refreshDictDiscoveryAsync() {
+        DictDownloader* dl = dictDl;
+        std::vector<OfficialDictSpec> catSnap = dictFullCatalog.empty() ? getOfficialDictCatalog() : dictFullCatalog;
+        std::vector<std::string> curDicts = draft.dictionaries;
+        const uint64_t gen = ++dictProbeGen;
+        auto token = aliveToken;
+        Impl* self = this;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            std::vector<SystemDictInfo> sysDicts = listInstalledSystemDictionaries();
+            std::unordered_map<std::string, std::string> foundPaths;
+            if (dl) {
+                foundPaths.reserve(catSnap.size());
+                for (const auto& sp : catSnap) {
+                    std::string p = dl->findInstalledPath(sp);
+                    if (!p.empty()) foundPaths.emplace(sp.id, std::move(p));
+                }
+            }
+            std::unordered_map<std::string, uint64_t> localSizes;
+            for (const auto& d : curDicts) {
+                if (isMacSystemDictToken(d)) continue;
+                uint64_t sz = getFileSize64Utf8(resolvePathUtf8(d));
+                if (sz > 0) localSizes.emplace(d, sz);
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!token->load(std::memory_order_acquire) || self->dictProbeGen != gen) return;
+                bool sysChanged = (self->cachedInstalledSysDicts.size() != sysDicts.size());
+                if (!sysChanged) {
+                    for (size_t i = 0; i < sysDicts.size(); ++i) {
+                        if (self->cachedInstalledSysDicts[i].id != sysDicts[i].id ||
+                            self->cachedInstalledSysDicts[i].activeInOs != sysDicts[i].activeInOs) {
+                            sysChanged = true;
+                            break;
+                        }
+                    }
+                }
+                if (sysChanged || self->cachedCatalogDictPaths != foundPaths || self->cachedLocalDictSizes != localSizes) {
+                    self->cachedInstalledSysDicts = std::move(sysDicts);
+                    self->cachedCatalogDictPaths = std::move(foundPaths);
+                    self->cachedLocalDictSizes = std::move(localSizes);
+                    self->tabDirty[3] = true;
+                    if (self->open && self->activeTab == 3) {
+                        self->presentActiveTab(false, false);
+                    }
+                    if (self->dictCatalogWindow && self->dictCatalogWindow.isVisible) {
+                        self->rebuildDictCatalogListOnly();
+                    }
+                    if (self->sysDictWindow && self->sysDictWindow.isVisible) {
+                        self->rebuildSysDictPickerContent();
+                    }
+                }
+            });
+        });
+    }
+
+    void updatePermSummaryInPlace() {
+        if (!permSummaryLbl) return;
+        UiLang lang = currentLang();
+        const bool ok = cachedHasScreenPerm && cachedHasAxPerm;
+        std::string permStr = trFmtUtf8(
+            lang, StrId::SetMacPermSummaryFmt,
+            trUtf8(lang, cachedHasScreenPerm ? StrId::MacPermGranted : StrId::MacPermMissing),
+            trUtf8(lang, cachedHasAxPerm ? StrId::MacPermGranted : StrId::MacPermMissing));
+        permSummaryLbl.stringValue = macui::nsFromUtf8(permStr);
+        permSummaryLbl.textColor = ok ? [NSColor systemGreenColor] : [NSColor systemOrangeColor];
+        if (permRowView && permBadgeView) {
+            NSView* freshBadge = macui::makeSymbolBadge(
+                ok ? @"checkmark.shield.fill" : @"exclamationmark.shield.fill",
+                ok ? [NSColor systemGreenColor] : [NSColor systemOrangeColor], 26.0);
+            [permRowView removeArrangedSubview:permBadgeView];
+            [permBadgeView removeFromSuperview];
+            [permRowView insertArrangedSubview:freshBadge atIndex:0];
+            permBadgeView = freshBadge;
+        }
+    }
+
+    void refreshSystemCapabilitiesAsync() {
+        const uint64_t gen = ++sysCapsGen;
+        auto token = aliveToken;
+        Impl* self = this;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            const auto tp = platform::detectTouchpadCapabilities();
+            const bool hasSc = MacScreenCapture::hasScreenCapturePermission();
+            const bool hasAx = (AXIsProcessTrusted() == true);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!token->load(std::memory_order_acquire) || self->sysCapsGen != gen) return;
+                const bool tpDiff = !self->tpCapsKnown ||
+                                    (self->cachedTpCaps.hasTouchpad != tp.hasTouchpad) ||
+                                    (self->cachedTpCaps.supportsForceClick != tp.supportsForceClick);
+                const bool permDiff = !self->permsKnown ||
+                                      (self->cachedHasScreenPerm != hasSc) ||
+                                      (self->cachedHasAxPerm != hasAx);
+                self->cachedTpCaps = tp;
+                self->tpCapsKnown = true;
+                self->cachedHasScreenPerm = hasSc;
+                self->cachedHasAxPerm = hasAx;
+                self->permsKnown = true;
+                if (tpDiff) {
+                    self->tabDirty[0] = true;
+                    if (self->open && self->activeTab == 0) {
+                        self->presentActiveTab(false, false);
+                    }
+                } else if (permDiff) {
+                    self->updatePermSummaryInPlace();
+                }
+            });
+        });
     }
 
     void captureCurrentTabInputs() {
@@ -497,8 +833,6 @@ struct MacSettingsWindow::Impl {
                     }
                 }
             }
-        } else if (activeTab == 3) {
-            if (useSystemDictSw) draft.useSystemDictionary = (useSystemDictSw.state == NSControlStateValueOn);
         } else if (activeTab == 4) {
             if (autoCheckUpdatesSw) draft.autoCheckUpdates = (autoCheckUpdatesSw.state == NSControlStateValueOn);
         }
@@ -520,28 +854,11 @@ struct MacSettingsWindow::Impl {
         if (modelLibWindow && modelLibWindow.isVisible) {
             rebuildModelLibraryContent();
         }
-    }
-
-    void refreshInstalledModels() {
-        installedModels.clear();
-        visionModels.clear();
-        transModels.clear();
-        speechModels.clear();
-        ttsModels.clear();
-        if (modelMgr) {
-            installedModels = modelMgr->scanInstalledModels();
-            for (const auto& m : installedModels) {
-                if (m.role == ModelRole::SpeechRecognition) {
-                    speechModels.push_back(m);
-                    continue;
-                }
-                if (m.role == ModelRole::TextToSpeech) {
-                    ttsModels.push_back(m);
-                    continue;
-                }
-                if (m.role == ModelRole::VisionAndTranslate || m.hasVision()) visionModels.push_back(m);
-                transModels.push_back(m);
-            }
+        if (dictCatalogWindow && dictCatalogWindow.isVisible) {
+            rebuildDictCatalogChromeAndList();
+        }
+        if (sysDictWindow && sysDictWindow.isVisible) {
+            rebuildSysDictPickerContent();
         }
     }
 
@@ -656,7 +973,6 @@ struct MacSettingsWindow::Impl {
 
         NSToolbar* tb = [[NSToolbar alloc] initWithIdentifier:@"HoverDictSettingsToolbar"];
         tb.delegate = delegate;
-        tb.showsBaselineSeparator = NO;
         tb.allowsUserCustomization = NO;
         tb.displayMode = NSToolbarDisplayModeIconOnly;
         window.toolbar = tb;
@@ -670,8 +986,11 @@ struct MacSettingsWindow::Impl {
     // macOS System Settings Grouped Form Builders
     // -----------------------------------------------------------------------
 
-    NSStackView* createScrollStack(NSScrollView* scrollView, NSEdgeInsets insets) {
-        HoverDictFlippedView* doc = [[HoverDictFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 640, 400)];
+    NSStackView* createDetachedScrollStack(CGFloat widthHint,
+                                           NSEdgeInsets insets,
+                                           HoverDictFlippedView* __strong & outDoc) {
+        const CGFloat initW = std::max<CGFloat>(520.0, widthHint);
+        HoverDictFlippedView* doc = [[HoverDictFlippedView alloc] initWithFrame:NSMakeRect(0, 0, initW, 400)];
         doc.translatesAutoresizingMaskIntoConstraints = NO;
 
         NSStackView* stack = [[NSStackView alloc] init];
@@ -682,21 +1001,35 @@ struct MacSettingsWindow::Impl {
         stack.translatesAutoresizingMaskIntoConstraints = NO;
         [doc addSubview:stack];
 
-        scrollView.documentView = doc;
         [NSLayoutConstraint activateConstraints:@[
-            [doc.widthAnchor constraintEqualToAnchor:scrollView.contentView.widthAnchor],
             [stack.topAnchor constraintEqualToAnchor:doc.topAnchor],
             [stack.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor],
             [stack.trailingAnchor constraintEqualToAnchor:doc.trailingAnchor],
             [stack.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor],
         ]];
-        [scrollView.contentView scrollToPoint:NSZeroPoint];
-        [scrollView reflectScrolledClipView:scrollView.contentView];
+        outDoc = doc;
         return stack;
     }
 
-    NSStackView* createTabStack() {
-        return createScrollStack(contentScroll, NSEdgeInsetsMake(8, 28, 28, 28));
+    void mountScrollDoc(NSScrollView* scrollView,
+                        HoverDictFlippedView* doc,
+                        NSLayoutConstraint* __strong & ioWidthConstraint,
+                        bool resetScrollTop) {
+        if (!scrollView || !doc) return;
+        if (scrollView.documentView != doc) {
+            if (ioWidthConstraint) {
+                ioWidthConstraint.active = NO;
+                ioWidthConstraint = nil;
+            }
+            scrollView.documentView = doc;
+            NSLayoutConstraint* wc = [doc.widthAnchor constraintEqualToAnchor:scrollView.contentView.widthAnchor];
+            wc.active = YES;
+            ioWidthConstraint = wc;
+        }
+        if (resetScrollTop) {
+            [scrollView.contentView scrollToPoint:NSZeroPoint];
+            [scrollView reflectScrolledClipView:scrollView.contentView];
+        }
     }
 
     void pinFullWidth(NSStackView* parent, NSView* child) {
@@ -1029,19 +1362,40 @@ struct MacSettingsWindow::Impl {
         return tf;
     }
 
-    void rebuildActiveTab(bool forceSidebarReload = false) {
-        clearMainTabControlRefs();
+    void presentActiveTab(bool forceSidebarReload = false, bool resetScrollTop = false) {
         refreshChromeLocalization(forceSidebarReload);
-        refreshInstalledModels();
         macui::applyWindowAppearanceForTheme(window, draft.theme);
         if (modelLibWindow) macui::applyWindowAppearanceForTheme(modelLibWindow, draft.theme);
+        if (dictCatalogWindow) macui::applyWindowAppearanceForTheme(dictCatalogWindow, draft.theme);
+        if (sysDictWindow) macui::applyWindowAppearanceForTheme(sysDictWindow, draft.theme);
 
-        NSStackView* stack = createTabStack();
-        if (activeTab == 0) buildTabGeneral(stack);
-        else if (activeTab == 1) buildTabLanguages(stack);
-        else if (activeTab == 2) buildTabAiSetup(stack);
-        else if (activeTab == 3) buildTabDictionaries(stack);
+        const int tab = std::clamp(activeTab, 0, 4);
+        activeTab = tab;
+        if (!tabDirty[tab] && tabDocs[tab] != nil) {
+            mountScrollDoc(contentScroll, tabDocs[tab], activeDocWidthConstraint, resetScrollTop);
+            return;
+        }
+
+        clearTabControlRefs(tab);
+        HoverDictFlippedView* doc = nil;
+        const CGFloat wHint = contentScroll ? contentScroll.contentView.bounds.size.width : 640.0;
+        NSStackView* stack = createDetachedScrollStack(wHint, NSEdgeInsetsMake(8, 28, 28, 28), doc);
+        if (tab == 0) buildTabGeneral(stack);
+        else if (tab == 1) buildTabLanguages(stack);
+        else if (tab == 2) buildTabAiSetup(stack);
+        else if (tab == 3) buildTabDictionaries(stack);
         else buildTabAbout(stack);
+
+        tabDocs[tab] = doc;
+        tabDirty[tab] = false;
+        mountScrollDoc(contentScroll, doc, activeDocWidthConstraint, true);
+    }
+
+    void rebuildActiveTab(bool forceSidebarReload = false) {
+        const int tab = std::clamp(activeTab, 0, 4);
+        tabDirty[tab] = true;
+        if (tab == 2) tabDirty[1] = true; // Tab 1 displays a passive summary of the active TTS engine
+        presentActiveTab(forceSidebarReload, true);
     }
 
     // -----------------------------------------------------------------------
@@ -1054,7 +1408,7 @@ struct MacSettingsWindow::Impl {
         // Section 1: Hover Trigger (& Touchpad Look Up on touchpad-capable devices)
         NSStackView* trigCard = beginSection(stack, trUtf8(lang, StrId::SetSecHoverTrigger));
 
-        const auto tpCaps = platform::detectTouchpadCapabilities();
+        const auto tpCaps = cachedTpCaps;
         bool hasPrevRow = false;
         if (tpCaps.hasTouchpad) {
             NSPopUpButton* tpPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
@@ -1202,8 +1556,8 @@ struct MacSettingsWindow::Impl {
         launchStartupSw = addSwitchRow(sysCard, trUtf8(lang, StrId::SetToggleMacLaunchLogin), "", draft.launchAtStartup, false);
         startMinimizedSw = addSwitchRow(sysCard, trUtf8(lang, StrId::SetToggleMacStartMenuBar), "", draft.startMinimized, true);
 
-        bool hasSc = MacScreenCapture::hasScreenCapturePermission();
-        bool hasAx = AXIsProcessTrusted() == true;
+        bool hasSc = cachedHasScreenPerm;
+        bool hasAx = cachedHasAxPerm;
         std::string permStr = trFmtUtf8(
             lang, StrId::SetMacPermSummaryFmt,
             trUtf8(lang, hasSc ? StrId::MacPermGranted : StrId::MacPermMissing),
@@ -1214,9 +1568,10 @@ struct MacSettingsWindow::Impl {
         permRow.alignment = NSLayoutAttributeCenterY;
         permRow.spacing = 12.0;
         permRow.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
-        [permRow addArrangedSubview:macui::makeSymbolBadge(
+        NSView* badge = macui::makeSymbolBadge(
             (hasSc && hasAx) ? @"checkmark.shield.fill" : @"exclamationmark.shield.fill",
-            (hasSc && hasAx) ? [NSColor systemGreenColor] : [NSColor systemOrangeColor], 26.0)];
+            (hasSc && hasAx) ? [NSColor systemGreenColor] : [NSColor systemOrangeColor], 26.0);
+        [permRow addArrangedSubview:badge];
 
         NSTextField* permLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(permStr)];
         permLbl.font = macui::uiFont(12.5, NSFontWeightMedium);
@@ -1229,6 +1584,9 @@ struct MacSettingsWindow::Impl {
         macui::styleGlassButton(guideBtn, true);
         [permRow addView:permLbl inGravity:NSStackViewGravityLeading];
         [permRow addView:guideBtn inGravity:NSStackViewGravityTrailing];
+        permRowView = permRow;
+        permBadgeView = badge;
+        permSummaryLbl = permLbl;
         appendCardRowView(sysCard, permRow, true);
     }
 
@@ -1809,13 +2167,16 @@ struct MacSettingsWindow::Impl {
     // -----------------------------------------------------------------------
     void buildTabDictionaries(NSStackView* stack) {
         UiLang lang = currentLang();
-        addPageHeader(stack, trUtf8(lang, StrId::SetHdrDictTitle), trUtf8(lang, StrId::SetHdrDictSub));
 
-        // Section 1: Built-in macOS System Dictionary toggle
-        NSStackView* sysCard = beginSection(stack, trUtf8(lang, StrId::SetMacSystemDictLabel));
-        useSystemDictSw = addSwitchRow(sysCard, trUtf8(lang, StrId::SetToggleUseSystemDict), "", draft.useSystemDictionary, false, @selector(onToggleSystemDict:));
+        NSButton* browseHdrBtn = nil;
+        if (dictDl) {
+            browseHdrBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetBtnBrowseDicts))
+                                              target:delegate action:@selector(onOpenDictCatalog:)];
+            macui::stylePrimaryButton(browseHdrBtn);
+        }
+        addPageHeader(stack, trUtf8(lang, StrId::SetHdrDictTitle), trUtf8(lang, StrId::SetHdrDictSub), browseHdrBtn);
 
-        // Section 2: Effective Priority Ordered Dictionary List
+        // Unified Priority Ordered Dictionary List (manages macOS built-in dictionaries & offline files together)
         NSStackView* prioCard = beginSection(stack, trUtf8(lang, StrId::SetSecDictPriority));
         NSSegmentedControl* matchSeg = [NSSegmentedControl segmentedControlWithLabels:@[
             macui::nsFromUtf8(trUtf8(lang, StrId::SetDictMatchFirst)),
@@ -1824,13 +2185,15 @@ struct MacSettingsWindow::Impl {
         matchSeg.selectedSegment = (toLowerAscii(trimAscii(draft.dictMatchMode)) == "first") ? 0 : 1;
         addControlRow(prioCard, trUtf8(lang, StrId::SetLblDictMatchMode), "", matchSeg, false);
 
-        auto effList = effectiveDictPriorityList();
+        const auto effList = effectiveDictPriorityList();
+        const auto& baseCatalog = dictFullCatalog.empty() ? getOfficialDictCatalog() : dictFullCatalog;
         if (effList.empty()) {
             NSStackView* emptyRow = [[NSStackView alloc] init];
             emptyRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
             emptyRow.alignment = NSLayoutAttributeCenterY;
             emptyRow.spacing = 10.0;
-            emptyRow.edgeInsets = NSEdgeInsetsMake(12, 14, 12, 14);
+            emptyRow.edgeInsets = NSEdgeInsetsMake(14, 14, 14, 14);
+            [emptyRow addArrangedSubview:macui::makeSymbolBadge(@"books.vertical", [NSColor secondaryLabelColor], 26.0)];
             NSTextField* emptyLbl = [NSTextField labelWithString:macui::nsFromUtf8(trUtf8(lang, StrId::SetNoDictsConfigured))];
             emptyLbl.font = macui::uiFont(12.5, NSFontWeightRegular);
             emptyLbl.textColor = [NSColor secondaryLabelColor];
@@ -1840,21 +2203,44 @@ struct MacSettingsWindow::Impl {
             for (size_t i = 0; i < effList.size(); ++i) {
                 const std::string& d = effList[i];
                 const bool isSys = isMacSystemDictToken(d);
-                std::string title = "#" + std::to_string(i + 1) + "  " +
-                    (isSys ? std::string(trUtf8(lang, StrId::SetMacSystemDictLabel)) : basenameFromPath(d));
-                std::string sub = d;
+                std::string dispName;
+                std::string sub;
                 if (isSys) {
-                    auto sysNames = listActiveSystemDictionaryNames();
-                    if (!sysNames.empty()) {
-                        sub.clear();
-                        for (size_t k = 0; k < sysNames.size(); ++k) {
-                            if (k > 0) sub += " \xC2\xB7 ";
-                            sub += sysNames[k];
+                    const SystemDictInfo* info = findInstalledSysDictByToken(d);
+                    if (info) {
+                        dispName = info->displayName;
+                        sub = trUtf8(lang, StrId::SetMacSystemDictLabel);
+                        if (!info->shortName.empty() && info->shortName != info->displayName) {
+                            sub += " \xC2\xB7 " + info->shortName;
                         }
                     } else {
-                        sub = "DictionaryServices (Oxford / Apple)";
+                        const std::string specId = extractMacSystemDictId(d);
+                        dispName = specId.empty() ? std::string(trUtf8(lang, StrId::SetMacSystemDictLabel)) : specId;
+                        sub = trUtf8(lang, StrId::SetMacSystemDictLabel);
+                    }
+                } else {
+                    dispName = basenameFromPath(d);
+                    std::string normD = toLowerAscii(d);
+                    std::replace(normD.begin(), normD.end(), '\\', '/');
+                    for (const auto& sp : baseCatalog) {
+                        std::string hintLow = toLowerAscii(sp.installedHintRelPath);
+                        if (!hintLow.empty() && normD.find(hintLow) != std::string::npos) {
+                            // Keep ECDICT Compact vs Full distinct if size known
+                            if (sp.id == "ecdict-full") {
+                                auto szIt = cachedLocalDictSizes.find(d);
+                                if (szIt == cachedLocalDictSizes.end() || szIt->second < 45000000ULL) continue;
+                            }
+                            dispName = sp.displayName;
+                            break;
+                        }
+                    }
+                    sub = d;
+                    auto szIt = cachedLocalDictSizes.find(d);
+                    if (szIt != cachedLocalDictSizes.end() && szIt->second > 0) {
+                        sub += " \xC2\xB7 " + formatBytesHuman(szIt->second);
                     }
                 }
+                std::string title = "#" + std::to_string(i + 1) + "  " + dispName;
 
                 NSStackView* acts = [[NSStackView alloc] init];
                 acts.orientation = NSUserInterfaceLayoutOrientationHorizontal;
@@ -1888,49 +2274,89 @@ struct MacSettingsWindow::Impl {
             }
         }
 
+        // Action Toolbar Row: Include macOS Dictionary... + Add Local File...
         NSStackView* addRowBar = [[NSStackView alloc] init];
         addRowBar.orientation = NSUserInterfaceLayoutOrientationHorizontal;
         addRowBar.alignment = NSLayoutAttributeCenterY;
+        addRowBar.spacing = 10.0;
         addRowBar.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
+
+        NSButton* incMacBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetMacBtnIncludeSysDict))
+                                                 target:delegate action:@selector(onOpenSysDictPicker:)];
+        macui::styleGlassButton(incMacBtn, true);
+        [addRowBar addView:incMacBtn inGravity:NSStackViewGravityLeading];
+
         NSButton* addBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetMacAddDictFile))
                                               target:delegate action:@selector(onAddDictFile:)];
         macui::styleGlassButton(addBtn, true);
-        [addRowBar addArrangedSubview:addBtn];
+        [addRowBar addView:addBtn inGravity:NSStackViewGravityLeading];
+
+        if (dictDl) {
+            NSButton* dlMoreBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetBtnBrowseDicts))
+                                                     target:delegate action:@selector(onOpenDictCatalog:)];
+            macui::styleGlassButton(dlMoreBtn, true);
+            [addRowBar addView:dlMoreBtn inGravity:NSStackViewGravityTrailing];
+        }
         appendCardRowView(prioCard, addRowBar, true);
 
-        // Section 3: Open-Source Offline Dictionary Catalog
-        NSStackView* catCard = beginSection(stack, trUtf8(lang, StrId::SetSecDictDownload));
-        const auto& catalog = getOfficialDictCatalog();
+        // Live background download progress card when an active download is running
         DictDownloadSnapshot dictSnap = dictDl ? dictDl->downloadState() : DictDownloadSnapshot{};
-        for (size_t i = 0; i < catalog.size(); ++i) {
-            const auto& sp = catalog[i];
-            std::string existing = dictDl ? dictDl->findInstalledPath(sp) : "";
-            const bool installed = !existing.empty();
-            const bool downloading = dictSnap.active && dictSnap.dictId == sp.id;
-            NSButton* b = nullptr;
-            if (downloading) {
-                b = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::Cancel))
-                                       target:delegate action:@selector(onCancelDictDownload:)];
-                macui::styleGlassButton(b, true);
-                b.contentTintColor = [NSColor systemRedColor];
-            } else {
-                b = [NSButton buttonWithTitle:macui::nsFromUtf8(
-                                        trUtf8(lang, installed ? StrId::SetDictInstalledBadge : StrId::Download))
-                                       target:delegate action:@selector(onDownloadCatalogDict:)];
-                b.tag = static_cast<NSInteger>(i);
-                macui::styleGlassButton(b, true);
-                b.enabled = !installed && !dictSnap.active;
-                if (installed) b.contentTintColor = [NSColor systemGreenColor];
-            }
-            addControlRow(catCard, sp.displayName,
-                          sp.approxEntriesLabel + " · " + formatBytesHuman(sp.approxDownloadBytes),
-                          b, i > 0);
-        }
+        if (dictSnap.active) {
+            NSStackView* dlCard = beginSection(stack, trUtf8(lang, StrId::SetSecDictDownload));
+            NSStackView* dlCol = [[NSStackView alloc] init];
+            dlCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+            dlCol.alignment = NSLayoutAttributeLeading;
+            dlCol.spacing = 8.0;
+            dlCol.edgeInsets = NSEdgeInsetsMake(10, 14, 12, 14);
 
-        dictDlStatusLbl = [NSTextField wrappingLabelWithString:@""];
-        dictDlStatusLbl.font = macui::uiFont(12.0, NSFontWeightMedium);
-        dictDlStatusLbl.textColor = [NSColor secondaryLabelColor];
-        pinFullWidth(stack, dictDlStatusLbl);
+            NSStackView* topLine = [[NSStackView alloc] init];
+            topLine.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+            topLine.alignment = NSLayoutAttributeCenterY;
+            topLine.spacing = 10.0;
+
+            int pct = dictSnap.totalBytes > 0
+                ? static_cast<int>((dictSnap.downloadedBytes * 100ULL) / dictSnap.totalBytes) : 0;
+            std::string st = dictSnap.displayName + " \xC2\xB7 " +
+                             localizeDictStageUtf8(lang, dictSnap.stageText) + " " + std::to_string(pct) + "%";
+            std::string spd = formatBytesPerSecUtf8(dictSnap.bytesPerSec);
+            if (!spd.empty()) st += " \xC2\xB7 " + spd;
+
+            dictDlStatusLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(st)];
+            dictDlStatusLbl.font = macui::uiFont(12.5, NSFontWeightMedium);
+            dictDlStatusLbl.textColor = [NSColor controlAccentColor];
+            [dictDlStatusLbl setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [dictDlStatusLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+            NSButton* cancelBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::Cancel))
+                                                     target:delegate action:@selector(onCancelDictDownload:)];
+            macui::styleGlassButton(cancelBtn, true);
+            cancelBtn.contentTintColor = [NSColor systemRedColor];
+
+            [topLine addView:dictDlStatusLbl inGravity:NSStackViewGravityLeading];
+            [topLine addView:cancelBtn inGravity:NSStackViewGravityTrailing];
+            topLine.translatesAutoresizingMaskIntoConstraints = NO;
+            [dlCol addArrangedSubview:topLine];
+            [topLine.leadingAnchor constraintEqualToAnchor:dlCol.leadingAnchor constant:14.0].active = YES;
+            [topLine.trailingAnchor constraintEqualToAnchor:dlCol.trailingAnchor constant:-14.0].active = YES;
+
+            dictTabProgressBar = [[NSProgressIndicator alloc] init];
+            dictTabProgressBar.style = NSProgressIndicatorStyleBar;
+            dictTabProgressBar.minValue = 0.0;
+            dictTabProgressBar.maxValue = 100.0;
+            dictTabProgressBar.indeterminate = (dictSnap.totalBytes == 0);
+            dictTabProgressBar.doubleValue = std::clamp<double>(pct, 0.0, 100.0);
+            if (dictTabProgressBar.indeterminate) [dictTabProgressBar startAnimation:nil];
+            dictTabProgressBar.translatesAutoresizingMaskIntoConstraints = NO;
+            [dlCol addArrangedSubview:dictTabProgressBar];
+            [dictTabProgressBar.leadingAnchor constraintEqualToAnchor:dlCol.leadingAnchor constant:14.0].active = YES;
+            [dictTabProgressBar.trailingAnchor constraintEqualToAnchor:dlCol.trailingAnchor constant:-14.0].active = YES;
+            appendCardRowView(dlCard, dlCol, false);
+        } else if (!dictCatalogNotice.empty()) {
+            dictDlStatusLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(dictCatalogNotice)];
+            dictDlStatusLbl.font = macui::uiFont(12.0, NSFontWeightMedium);
+            dictDlStatusLbl.textColor = [NSColor secondaryLabelColor];
+            pinFullWidth(stack, dictDlStatusLbl);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1982,8 +2408,9 @@ struct MacSettingsWindow::Impl {
                                          self->updateSnap.changelogs.size() != copy.changelogs.size());
                 self->updateSnap = copy;
                 if (structuralChange) {
+                    self->tabDirty[4] = true;
                     if (self->sidebarTable) self->refreshChromeLocalization(true);
-                    if (self->activeTab == 4) self->rebuildActiveTab(false);
+                    if (self->open && self->activeTab == 4) self->presentActiveTab(false, false);
                 } else if (self->activeTab == 4) {
                     UiLang lang = self->currentLang();
                     if (self->aboutStatusLbl) {
@@ -2325,11 +2752,11 @@ struct MacSettingsWindow::Impl {
 
     void openModelLibraryWindow() {
         ensureModelLibraryWindow();
-        refreshInstalledModels();
         if (installedModels.empty() && libSubtab == 0) {
             libSubtab = 1; // Jump straight to Official Catalog when no models are installed yet
         }
         rebuildModelLibraryContent();
+        refreshInstalledModelsAsync();
         if (window && !modelLibWindow.isVisible) {
             NSRect parentF = window.frame;
             NSRect f = modelLibWindow.frame;
@@ -2351,7 +2778,6 @@ struct MacSettingsWindow::Impl {
             hfQueryDraft = macui::utf8FromNs(hfQueryTf.stringValue);
         }
         clearModelLibContentRefs();
-        refreshInstalledModels();
 
         UiLang lang = currentLang();
         modelLibWindow.title = macui::nsFromUtf8(trUtf8(lang, StrId::SetTabModelLibrary));
@@ -2377,7 +2803,9 @@ struct MacSettingsWindow::Impl {
             modelLibSubSeg.selectedSegment = libSubtab;
         }
 
-        NSStackView* stack = createScrollStack(modelLibScroll, NSEdgeInsetsMake(16, 24, 24, 24));
+        HoverDictFlippedView* libDoc = nil;
+        const CGFloat libWHint = modelLibScroll.contentView.bounds.size.width;
+        NSStackView* stack = createDetachedScrollStack(libWHint, NSEdgeInsetsMake(16, 24, 24, 24), libDoc);
 
         if (modelMgr) {
             auto snap = modelMgr->downloadState();
@@ -2570,6 +2998,790 @@ struct MacSettingsWindow::Impl {
                 appendCardRowView(inspCard, dlActionRow, true);
             }
         }
+        mountScrollDoc(modelLibScroll, libDoc, modelLibDocWidthConstraint, true);
+    }
+
+    // -----------------------------------------------------------------------
+    // Download Offline Dictionaries Popup Window (Windows DictCatalogDialog parity)
+    // -----------------------------------------------------------------------
+    void rebindDictDownloadObserver() {
+        if (!dictDl) return;
+        if (dictObsToken != 0) {
+            dictDl->removeProgressObserver(dictObsToken);
+            dictObsToken = 0;
+        }
+        auto token = aliveToken;
+        Impl* self = this;
+        dictObsToken = dictDl->addProgressObserver([self, token](const DictDownloadSnapshot& snap) {
+            DictDownloadSnapshot copy = snap;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!token->load(std::memory_order_acquire)) return;
+                UiLang lang = self->currentLang();
+                if (copy.active) {
+                    int pct = copy.totalBytes > 0
+                        ? static_cast<int>((copy.downloadedBytes * 100ULL) / copy.totalBytes) : 0;
+                    std::string stageStr = localizeDictStageUtf8(lang, copy.stageText) + " " + std::to_string(pct) + "%";
+                    std::string spd = formatBytesPerSecUtf8(copy.bytesPerSec);
+                    if (!spd.empty()) stageStr += " \xC2\xB7 " + spd;
+
+                    if (self->dictActiveRowStageLbl) {
+                        self->dictActiveRowStageLbl.stringValue = macui::nsFromUtf8(stageStr);
+                    }
+                    if (self->dictActiveRowBar) {
+                        self->dictActiveRowBar.indeterminate = (copy.totalBytes == 0);
+                        self->dictActiveRowBar.doubleValue = std::clamp<double>(pct, 0.0, 100.0);
+                    }
+                    std::string footStr = trFmtUtf8(lang, StrId::SetFooterDownloadingFmt, copy.displayName, std::to_string(pct));
+                    if (!spd.empty()) footStr += " \xC2\xB7 " + spd;
+                    if (self->dictCatalogStatusLbl) {
+                        self->dictCatalogStatusLbl.stringValue = macui::nsFromUtf8(footStr);
+                        self->dictCatalogStatusLbl.textColor = [NSColor controlAccentColor];
+                    }
+                    if (self->dictDlStatusLbl) {
+                        self->dictDlStatusLbl.stringValue = macui::nsFromUtf8(copy.displayName + " \xC2\xB7 " + stageStr);
+                    }
+                    if (self->dictTabProgressBar) {
+                        self->dictTabProgressBar.indeterminate = (copy.totalBytes == 0);
+                        self->dictTabProgressBar.doubleValue = std::clamp<double>(pct, 0.0, 100.0);
+                    }
+                } else if (copy.finished) {
+                    if (copy.ok && !copy.installedPath.empty()) {
+                        if (!copy.dictId.empty()) {
+                            self->cachedCatalogDictPaths[copy.dictId] = copy.installedPath;
+                        }
+                        if (std::find(self->draft.dictionaries.begin(), self->draft.dictionaries.end(), copy.installedPath) ==
+                            self->draft.dictionaries.end()) {
+                            self->draft.dictionaries.push_back(copy.installedPath);
+                        }
+                        self->syncUseSystemDictionaryFlag();
+                        self->applyDraftIfChanged();
+                        self->dictCatalogNotice = "\xE2\x9C\x93 " + copy.displayName;
+                        if (self->dictCatalogStatusLbl) {
+                            self->dictCatalogStatusLbl.stringValue = macui::nsFromUtf8(self->dictCatalogNotice);
+                            self->dictCatalogStatusLbl.textColor = [NSColor systemGreenColor];
+                        }
+                        self->refreshDictDiscoveryAsync();
+                    } else if (copy.cancelled) {
+                        self->dictCatalogNotice = trUtf8(lang, StrId::SetFooterDownloadCancelled);
+                        if (self->dictCatalogStatusLbl) {
+                            self->dictCatalogStatusLbl.stringValue = macui::nsFromUtf8(self->dictCatalogNotice);
+                            self->dictCatalogStatusLbl.textColor = [NSColor secondaryLabelColor];
+                        }
+                    } else {
+                        self->dictCatalogNotice = trFmtUtf8(lang, StrId::SetFooterDownloadFailedFmt, copy.error);
+                        if (self->dictCatalogStatusLbl) {
+                            self->dictCatalogStatusLbl.stringValue = macui::nsFromUtf8(self->dictCatalogNotice);
+                            self->dictCatalogStatusLbl.textColor = [NSColor systemRedColor];
+                        }
+                    }
+                    self->tabDirty[3] = true;
+                    if (self->open && self->activeTab == 3) self->presentActiveTab(false, false);
+                    if (self->dictCatalogWindow && self->dictCatalogWindow.isVisible) {
+                        self->rebuildDictCatalogListOnly();
+                    }
+                }
+            });
+        });
+    }
+
+    void ensureDictCatalogWindow() {
+        if (dictCatalogWindow) return;
+
+        dictCatalogWindow = [[HoverDictStandardWindow alloc] initWithContentRect:NSMakeRect(0, 0, 740, 600)
+                                                                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                                                  NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
+                                                                         backing:NSBackingStoreBuffered
+                                                                           defer:NO];
+        dictCatalogWindow.titlebarAppearsTransparent = YES;
+        dictCatalogWindow.titleVisibility = NSWindowTitleHidden;
+        dictCatalogWindow.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+        dictCatalogWindow.minSize = NSMakeSize(640, 480);
+        dictCatalogWindow.delegate = delegate;
+        dictCatalogWindow.releasedWhenClosed = NO;
+
+        macui::installWindowBackdrop(dictCatalogWindow, NSVisualEffectMaterialUnderWindowBackground);
+        NSView* root = dictCatalogWindow.contentView;
+
+        NSStackView* topBar = [[NSStackView alloc] init];
+        topBar.orientation = NSUserInterfaceLayoutOrientationVertical;
+        topBar.alignment = NSLayoutAttributeLeading;
+        topBar.spacing = 12.0;
+        topBar.edgeInsets = NSEdgeInsetsMake(34, 24, 14, 24);
+        topBar.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:topBar];
+
+        // Title + subtitle + catalog count badge
+        NSStackView* hdrRow = [[NSStackView alloc] init];
+        hdrRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        hdrRow.alignment = NSLayoutAttributeCenterY;
+        hdrRow.spacing = 12.0;
+
+        NSStackView* titles = [[NSStackView alloc] init];
+        titles.orientation = NSUserInterfaceLayoutOrientationVertical;
+        titles.alignment = NSLayoutAttributeLeading;
+        titles.spacing = 2.0;
+        [titles setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        dictCatalogTitleLbl = [NSTextField labelWithString:@""];
+        dictCatalogTitleLbl.font = macui::uiFont(18.0, NSFontWeightBold);
+        dictCatalogTitleLbl.textColor = [NSColor labelColor];
+        [titles addArrangedSubview:dictCatalogTitleLbl];
+
+        dictCatalogSubLbl = [NSTextField wrappingLabelWithString:@""];
+        dictCatalogSubLbl.font = macui::uiFont(12.0, NSFontWeightRegular);
+        dictCatalogSubLbl.textColor = [NSColor secondaryLabelColor];
+        [dictCatalogSubLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [titles addArrangedSubview:dictCatalogSubLbl];
+
+        dictCatalogCountLbl = [NSTextField labelWithString:@""];
+        dictCatalogCountLbl.font = macui::uiFont(11.5, NSFontWeightSemibold);
+        dictCatalogCountLbl.textColor = [NSColor controlAccentColor];
+        [dictCatalogCountLbl setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        [hdrRow addView:titles inGravity:NSStackViewGravityLeading];
+        [hdrRow addView:dictCatalogCountLbl inGravity:NSStackViewGravityTrailing];
+        pinFullWidth(topBar, hdrRow);
+
+        // Filter Card: Source Language <-> Target Language + Search + Show All
+        NSBox* filterBox = macui::makeGroupedCardBox(10.0);
+        NSStackView* filterCol = [[NSStackView alloc] init];
+        filterCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+        filterCol.alignment = NSLayoutAttributeLeading;
+        filterCol.spacing = 10.0;
+        filterCol.edgeInsets = NSEdgeInsetsMake(12, 14, 12, 14);
+        filterCol.translatesAutoresizingMaskIntoConstraints = NO;
+        [filterBox.contentView addSubview:filterCol];
+        [NSLayoutConstraint activateConstraints:@[
+            [filterCol.topAnchor constraintEqualToAnchor:filterBox.contentView.topAnchor],
+            [filterCol.bottomAnchor constraintEqualToAnchor:filterBox.contentView.bottomAnchor],
+            [filterCol.leadingAnchor constraintEqualToAnchor:filterBox.contentView.leadingAnchor],
+            [filterCol.trailingAnchor constraintEqualToAnchor:filterBox.contentView.trailingAnchor],
+        ]];
+
+        NSStackView* langRow = [[NSStackView alloc] init];
+        langRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        langRow.alignment = NSLayoutAttributeBottom;
+        langRow.spacing = 10.0;
+
+        NSStackView* srcCol = [[NSStackView alloc] init];
+        srcCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+        srcCol.alignment = NSLayoutAttributeLeading;
+        srcCol.spacing = 4.0;
+        dictSourceLbl = [NSTextField labelWithString:@""];
+        dictSourceLbl.font = macui::uiFont(11.5, NSFontWeightMedium);
+        dictSourceLbl.textColor = [NSColor secondaryLabelColor];
+        dictSourcePop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        dictSourcePop.target = delegate;
+        dictSourcePop.action = @selector(onDictCatalogSourceChanged:);
+        [srcCol addArrangedSubview:dictSourceLbl];
+        [srcCol addArrangedSubview:dictSourcePop];
+        [dictSourcePop.leadingAnchor constraintEqualToAnchor:srcCol.leadingAnchor].active = YES;
+        [dictSourcePop.trailingAnchor constraintEqualToAnchor:srcCol.trailingAnchor].active = YES;
+
+        dictSwapBtn = [NSButton buttonWithTitle:@"\xE2\x87\x84" target:delegate action:@selector(onSwapDictCatalogLangs:)];
+        macui::styleGlassButton(dictSwapBtn, true);
+        [dictSwapBtn.widthAnchor constraintEqualToConstant:36.0].active = YES;
+
+        NSStackView* tgtCol = [[NSStackView alloc] init];
+        tgtCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+        tgtCol.alignment = NSLayoutAttributeLeading;
+        tgtCol.spacing = 4.0;
+        dictTargetLbl = [NSTextField labelWithString:@""];
+        dictTargetLbl.font = macui::uiFont(11.5, NSFontWeightMedium);
+        dictTargetLbl.textColor = [NSColor secondaryLabelColor];
+        dictTargetPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        dictTargetPop.target = delegate;
+        dictTargetPop.action = @selector(onDictCatalogTargetChanged:);
+        [tgtCol addArrangedSubview:dictTargetLbl];
+        [tgtCol addArrangedSubview:dictTargetPop];
+        [dictTargetPop.leadingAnchor constraintEqualToAnchor:tgtCol.leadingAnchor].active = YES;
+        [dictTargetPop.trailingAnchor constraintEqualToAnchor:tgtCol.trailingAnchor].active = YES;
+
+        [langRow addArrangedSubview:srcCol];
+        [langRow addArrangedSubview:dictSwapBtn];
+        [langRow addArrangedSubview:tgtCol];
+        [srcCol.widthAnchor constraintEqualToAnchor:tgtCol.widthAnchor].active = YES;
+        langRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [filterCol addArrangedSubview:langRow];
+        [langRow.leadingAnchor constraintEqualToAnchor:filterCol.leadingAnchor constant:14.0].active = YES;
+        [langRow.trailingAnchor constraintEqualToAnchor:filterCol.trailingAnchor constant:-14.0].active = YES;
+
+        NSStackView* searchRow = [[NSStackView alloc] init];
+        searchRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        searchRow.alignment = NSLayoutAttributeCenterY;
+        searchRow.spacing = 10.0;
+
+        dictSearchField = [[NSSearchField alloc] init];
+        dictSearchField.font = macui::uiFont(13.0, NSFontWeightRegular);
+        dictSearchField.delegate = delegate;
+        [dictSearchField setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        dictShowAllBtn = [NSButton buttonWithTitle:@"" target:delegate action:@selector(onResetDictCatalogFilters:)];
+        macui::styleGlassButton(dictShowAllBtn, true);
+
+        [searchRow addArrangedSubview:dictSearchField];
+        [searchRow addArrangedSubview:dictShowAllBtn];
+        searchRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [filterCol addArrangedSubview:searchRow];
+        [searchRow.leadingAnchor constraintEqualToAnchor:filterCol.leadingAnchor constant:14.0].active = YES;
+        [searchRow.trailingAnchor constraintEqualToAnchor:filterCol.trailingAnchor constant:-14.0].active = YES;
+
+        pinFullWidth(topBar, filterBox);
+
+        NSBox* topSep = macui::makeHairlineSeparator();
+        [root addSubview:topSep];
+
+        dictCatalogScroll = [[NSScrollView alloc] init];
+        dictCatalogScroll.hasVerticalScroller = YES;
+        dictCatalogScroll.hasHorizontalScroller = NO;
+        dictCatalogScroll.drawsBackground = NO;
+        dictCatalogScroll.autohidesScrollers = YES;
+        dictCatalogScroll.borderType = NSNoBorder;
+        dictCatalogScroll.automaticallyAdjustsContentInsets = NO;
+        dictCatalogScroll.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:dictCatalogScroll];
+
+        NSBox* botSep = macui::makeHairlineSeparator();
+        [root addSubview:botSep];
+
+        NSView* footer = [[NSView alloc] init];
+        footer.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:footer];
+
+        dictImportLocalBtn = [NSButton buttonWithTitle:@"" target:delegate action:@selector(onAddDictFile:)];
+        macui::styleGlassButton(dictImportLocalBtn, true);
+        dictImportLocalBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        [footer addSubview:dictImportLocalBtn];
+
+        dictCatalogStatusLbl = [NSTextField labelWithString:@""];
+        dictCatalogStatusLbl.font = macui::uiFont(12.0, NSFontWeightRegular);
+        dictCatalogStatusLbl.textColor = [NSColor secondaryLabelColor];
+        dictCatalogStatusLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        dictCatalogStatusLbl.translatesAutoresizingMaskIntoConstraints = NO;
+        [dictCatalogStatusLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        [footer addSubview:dictCatalogStatusLbl];
+
+        dictCatalogDoneBtn = [NSButton buttonWithTitle:@"" target:delegate action:@selector(onCloseDictCatalog:)];
+        macui::stylePrimaryButton(dictCatalogDoneBtn);
+        dictCatalogDoneBtn.controlSize = NSControlSizeLarge;
+        dictCatalogDoneBtn.keyEquivalent = @"\x1b";
+        dictCatalogDoneBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        [footer addSubview:dictCatalogDoneBtn];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [topBar.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [topBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [topBar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+
+            [topSep.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
+            [topSep.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+            [topSep.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20.0],
+
+            [dictCatalogScroll.topAnchor constraintEqualToAnchor:topSep.bottomAnchor],
+            [dictCatalogScroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [dictCatalogScroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [dictCatalogScroll.bottomAnchor constraintEqualToAnchor:botSep.topAnchor],
+
+            [botSep.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+            [botSep.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20.0],
+            [botSep.bottomAnchor constraintEqualToAnchor:footer.topAnchor],
+
+            [footer.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [footer.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [footer.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+            [footer.heightAnchor constraintEqualToConstant:54.0],
+
+            [dictImportLocalBtn.centerYAnchor constraintEqualToAnchor:footer.centerYAnchor],
+            [dictImportLocalBtn.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:24.0],
+
+            [dictCatalogStatusLbl.centerYAnchor constraintEqualToAnchor:footer.centerYAnchor],
+            [dictCatalogStatusLbl.leadingAnchor constraintEqualToAnchor:dictImportLocalBtn.trailingAnchor constant:12.0],
+            [dictCatalogStatusLbl.trailingAnchor constraintLessThanOrEqualToAnchor:dictCatalogDoneBtn.leadingAnchor constant:-14.0],
+
+            [dictCatalogDoneBtn.centerYAnchor constraintEqualToAnchor:footer.centerYAnchor],
+            [dictCatalogDoneBtn.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-24.0],
+        ]];
+    }
+
+    void populateDictLanguagePopups() {
+        UiLang lang = currentLang();
+        if (dictSourcePop) {
+            [dictSourcePop removeAllItems];
+            dictSourceLangCodes.clear();
+            dictSourceLangCodes.push_back("");
+            [dictSourcePop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictAllLanguages))];
+            int selIdx = 0;
+            for (const auto& code : collectDictCatalogLanguages(dictFullCatalog, /*isSource=*/true)) {
+                dictSourceLangCodes.push_back(code);
+                [dictSourcePop addItemWithTitle:macui::nsFromUtf8(wideToUtf8(localizedDictLanguageName(lang, code)))];
+                if (code == dictSourceFilter) selIdx = static_cast<int>(dictSourceLangCodes.size()) - 1;
+            }
+            if (selIdx == 0 && !dictSourceFilter.empty()) dictSourceFilter.clear();
+            [dictSourcePop selectItemAtIndex:selIdx];
+        }
+        if (dictTargetPop) {
+            [dictTargetPop removeAllItems];
+            dictTargetLangCodes.clear();
+            dictTargetLangCodes.push_back("");
+            [dictTargetPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictAllLanguages))];
+            int selIdx = 0;
+            for (const auto& code : collectDictCatalogLanguages(dictFullCatalog, /*isSource=*/false)) {
+                dictTargetLangCodes.push_back(code);
+                [dictTargetPop addItemWithTitle:macui::nsFromUtf8(wideToUtf8(localizedDictLanguageName(lang, code)))];
+                if (code == dictTargetFilter) selIdx = static_cast<int>(dictTargetLangCodes.size()) - 1;
+            }
+            if (selIdx == 0 && !dictTargetFilter.empty()) dictTargetFilter.clear();
+            [dictTargetPop selectItemAtIndex:selIdx];
+        }
+    }
+
+    void updateDictCatalogFilterBadges() {
+        UiLang lang = currentLang();
+        if (dictCatalogCountLbl) {
+            std::string badge = dictCatalogLoading
+                ? std::string(trUtf8(lang, StrId::DlgDictLoadingMore))
+                : trFmtUtf8(lang, StrId::DlgDictCatalogCountFmt, std::to_string(dictFullCatalog.size()));
+            dictCatalogCountLbl.stringValue = macui::nsFromUtf8(badge);
+            dictCatalogCountLbl.textColor = dictLiveCatalogLoaded ? [NSColor controlAccentColor] : [NSColor secondaryLabelColor];
+        }
+        if (dictShowAllBtn) {
+            dictShowAllBtn.enabled = (!dictSourceFilter.empty() || !dictTargetFilter.empty() || !dictSearchQuery.empty());
+        }
+    }
+
+    void rebuildDictCatalogListOnly() {
+        if (!dictCatalogWindow || !dictCatalogScroll) return;
+        dictActiveRowStageLbl = nil;
+        dictActiveRowBar = nil;
+        updateDictCatalogFilterBadges();
+
+        UiLang lang = currentLang();
+        dictFilteredCatalog = filterDictCatalog(dictFullCatalog, dictSourceFilter, dictTargetFilter, dictSearchQuery);
+        DictDownloadSnapshot dlSnap = dictDl ? dictDl->downloadState() : DictDownloadSnapshot{};
+
+        HoverDictFlippedView* catDoc = nil;
+        const CGFloat wHint = dictCatalogScroll.contentView.bounds.size.width;
+        NSStackView* stack = createDetachedScrollStack(wHint, NSEdgeInsetsMake(16, 24, 24, 24), catDoc);
+
+        if (dictFilteredCatalog.empty()) {
+            NSStackView* card = beginSection(stack, "");
+            NSStackView* emptyCol = [[NSStackView alloc] init];
+            emptyCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+            emptyCol.alignment = NSLayoutAttributeCenterX;
+            emptyCol.spacing = 10.0;
+            emptyCol.edgeInsets = NSEdgeInsetsMake(28, 24, 28, 24);
+
+            NSTextField* t = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictEmptyTitle))];
+            t.font = macui::uiFont(13.5, NSFontWeightSemibold);
+            t.textColor = [NSColor labelColor];
+            t.alignment = NSTextAlignmentCenter;
+            [emptyCol addArrangedSubview:t];
+
+            NSTextField* h = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictEmptyHint))];
+            h.font = macui::uiFont(12.0, NSFontWeightRegular);
+            h.textColor = [NSColor secondaryLabelColor];
+            h.alignment = NSTextAlignmentCenter;
+            [h setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+            [emptyCol addArrangedSubview:h];
+
+            NSButton* showBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictShowAllBtn))
+                                                   target:delegate action:@selector(onResetDictCatalogFilters:)];
+            macui::stylePrimaryButton(showBtn);
+            [emptyCol addArrangedSubview:showBtn];
+            appendCardRowView(card, emptyCol, false);
+        } else {
+            NSStackView* card = beginSection(stack, "");
+            for (size_t i = 0; i < dictFilteredCatalog.size(); ++i) {
+                const auto& sp = dictFilteredCatalog[i];
+                const bool installed = isCatalogSpecInstalled(sp);
+                const bool downloading = dlSnap.active && dlSnap.dictId == sp.id;
+
+                std::string pairStr = upperAsciiCode(sp.sourceLang) + " \xE2\x86\x92 " + upperAsciiCode(sp.targetLang);
+                if (!sp.altTargetLang.empty()) pairStr += "/" + upperAsciiCode(sp.altTargetLang);
+                std::string wordsStr = wideToUtf8(localizedDictWordsLabel(lang, sp.approxHeadwords, sp.approxEntriesLabel));
+                std::string titleStr = "[" + pairStr + "]  " + sp.displayName + "   \xC2\xB7   " +
+                                       wordsStr + " \xC2\xB7 " + formatBytesHuman(sp.approxDownloadBytes);
+
+                if (downloading) {
+                    NSStackView* rowCol = [[NSStackView alloc] init];
+                    rowCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+                    rowCol.alignment = NSLayoutAttributeLeading;
+                    rowCol.spacing = 6.0;
+                    rowCol.edgeInsets = NSEdgeInsetsMake(10, 14, 12, 14);
+
+                    NSStackView* topRow = [[NSStackView alloc] init];
+                    topRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+                    topRow.alignment = NSLayoutAttributeCenterY;
+                    topRow.spacing = 12.0;
+
+                    NSStackView* leftTxt = [[NSStackView alloc] init];
+                    leftTxt.orientation = NSUserInterfaceLayoutOrientationVertical;
+                    leftTxt.alignment = NSLayoutAttributeLeading;
+                    leftTxt.spacing = 2.0;
+                    [leftTxt setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+                    NSTextField* tl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(titleStr)];
+                    tl.font = macui::uiFont(13.0, NSFontWeightSemibold);
+                    tl.textColor = [NSColor labelColor];
+                    [leftTxt addArrangedSubview:tl];
+
+                    int pct = dlSnap.totalBytes > 0
+                        ? static_cast<int>((dlSnap.downloadedBytes * 100ULL) / dlSnap.totalBytes) : 0;
+                    std::string st = localizeDictStageUtf8(lang, dlSnap.stageText) + " " + std::to_string(pct) + "%";
+                    std::string spd = formatBytesPerSecUtf8(dlSnap.bytesPerSec);
+                    if (!spd.empty()) st += " \xC2\xB7 " + spd;
+
+                    dictActiveRowStageLbl = [NSTextField labelWithString:macui::nsFromUtf8(st)];
+                    dictActiveRowStageLbl.font = macui::uiFont(11.5, NSFontWeightMedium);
+                    dictActiveRowStageLbl.textColor = [NSColor controlAccentColor];
+                    [leftTxt addArrangedSubview:dictActiveRowStageLbl];
+
+                    NSButton* cancelBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::Cancel))
+                                                             target:delegate action:@selector(onCancelDictDownload:)];
+                    macui::styleGlassButton(cancelBtn, true);
+                    cancelBtn.contentTintColor = [NSColor systemRedColor];
+
+                    [topRow addView:leftTxt inGravity:NSStackViewGravityLeading];
+                    [topRow addView:cancelBtn inGravity:NSStackViewGravityTrailing];
+                    topRow.translatesAutoresizingMaskIntoConstraints = NO;
+                    [rowCol addArrangedSubview:topRow];
+                    [topRow.leadingAnchor constraintEqualToAnchor:rowCol.leadingAnchor constant:14.0].active = YES;
+                    [topRow.trailingAnchor constraintEqualToAnchor:rowCol.trailingAnchor constant:-14.0].active = YES;
+
+                    dictActiveRowBar = [[NSProgressIndicator alloc] init];
+                    dictActiveRowBar.style = NSProgressIndicatorStyleBar;
+                    dictActiveRowBar.minValue = 0.0;
+                    dictActiveRowBar.maxValue = 100.0;
+                    dictActiveRowBar.indeterminate = (dlSnap.totalBytes == 0);
+                    dictActiveRowBar.doubleValue = std::clamp<double>(pct, 0.0, 100.0);
+                    if (dictActiveRowBar.indeterminate) [dictActiveRowBar startAnimation:nil];
+                    dictActiveRowBar.translatesAutoresizingMaskIntoConstraints = NO;
+                    [rowCol addArrangedSubview:dictActiveRowBar];
+                    [dictActiveRowBar.leadingAnchor constraintEqualToAnchor:rowCol.leadingAnchor constant:14.0].active = YES;
+                    [dictActiveRowBar.trailingAnchor constraintEqualToAnchor:rowCol.trailingAnchor constant:-14.0].active = YES;
+
+                    appendCardRowView(card, rowCol, i > 0);
+                } else {
+                    std::string sumStr = wideToUtf8(localizedDictSummary(lang, sp.id, sp.approxHeadwords, sp.summary));
+                    NSButton* btn = nil;
+                    if (installed) {
+                        btn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetDictInstalledBadge))
+                                                 target:nil action:nil];
+                        macui::styleGlassButton(btn, true);
+                        btn.enabled = NO;
+                        btn.contentTintColor = [NSColor systemGreenColor];
+                    } else {
+                        const bool busy = dlSnap.active;
+                        btn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, busy ? StrId::Busy : StrId::Download))
+                                                 target:delegate action:@selector(onDownloadCatalogDict:)];
+                        btn.tag = static_cast<NSInteger>(i);
+                        if (!busy) macui::stylePrimaryButton(btn);
+                        else macui::styleGlassButton(btn, true);
+                        btn.enabled = !busy;
+                    }
+                    addControlRow(card, titleStr, sumStr, btn, i > 0);
+                }
+            }
+        }
+        mountScrollDoc(dictCatalogScroll, catDoc, dictCatalogDocWidthConstraint, true);
+    }
+
+    void rebuildDictCatalogChromeAndList() {
+        if (!dictCatalogWindow) return;
+        UiLang lang = currentLang();
+        dictCatalogWindow.title = macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictTitle));
+        if (dictCatalogTitleLbl) dictCatalogTitleLbl.stringValue = macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictTitle));
+        if (dictCatalogSubLbl) dictCatalogSubLbl.stringValue = macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictSub));
+        if (dictSourceLbl) dictSourceLbl.stringValue = macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictSourceLang));
+        if (dictTargetLbl) dictTargetLbl.stringValue = macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictTargetLang));
+        if (dictSearchField) {
+            dictSearchField.placeholderString = macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictSearchCue));
+            NSString* expected = macui::nsFromUtf8(dictSearchQuery);
+            if (![dictSearchField.stringValue isEqualToString:expected]) {
+                dictSearchField.stringValue = expected;
+            }
+        }
+        if (dictShowAllBtn) dictShowAllBtn.title = macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictShowAllBtn));
+        if (dictImportLocalBtn) dictImportLocalBtn.title = macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictImportLocalBtn));
+        if (dictCatalogDoneBtn) dictCatalogDoneBtn.title = macui::nsFromUtf8(trUtf8(lang, StrId::Done));
+        populateDictLanguagePopups();
+        rebuildDictCatalogListOnly();
+    }
+
+    void startLiveDictCatalogFetchAsync() {
+        if (dictLiveCatalogLoaded) return;
+        dictCatalogLoading = true;
+        updateDictCatalogFilterBadges();
+        const uint64_t gen = ++dictLiveFetchGen;
+        auto token = aliveToken;
+        Impl* self = this;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            std::vector<OfficialDictSpec> merged;
+            std::string err;
+            bool ok = fetchLiveFreeDictCatalog(merged, err, nullptr);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!token->load(std::memory_order_acquire) || self->dictLiveFetchGen != gen) return;
+                self->dictCatalogLoading = false;
+                if (!merged.empty()) {
+                    self->dictFullCatalog = std::move(merged);
+                    self->dictLiveCatalogLoaded = ok;
+                    self->refreshDictDiscoveryAsync();
+                }
+                if (self->dictCatalogWindow && self->dictCatalogWindow.isVisible) {
+                    self->populateDictLanguagePopups();
+                    self->rebuildDictCatalogListOnly();
+                }
+            });
+        });
+    }
+
+    void openDictCatalogWindow() {
+        ensureDictCatalogWindow();
+        if (dictFullCatalog.empty()) {
+            dictFullCatalog = getOfficialDictCatalog();
+        }
+        if (!dictCatalogFiltersInitialized) {
+            dictSourceFilter = draft.sourceLanguages.empty() ? "en" : normalizeSourceLanguageCode(draft.sourceLanguages[0]);
+            dictTargetFilter = targetLanguageNameToShortCode(draft.targetLanguage);
+            dictSearchQuery.clear();
+            dictCatalogFiltersInitialized = true;
+        }
+        rebuildDictCatalogChromeAndList();
+        refreshDictDiscoveryAsync();
+        startLiveDictCatalogFetchAsync();
+
+        if (window && !dictCatalogWindow.isVisible) {
+            NSRect parentF = window.frame;
+            NSRect f = dictCatalogWindow.frame;
+            f.origin.x = std::round(parentF.origin.x + (parentF.size.width - f.size.width) * 0.5);
+            f.origin.y = std::round(parentF.origin.y + (parentF.size.height - f.size.height) * 0.5);
+            [dictCatalogWindow setFrameOrigin:f.origin];
+        }
+        macui::applyWindowAppearanceForTheme(dictCatalogWindow, draft.theme);
+        [dictCatalogWindow makeKeyAndOrderFront:nil];
+    }
+
+    // -----------------------------------------------------------------------
+    // Include macOS Dictionaries Picker Window
+    // -----------------------------------------------------------------------
+    void ensureSysDictWindow() {
+        if (sysDictWindow) return;
+
+        sysDictWindow = [[HoverDictStandardWindow alloc] initWithContentRect:NSMakeRect(0, 0, 620, 500)
+                                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                                              NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView)
+                                                                     backing:NSBackingStoreBuffered
+                                                                       defer:NO];
+        sysDictWindow.titlebarAppearsTransparent = YES;
+        sysDictWindow.titleVisibility = NSWindowTitleHidden;
+        sysDictWindow.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+        sysDictWindow.minSize = NSMakeSize(520, 380);
+        sysDictWindow.delegate = delegate;
+        sysDictWindow.releasedWhenClosed = NO;
+
+        macui::installWindowBackdrop(sysDictWindow, NSVisualEffectMaterialUnderWindowBackground);
+        NSView* root = sysDictWindow.contentView;
+
+        NSStackView* topBar = [[NSStackView alloc] init];
+        topBar.orientation = NSUserInterfaceLayoutOrientationVertical;
+        topBar.alignment = NSLayoutAttributeLeading;
+        topBar.spacing = 12.0;
+        topBar.edgeInsets = NSEdgeInsetsMake(34, 24, 14, 24);
+        topBar.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:topBar];
+
+        sysDictTitleLbl = [NSTextField labelWithString:@""];
+        sysDictTitleLbl.font = macui::uiFont(18.0, NSFontWeightBold);
+        sysDictTitleLbl.textColor = [NSColor labelColor];
+        [topBar addArrangedSubview:sysDictTitleLbl];
+
+        sysDictSubLbl = [NSTextField wrappingLabelWithString:@""];
+        sysDictSubLbl.font = macui::uiFont(12.0, NSFontWeightRegular);
+        sysDictSubLbl.textColor = [NSColor secondaryLabelColor];
+        [sysDictSubLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        pinFullWidth(topBar, sysDictSubLbl);
+
+        NSStackView* filterRow = [[NSStackView alloc] init];
+        filterRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        filterRow.alignment = NSLayoutAttributeCenterY;
+        filterRow.spacing = 10.0;
+
+        sysDictSearchField = [[NSSearchField alloc] init];
+        sysDictSearchField.font = macui::uiFont(13.0, NSFontWeightRegular);
+        sysDictSearchField.delegate = delegate;
+        [sysDictSearchField setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        sysDictIncludeAllBtn = [NSButton buttonWithTitle:@"" target:delegate action:@selector(onIncludeAllActiveSysDicts:)];
+        macui::styleGlassButton(sysDictIncludeAllBtn, true);
+
+        [filterRow addArrangedSubview:sysDictSearchField];
+        [filterRow addArrangedSubview:sysDictIncludeAllBtn];
+        pinFullWidth(topBar, filterRow);
+
+        NSBox* topSep = macui::makeHairlineSeparator();
+        [root addSubview:topSep];
+
+        sysDictScroll = [[NSScrollView alloc] init];
+        sysDictScroll.hasVerticalScroller = YES;
+        sysDictScroll.hasHorizontalScroller = NO;
+        sysDictScroll.drawsBackground = NO;
+        sysDictScroll.autohidesScrollers = YES;
+        sysDictScroll.borderType = NSNoBorder;
+        sysDictScroll.automaticallyAdjustsContentInsets = NO;
+        sysDictScroll.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:sysDictScroll];
+
+        NSBox* botSep = macui::makeHairlineSeparator();
+        [root addSubview:botSep];
+
+        NSView* footer = [[NSView alloc] init];
+        footer.translatesAutoresizingMaskIntoConstraints = NO;
+        [root addSubview:footer];
+
+        sysDictDoneBtn = [NSButton buttonWithTitle:@"" target:delegate action:@selector(onCloseSysDictPicker:)];
+        macui::stylePrimaryButton(sysDictDoneBtn);
+        sysDictDoneBtn.controlSize = NSControlSizeLarge;
+        sysDictDoneBtn.keyEquivalent = @"\x1b";
+        sysDictDoneBtn.translatesAutoresizingMaskIntoConstraints = NO;
+        [footer addSubview:sysDictDoneBtn];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [topBar.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [topBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [topBar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+
+            [topSep.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
+            [topSep.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+            [topSep.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20.0],
+
+            [sysDictScroll.topAnchor constraintEqualToAnchor:topSep.bottomAnchor],
+            [sysDictScroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [sysDictScroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [sysDictScroll.bottomAnchor constraintEqualToAnchor:botSep.topAnchor],
+
+            [botSep.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+            [botSep.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20.0],
+            [botSep.bottomAnchor constraintEqualToAnchor:footer.topAnchor],
+
+            [footer.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [footer.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [footer.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+            [footer.heightAnchor constraintEqualToConstant:54.0],
+
+            [sysDictDoneBtn.centerYAnchor constraintEqualToAnchor:footer.centerYAnchor],
+            [sysDictDoneBtn.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-24.0],
+        ]];
+    }
+
+    void rebuildSysDictPickerListOnly() {
+        if (!sysDictWindow || !sysDictScroll) return;
+        UiLang lang = currentLang();
+        const std::string q = toLowerUtf8(trimAscii(sysDictSearchQuery), false);
+
+        filteredSysDicts.clear();
+        bool anyMissingActive = false;
+        for (const auto& info : cachedInstalledSysDicts) {
+            const bool already = std::find(draft.dictionaries.begin(), draft.dictionaries.end(), info.token) != draft.dictionaries.end();
+            if (info.activeInOs && !already) anyMissingActive = true;
+            if (!q.empty()) {
+                std::string hay = toLowerUtf8(info.displayName + " " + info.shortName + " " + info.id, false);
+                if (hay.find(q) == std::string::npos) continue;
+            }
+            filteredSysDicts.push_back(info);
+        }
+        if (sysDictIncludeAllBtn) sysDictIncludeAllBtn.enabled = anyMissingActive;
+
+        HoverDictFlippedView* sysDoc = nil;
+        const CGFloat wHint = sysDictScroll.contentView.bounds.size.width;
+        NSStackView* stack = createDetachedScrollStack(wHint, NSEdgeInsetsMake(16, 24, 24, 24), sysDoc);
+        NSStackView* card = beginSection(stack, "");
+
+        if (filteredSysDicts.empty()) {
+            NSStackView* emptyRow = [[NSStackView alloc] init];
+            emptyRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+            emptyRow.alignment = NSLayoutAttributeCenterY;
+            emptyRow.edgeInsets = NSEdgeInsetsMake(16, 14, 16, 14);
+            NSTextField* lbl = [NSTextField labelWithString:macui::nsFromUtf8(trUtf8(lang, StrId::SetNoDictsConfigured))];
+            lbl.font = macui::uiFont(12.5, NSFontWeightRegular);
+            lbl.textColor = [NSColor secondaryLabelColor];
+            [emptyRow addArrangedSubview:lbl];
+            appendCardRowView(card, emptyRow, false);
+        } else {
+            for (size_t i = 0; i < filteredSysDicts.size(); ++i) {
+                const auto& info = filteredSysDicts[i];
+                const bool included = std::find(draft.dictionaries.begin(), draft.dictionaries.end(), info.token) != draft.dictionaries.end();
+                std::string sub = !info.shortName.empty() ? info.shortName : info.id;
+                if (info.activeInOs) sub += " \xC2\xB7 Dictionary.app";
+
+                NSView* trailing = nil;
+                if (included) {
+                    NSStackView* acts = [[NSStackView alloc] init];
+                    acts.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+                    acts.alignment = NSLayoutAttributeCenterY;
+                    acts.spacing = 6.0;
+
+                    NSTextField* badge = [NSTextField labelWithString:macui::nsFromUtf8(trUtf8(lang, StrId::SetDictInstalledBadge))];
+                    badge.font = macui::uiFont(12.0, NSFontWeightSemibold);
+                    badge.textColor = [NSColor systemGreenColor];
+
+                    NSButton* rmBtn = [NSButton buttonWithImage:macui::symbolImage(@"trash", nil, 11.5)
+                                                         target:delegate action:@selector(onRemoveSysDictAtRow:)];
+                    rmBtn.tag = static_cast<NSInteger>(i);
+                    rmBtn.toolTip = macui::nsFromUtf8(trUtf8(lang, StrId::Remove));
+                    rmBtn.contentTintColor = [NSColor systemRedColor];
+                    macui::styleGlassButton(rmBtn, true);
+
+                    [acts addArrangedSubview:badge];
+                    [acts addArrangedSubview:rmBtn];
+                    trailing = acts;
+                } else {
+                    NSButton* addBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::DlgMacSysDictAddBtn))
+                                                          target:delegate action:@selector(onIncludeSysDictAtRow:)];
+                    addBtn.tag = static_cast<NSInteger>(i);
+                    macui::stylePrimaryButton(addBtn);
+                    trailing = addBtn;
+                }
+                addControlRow(card, info.displayName, sub, trailing, i > 0);
+            }
+        }
+        mountScrollDoc(sysDictScroll, sysDoc, sysDictDocWidthConstraint, true);
+    }
+
+    void rebuildSysDictPickerContent() {
+        if (!sysDictWindow) return;
+        UiLang lang = currentLang();
+        sysDictWindow.title = macui::nsFromUtf8(trUtf8(lang, StrId::DlgMacSysDictTitle));
+        if (sysDictTitleLbl) sysDictTitleLbl.stringValue = macui::nsFromUtf8(trUtf8(lang, StrId::DlgMacSysDictTitle));
+        if (sysDictSubLbl) sysDictSubLbl.stringValue = macui::nsFromUtf8(trUtf8(lang, StrId::DlgMacSysDictSub));
+        if (sysDictSearchField) {
+            sysDictSearchField.placeholderString = macui::nsFromUtf8(trUtf8(lang, StrId::DlgDictSearchCue));
+            NSString* expected = macui::nsFromUtf8(sysDictSearchQuery);
+            if (![sysDictSearchField.stringValue isEqualToString:expected]) {
+                sysDictSearchField.stringValue = expected;
+            }
+        }
+        if (sysDictIncludeAllBtn) sysDictIncludeAllBtn.title = macui::nsFromUtf8(trUtf8(lang, StrId::DlgMacSysDictIncludeAll));
+        if (sysDictDoneBtn) sysDictDoneBtn.title = macui::nsFromUtf8(trUtf8(lang, StrId::Done));
+        rebuildSysDictPickerListOnly();
+    }
+
+    void openSysDictPickerWindow() {
+        ensureSysDictWindow();
+        if (cachedInstalledSysDicts.empty()) {
+            cachedInstalledSysDicts = listInstalledSystemDictionaries();
+        } else {
+            refreshDictDiscoveryAsync();
+        }
+        rebuildSysDictPickerContent();
+        if (window && !sysDictWindow.isVisible) {
+            NSRect parentF = window.frame;
+            NSRect f = sysDictWindow.frame;
+            f.origin.x = std::round(parentF.origin.x + (parentF.size.width - f.size.width) * 0.5);
+            f.origin.y = std::round(parentF.origin.y + (parentF.size.height - f.size.height) * 0.5);
+            [sysDictWindow setFrameOrigin:f.origin];
+        }
+        macui::applyWindowAppearanceForTheme(sysDictWindow, draft.theme);
+        [sysDictWindow makeKeyAndOrderFront:nil];
     }
 };
 
@@ -2646,16 +3858,31 @@ struct MacSettingsWindow::Impl {
     if (!self.owner || !self.owner->sidebarTable || self.owner->suppressingSidebarSelection) return;
     NSInteger sel = self.owner->sidebarTable.selectedRow;
     if (sel < 0 || sel > 4 || sel == self.owner->activeTab) return;
+    if (self.owner->window) [self.owner->window makeFirstResponder:self.owner->sidebarTable];
     self.owner->captureCurrentTabInputs();
     self.owner->applyDraftIfChanged();
     self.owner->activeTab = static_cast<int>(sel);
-    self.owner->rebuildActiveTab(false);
+    self.owner->presentActiveTab(false, false);
+}
+
+- (void)controlTextDidChange:(NSNotification*)notification {
+    if (!self.owner) return;
+    if (notification.object == self.owner->dictSearchField) {
+        self.owner->dictSearchQuery = hoverdict::macui::utf8FromNs(self.owner->dictSearchField.stringValue);
+        self.owner->rebuildDictCatalogListOnly();
+    } else if (notification.object == self.owner->sysDictSearchField) {
+        self.owner->sysDictSearchQuery = hoverdict::macui::utf8FromNs(self.owner->sysDictSearchField.stringValue);
+        self.owner->rebuildSysDictPickerListOnly();
+    }
 }
 
 // Commit text field edits immediately when editing ends (Return, Tab, or focus loss)
 - (void)controlTextDidEndEditing:(NSNotification*)notification {
-    (void)notification;
     if (!self.owner) return;
+    if (notification.object == self.owner->dictSearchField ||
+        notification.object == self.owner->sysDictSearchField) {
+        return;
+    }
     self.owner->captureCurrentTabInputs();
     self.owner->applyDraftIfChanged();
 }
@@ -2663,11 +3890,38 @@ struct MacSettingsWindow::Impl {
 - (void)windowWillClose:(NSNotification*)notification {
     if (!self.owner) return;
     if (notification.object == self.owner->window) {
+        self.owner->open = false;
         ++self.owner->aiTestGen;
         [self.owner->window makeFirstResponder:nil];
         self.owner->captureCurrentTabInputs();
         self.owner->applyDraftIfChanged();
-        if (self.owner->modelLibWindow) [self.owner->modelLibWindow orderOut:nil];
+        if (self.owner->aboutProgressBar) [self.owner->aboutProgressBar stopAnimation:nil];
+        if (self.owner->dictTabProgressBar) [self.owner->dictTabProgressBar stopAnimation:nil];
+        if (self.owner->dictActiveRowBar) [self.owner->dictActiveRowBar stopAnimation:nil];
+        if (self.owner->updateMgr) self.owner->updateMgr->setObserver(nullptr);
+        if (self.owner->modelLibWindow) {
+            [self.owner->modelLibWindow makeFirstResponder:nil];
+            [self.owner->modelLibWindow orderOut:nil];
+        }
+        if (self.owner->dictCatalogWindow) {
+            [self.owner->dictCatalogWindow makeFirstResponder:nil];
+            [self.owner->dictCatalogWindow orderOut:nil];
+        }
+        if (self.owner->sysDictWindow) {
+            [self.owner->sysDictWindow makeFirstResponder:nil];
+            [self.owner->sysDictWindow orderOut:nil];
+        }
+        if (self.owner->onClosed) self.owner->onClosed();
+    } else if (notification.object == self.owner->modelLibWindow) {
+        [self.owner->modelLibWindow makeFirstResponder:nil];
+    } else if ([notification.object isKindOfClass:[NSWindow class]]) {
+        [(NSWindow*)notification.object makeFirstResponder:nil];
+    }
+}
+
+- (void)windowDidMiniaturize:(NSNotification*)notification {
+    if ([notification.object isKindOfClass:[NSWindow class]]) {
+        [(NSWindow*)notification.object makeFirstResponder:nil];
     }
 }
 
@@ -2716,7 +3970,8 @@ struct MacSettingsWindow::Impl {
             self.owner->draft.ai.mode = "local_vlm";
         }
         hoverdict::applyIdealManagedLlamaDefaults(self.owner->draft.ai.managedLlama);
-        self.owner->autoBindInstalledLocalModel("", false);
+        self.owner->autoBindFromCachedModels("", false);
+        self.owner->refreshInstalledModelsAsync("", true);
     }
     self.owner->applyDraftIfChanged();
     self.owner->rebuildActiveTab(false);
@@ -2753,6 +4008,7 @@ struct MacSettingsWindow::Impl {
 - (void)onCloseModelLibrary:(id)sender {
     (void)sender;
     if (self.owner && self.owner->modelLibWindow) {
+        [self.owner->modelLibWindow makeFirstResponder:nil];
         [self.owner->modelLibWindow orderOut:nil];
     }
 }
@@ -2997,10 +4253,8 @@ struct MacSettingsWindow::Impl {
                 ? hoverdict::ModelRole::SpeechRecognition
                 : hoverdict::ModelRole::VisionAndTranslate);
         if (self.owner->modelMgr->addManualModel("", path, "", autoRole, false, outId, outErr)) {
-            self.owner->autoBindInstalledLocalModel(outId, true);
             self.owner->setModelLibStatus(hoverdict::trUtf8(lang, hoverdict::StrId::SetFooterAddedManual));
-            self.owner->rebuildModelLibraryContent();
-            if (self.owner->activeTab == 2) self.owner->rebuildActiveTab(false);
+            self.owner->refreshInstalledModelsAsync(outId, true, true);
         } else {
             self.owner->setModelLibStatus(hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDownloadFailedFmt, outErr));
         }
@@ -3046,14 +4300,15 @@ struct MacSettingsWindow::Impl {
                     owner->setModelLibStatus(s);
                     if (owner->dlProgressLbl) owner->dlProgressLbl.stringValue = hoverdict::macui::nsFromUtf8(s);
                 } else if (copy.finished) {
-                    if (copy.ok) {
-                        owner->autoBindInstalledLocalModel(copy.modelId, true);
-                    }
                     owner->setModelLibStatus(copy.ok
                         ? hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDownloadedModelFmt, copy.displayName)
                         : hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDownloadFailedFmt, copy.error));
-                    owner->rebuildModelLibraryContent();
-                    if (owner->activeTab == 2) owner->rebuildActiveTab(false);
+                    if (copy.ok) {
+                        owner->refreshInstalledModelsAsync(copy.modelId, true, true);
+                    } else {
+                        owner->rebuildModelLibraryContent();
+                        if (owner->activeTab == 2) owner->rebuildActiveTab(false);
+                    }
                 }
             });
         });
@@ -3103,11 +4358,15 @@ struct MacSettingsWindow::Impl {
         uint64_t freed = 0;
         std::string err;
         bool ok = mgr->deleteModel(m.id, delFiles, &freed, err);
+        std::vector<hoverdict::InstalledModel> scanned;
+        if (ok) scanned = mgr->scanInstalledModels();
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!token->load(std::memory_order_acquire)) return;
             hoverdict::UiLang curLang = owner->currentLang();
             if (ok) {
-                owner->refreshInstalledModels();
+                owner->applyScannedModels(std::move(scanned));
+                owner->tabDirty[1] = true;
+                owner->tabDirty[2] = true;
                 bool clearedAuxiliary = false;
                 if (m.id == owner->draft.ai.activeSpeechModelId) {
                     owner->draft.ai.activeSpeechModelId.clear();
@@ -3267,14 +4526,15 @@ struct MacSettingsWindow::Impl {
                     owner->setModelLibStatus(s);
                     if (owner->dlProgressLbl) owner->dlProgressLbl.stringValue = hoverdict::macui::nsFromUtf8(s);
                 } else if (copy.finished) {
-                    if (copy.ok) {
-                        owner->autoBindInstalledLocalModel(copy.modelId, true);
-                    }
                     owner->setModelLibStatus(copy.ok
                         ? hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDownloadedModelFmt, copy.displayName)
                         : hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDownloadFailedFmt, copy.error));
-                    owner->rebuildModelLibraryContent();
-                    if (owner->activeTab == 2) owner->rebuildActiveTab(false);
+                    if (copy.ok) {
+                        owner->refreshInstalledModelsAsync(copy.modelId, true, true);
+                    } else {
+                        owner->rebuildModelLibraryContent();
+                        if (owner->activeTab == 2) owner->rebuildActiveTab(false);
+                    }
                 }
             });
         });
@@ -3349,6 +4609,7 @@ struct MacSettingsWindow::Impl {
     } else if (static_cast<size_t>(idx - 1) < self.owner->ttsModels.size()) {
         self.owner->draft.ai.activeTtsModelId = self.owner->ttsModels[static_cast<size_t>(idx - 1)].id;
     }
+    self.owner->tabDirty[1] = true;
     self.owner->applyDraftIfChanged();
 }
 
@@ -3359,6 +4620,12 @@ struct MacSettingsWindow::Impl {
     hoverdict::macui::applyWindowAppearanceForTheme(self.owner->window, self.owner->draft.theme);
     if (self.owner->modelLibWindow) {
         hoverdict::macui::applyWindowAppearanceForTheme(self.owner->modelLibWindow, self.owner->draft.theme);
+    }
+    if (self.owner->dictCatalogWindow) {
+        hoverdict::macui::applyWindowAppearanceForTheme(self.owner->dictCatalogWindow, self.owner->draft.theme);
+    }
+    if (self.owner->sysDictWindow) {
+        hoverdict::macui::applyWindowAppearanceForTheme(self.owner->sysDictWindow, self.owner->draft.theme);
     }
     self.owner->applyDraftIfChanged();
 }
@@ -3385,7 +4652,8 @@ struct MacSettingsWindow::Impl {
         self.owner->captureCurrentTabInputs();
         self.owner->draft.uiLanguage = pre[static_cast<size_t>(idx)].code;
         self.owner->applyDraftIfChanged();
-        self.owner->rebuildActiveTab(true);
+        self.owner->invalidateAllTabs();
+        self.owner->presentActiveTab(true, false);
     }
 }
 
@@ -3439,20 +4707,6 @@ struct MacSettingsWindow::Impl {
     if (self.owner && self.owner->onOpenOnboarding) self.owner->onOpenOnboarding();
 }
 
-- (void)onToggleSystemDict:(id)sender {
-    if (!self.owner || ![sender isKindOfClass:[NSSwitch class]]) return;
-    bool on = ([(NSSwitch*)sender state] == NSControlStateValueOn);
-    self.owner->draft.useSystemDictionary = on;
-    if (!on) {
-        auto& dicts = self.owner->draft.dictionaries;
-        dicts.erase(std::remove_if(dicts.begin(), dicts.end(),
-                                   [](const std::string& p) { return hoverdict::isMacSystemDictToken(p); }),
-                    dicts.end());
-    }
-    self.owner->applyDraftIfChanged();
-    self.owner->rebuildActiveTab(false);
-}
-
 - (void)onDictMatchModeChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
@@ -3471,15 +4725,27 @@ struct MacSettingsWindow::Impl {
     panel.allowsMultipleSelection = YES;
     if ([panel runModal] == NSModalResponseOK) {
         self.owner->captureCurrentTabInputs();
+        std::string lastAdded;
         for (NSURL* u in panel.URLs) {
-            std::string p = hoverdict::macui::utf8FromNs(u.path);
+            std::string p = hoverdict::toStoredPathUtf8(hoverdict::utf8ToWide(hoverdict::macui::utf8FromNs(u.path)));
             if (!p.empty() && std::find(self.owner->draft.dictionaries.begin(),
                                         self.owner->draft.dictionaries.end(), p) == self.owner->draft.dictionaries.end()) {
                 self.owner->draft.dictionaries.push_back(p);
+                lastAdded = p;
             }
         }
+        self.owner->syncUseSystemDictionaryFlag();
         self.owner->applyDraftIfChanged();
-        self.owner->rebuildActiveTab(false);
+        self.owner->tabDirty[3] = true;
+        if (self.owner->activeTab == 3) self.owner->presentActiveTab(false, false);
+        if (!lastAdded.empty() && self.owner->dictCatalogStatusLbl) {
+            self.owner->dictCatalogStatusLbl.stringValue = hoverdict::macui::nsFromUtf8("\xE2\x9C\x93 " + lastAdded);
+            self.owner->dictCatalogStatusLbl.textColor = [NSColor systemGreenColor];
+        }
+        if (self.owner->dictCatalogWindow && self.owner->dictCatalogWindow.isVisible) {
+            self.owner->rebuildDictCatalogListOnly();
+        }
+        self.owner->refreshDictDiscoveryAsync();
     }
 }
 
@@ -3488,14 +4754,18 @@ struct MacSettingsWindow::Impl {
     NSInteger idx = [(NSButton*)sender tag];
     auto eff = self.owner->effectiveDictPriorityList();
     if (idx >= 0 && static_cast<size_t>(idx) < eff.size()) {
-        const std::string target = eff[static_cast<size_t>(idx)];
         eff.erase(eff.begin() + idx);
-        if (hoverdict::isMacSystemDictToken(target)) {
-            self.owner->draft.useSystemDictionary = false;
-        }
         self.owner->draft.dictionaries = std::move(eff);
+        self.owner->syncUseSystemDictionaryFlag();
         self.owner->applyDraftIfChanged();
-        self.owner->rebuildActiveTab(false);
+        self.owner->tabDirty[3] = true;
+        if (self.owner->activeTab == 3) self.owner->presentActiveTab(false, false);
+        if (self.owner->dictCatalogWindow && self.owner->dictCatalogWindow.isVisible) {
+            self.owner->rebuildDictCatalogListOnly();
+        }
+        if (self.owner->sysDictWindow && self.owner->sysDictWindow.isVisible) {
+            self.owner->rebuildSysDictPickerListOnly();
+        }
     }
 }
 
@@ -3506,8 +4776,10 @@ struct MacSettingsWindow::Impl {
     if (idx > 0 && static_cast<size_t>(idx) < eff.size()) {
         std::swap(eff[static_cast<size_t>(idx)], eff[static_cast<size_t>(idx - 1)]);
         self.owner->draft.dictionaries = std::move(eff);
+        self.owner->syncUseSystemDictionaryFlag();
         self.owner->applyDraftIfChanged();
-        self.owner->rebuildActiveTab(false);
+        self.owner->tabDirty[3] = true;
+        if (self.owner->activeTab == 3) self.owner->presentActiveTab(false, false);
     }
 }
 
@@ -3518,54 +4790,161 @@ struct MacSettingsWindow::Impl {
     if (idx >= 0 && static_cast<size_t>(idx + 1) < eff.size()) {
         std::swap(eff[static_cast<size_t>(idx)], eff[static_cast<size_t>(idx + 1)]);
         self.owner->draft.dictionaries = std::move(eff);
+        self.owner->syncUseSystemDictionaryFlag();
         self.owner->applyDraftIfChanged();
-        self.owner->rebuildActiveTab(false);
+        self.owner->tabDirty[3] = true;
+        if (self.owner->activeTab == 3) self.owner->presentActiveTab(false, false);
     }
+}
+
+- (void)onOpenDictCatalog:(id)sender {
+    (void)sender;
+    if (self.owner) self.owner->openDictCatalogWindow();
+}
+
+- (void)onCloseDictCatalog:(id)sender {
+    (void)sender;
+    if (self.owner && self.owner->dictCatalogWindow) {
+        [self.owner->dictCatalogWindow makeFirstResponder:nil];
+        [self.owner->dictCatalogWindow orderOut:nil];
+    }
+}
+
+- (void)onDictCatalogSourceChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
+    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    if (idx >= 0 && static_cast<size_t>(idx) < self.owner->dictSourceLangCodes.size()) {
+        self.owner->dictSourceFilter = self.owner->dictSourceLangCodes[static_cast<size_t>(idx)];
+        self.owner->rebuildDictCatalogListOnly();
+    }
+}
+
+- (void)onDictCatalogTargetChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
+    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    if (idx >= 0 && static_cast<size_t>(idx) < self.owner->dictTargetLangCodes.size()) {
+        self.owner->dictTargetFilter = self.owner->dictTargetLangCodes[static_cast<size_t>(idx)];
+        self.owner->rebuildDictCatalogListOnly();
+    }
+}
+
+- (void)onSwapDictCatalogLangs:(id)sender {
+    (void)sender;
+    if (!self.owner) return;
+    std::swap(self.owner->dictSourceFilter, self.owner->dictTargetFilter);
+    self.owner->populateDictLanguagePopups();
+    self.owner->rebuildDictCatalogListOnly();
+}
+
+- (void)onResetDictCatalogFilters:(id)sender {
+    (void)sender;
+    if (!self.owner) return;
+    self.owner->dictSourceFilter.clear();
+    self.owner->dictTargetFilter.clear();
+    self.owner->dictSearchQuery.clear();
+    if (self.owner->dictSearchField) self.owner->dictSearchField.stringValue = @"";
+    self.owner->populateDictLanguagePopups();
+    self.owner->rebuildDictCatalogListOnly();
 }
 
 - (void)onDownloadCatalogDict:(id)sender {
     if (!self.owner || !self.owner->dictDl || ![sender isKindOfClass:[NSButton class]]) return;
+    if (self.owner->dictDl->isDownloading()) return;
     size_t idx = static_cast<size_t>([(NSButton*)sender tag]);
-    const auto& cat = hoverdict::getOfficialDictCatalog();
-    if (idx >= cat.size()) return;
+    if (idx >= self.owner->dictFilteredCatalog.size()) return;
+    const auto spec = self.owner->dictFilteredCatalog[idx];
 
-    auto token = self.owner->aliveToken;
-    auto* owner = self.owner;
-    owner->dictDl->startDownload(cat[idx], [owner, token](const hoverdict::DictDownloadSnapshot& snap) {
-        hoverdict::DictDownloadSnapshot copy = snap;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!token->load(std::memory_order_acquire)) return;
-            hoverdict::UiLang lang = owner->currentLang();
-            if (copy.active) {
-                int pct = copy.totalBytes > 0 ? static_cast<int>((copy.downloadedBytes * 100ULL) / copy.totalBytes) : 0;
-                std::string s = hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDownloadingFmt, copy.displayName, std::to_string(pct));
-                if (owner->dictDlStatusLbl) owner->dictDlStatusLbl.stringValue = hoverdict::macui::nsFromUtf8(s);
-            } else if (copy.finished && copy.ok) {
-                if (!copy.installedPath.empty() &&
-                    std::find(owner->draft.dictionaries.begin(), owner->draft.dictionaries.end(), copy.installedPath) ==
-                        owner->draft.dictionaries.end()) {
-                    owner->draft.dictionaries.push_back(copy.installedPath);
-                }
-                owner->applyDraftIfChanged();
-                owner->rebuildActiveTab(false);
-                if (owner->dictDlStatusLbl) {
-                    owner->dictDlStatusLbl.stringValue = hoverdict::macui::nsFromUtf8(
-                        std::string(hoverdict::trUtf8(lang, hoverdict::StrId::SetDictInstalledBadge)) + "  " + copy.displayName);
-                }
-            } else if (copy.finished) {
-                if (owner->dictDlStatusLbl) {
-                    owner->dictDlStatusLbl.stringValue = hoverdict::macui::nsFromUtf8(
-                        hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDownloadFailedFmt, copy.error));
-                }
-            }
-        });
-    });
-    owner->rebuildActiveTab(false);
+    if (self.owner->dictDl->startDownload(spec)) {
+        hoverdict::UiLang lang = self.owner->currentLang();
+        std::string st = hoverdict::trFmtUtf8(lang, hoverdict::StrId::SetFooterDownloadingFmt, spec.displayName, "0");
+        if (self.owner->dictCatalogStatusLbl) {
+            self.owner->dictCatalogStatusLbl.stringValue = hoverdict::macui::nsFromUtf8(st);
+            self.owner->dictCatalogStatusLbl.textColor = [NSColor controlAccentColor];
+        }
+        self.owner->tabDirty[3] = true;
+        if (self.owner->activeTab == 3) self.owner->presentActiveTab(false, false);
+        if (self.owner->dictCatalogWindow && self.owner->dictCatalogWindow.isVisible) {
+            self.owner->rebuildDictCatalogListOnly();
+        }
+    }
 }
 
 - (void)onCancelDictDownload:(id)sender {
     (void)sender;
-    if (self.owner && self.owner->dictDl) self.owner->dictDl->cancelDownload();
+    if (!self.owner || !self.owner->dictDl) return;
+    self.owner->dictDl->cancelDownload();
+    self.owner->tabDirty[3] = true;
+    if (self.owner->activeTab == 3) self.owner->presentActiveTab(false, false);
+    if (self.owner->dictCatalogWindow && self.owner->dictCatalogWindow.isVisible) {
+        self.owner->rebuildDictCatalogListOnly();
+    }
+}
+
+- (void)onOpenSysDictPicker:(id)sender {
+    (void)sender;
+    if (self.owner) self.owner->openSysDictPickerWindow();
+}
+
+- (void)onCloseSysDictPicker:(id)sender {
+    (void)sender;
+    if (self.owner && self.owner->sysDictWindow) {
+        [self.owner->sysDictWindow makeFirstResponder:nil];
+        [self.owner->sysDictWindow orderOut:nil];
+    }
+}
+
+- (void)onIncludeSysDictAtRow:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSButton class]]) return;
+    size_t idx = static_cast<size_t>([(NSButton*)sender tag]);
+    if (idx >= self.owner->filteredSysDicts.size()) return;
+    const std::string tok = self.owner->filteredSysDicts[idx].token;
+    if (std::find(self.owner->draft.dictionaries.begin(), self.owner->draft.dictionaries.end(), tok) ==
+        self.owner->draft.dictionaries.end()) {
+        self.owner->draft.dictionaries.push_back(tok);
+        self.owner->syncUseSystemDictionaryFlag();
+        self.owner->applyDraftIfChanged();
+        self.owner->tabDirty[3] = true;
+        if (self.owner->activeTab == 3) self.owner->presentActiveTab(false, false);
+        self.owner->rebuildSysDictPickerListOnly();
+    }
+}
+
+- (void)onRemoveSysDictAtRow:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSButton class]]) return;
+    size_t idx = static_cast<size_t>([(NSButton*)sender tag]);
+    if (idx >= self.owner->filteredSysDicts.size()) return;
+    const std::string tok = self.owner->filteredSysDicts[idx].token;
+    auto& list = self.owner->draft.dictionaries;
+    auto it = std::find(list.begin(), list.end(), tok);
+    if (it != list.end()) {
+        list.erase(it);
+        self.owner->syncUseSystemDictionaryFlag();
+        self.owner->applyDraftIfChanged();
+        self.owner->tabDirty[3] = true;
+        if (self.owner->activeTab == 3) self.owner->presentActiveTab(false, false);
+        self.owner->rebuildSysDictPickerListOnly();
+    }
+}
+
+- (void)onIncludeAllActiveSysDicts:(id)sender {
+    (void)sender;
+    if (!self.owner) return;
+    bool addedAny = false;
+    for (const auto& info : self.owner->cachedInstalledSysDicts) {
+        if (!info.activeInOs) continue;
+        if (std::find(self.owner->draft.dictionaries.begin(), self.owner->draft.dictionaries.end(), info.token) ==
+            self.owner->draft.dictionaries.end()) {
+            self.owner->draft.dictionaries.push_back(info.token);
+            addedAny = true;
+        }
+    }
+    if (addedAny) {
+        self.owner->syncUseSystemDictionaryFlag();
+        self.owner->applyDraftIfChanged();
+        self.owner->tabDirty[3] = true;
+        if (self.owner->activeTab == 3) self.owner->presentActiveTab(false, false);
+        self.owner->rebuildSysDictPickerListOnly();
+    }
 }
 
 - (void)onCheckUpdates:(id)sender {
@@ -3592,6 +4971,7 @@ struct MacSettingsWindow::Impl {
 - (void)onRestartApplyUpdate:(id)sender {
     (void)sender;
     if (!self.owner || !self.owner->onApplyUpdateAndRestart) return;
+    self.owner->open = false;
     auto cb = self.owner->onApplyUpdateAndRestart;
     if (self.owner->window) [self.owner->window orderOut:nil];
     cb();
@@ -3623,15 +5003,25 @@ void MacSettingsWindow::show(const AppConfig& currentCfg,
                              ApplyUpdateRestartCallback onApplyUpdateAndRestart,
                              int initialTab) {
     @autoreleasepool {
-        impl_->draft = currentCfg;
+        AppConfig normCfg = currentCfg;
+        normalizeSystemDictionariesInConfig(normCfg);
+        const bool cfgChanged = !impl_->hasShownOnce || !(normCfg == impl_->draft);
+        impl_->draft = normCfg;
         impl_->lastApplied = currentCfg;
-        impl_->hasSavedCustomCloud = (inferCloudApiMode(currentCfg.ai) == CloudApiMode::Custom);
+        if (!(normCfg == currentCfg)) {
+            impl_->lastApplied = normCfg;
+        }
+        impl_->hasSavedCustomCloud = (inferCloudApiMode(normCfg.ai) == CloudApiMode::Custom);
         if (impl_->hasSavedCustomCloud) {
-            impl_->savedCustomEp = currentCfg.ai.cloudEndpoint;
-            impl_->savedCustomModel = currentCfg.ai.cloudModel;
-            impl_->savedCustomFast = currentCfg.ai.cloudFastPipeline;
-            impl_->savedCustomTransModel = currentCfg.ai.cloudTranslateModel;
-            impl_->savedCustomDecisionModel = currentCfg.ai.cloudDecisionModel;
+            impl_->savedCustomEp = normCfg.ai.cloudEndpoint;
+            impl_->savedCustomModel = normCfg.ai.cloudModel;
+            impl_->savedCustomFast = normCfg.ai.cloudFastPipeline;
+            impl_->savedCustomTransModel = normCfg.ai.cloudTranslateModel;
+            impl_->savedCustomDecisionModel = normCfg.ai.cloudDecisionModel;
+        }
+        if (impl_->dictDl && impl_->dictDl != dictDownloader && impl_->dictObsToken != 0) {
+            impl_->dictDl->removeProgressObserver(impl_->dictObsToken);
+            impl_->dictObsToken = 0;
         }
         impl_->modelMgr = modelMgr;
         impl_->dictDl = dictDownloader;
@@ -3640,50 +5030,115 @@ void MacSettingsWindow::show(const AppConfig& currentCfg,
         impl_->onBeforeDelete = std::move(onBeforeDelete);
         impl_->onOpenOnboarding = std::move(onOpenOnboarding);
         impl_->onApplyUpdateAndRestart = std::move(onApplyUpdateAndRestart);
+
+        UpdateSnapshot nextSnap;
         if (updateMgr) {
-            impl_->updateSnap = updateMgr->snapshot();
+            nextSnap = updateMgr->snapshot();
         } else {
             UpdateManager fallback;
-            impl_->updateSnap = fallback.snapshot();
+            nextSnap = fallback.snapshot();
         }
+        const bool updChanged = (impl_->updateSnap.phase != nextSnap.phase ||
+                                 impl_->updateSnap.latestVersion != nextSnap.latestVersion ||
+                                 impl_->updateSnap.updateAvailable != nextSnap.updateAvailable ||
+                                 impl_->updateSnap.changelogs.size() != nextSnap.changelogs.size());
+        impl_->updateSnap = std::move(nextSnap);
+
+        if (cfgChanged) {
+            impl_->invalidateAllTabs();
+        } else if (updChanged) {
+            impl_->invalidateTab(4);
+        }
+        impl_->hasShownOnce = true;
+
         if (initialTab >= 0 && initialTab <= 4) {
             impl_->activeTab = initialTab;
         }
+        impl_->open = true;
         impl_->ensureWindow();
         impl_->rebindUpdateObserver();
-        impl_->refreshInstalledModels();
-        impl_->refreshChromeLocalization(true);
-        impl_->rebuildActiveTab(false);
+        impl_->rebindDictDownloadObserver();
+        if (impl_->cachedInstalledSysDicts.empty()) {
+            impl_->cachedInstalledSysDicts = listActiveSystemDictionaries();
+        }
+        impl_->presentActiveTab(/*forceSidebarReload=*/true, /*resetScrollTop=*/cfgChanged);
         if (impl_->modelLibWindow && impl_->modelLibWindow.isVisible) {
             impl_->rebuildModelLibraryContent();
         }
+        if (impl_->dictCatalogWindow && impl_->dictCatalogWindow.isVisible) {
+            impl_->rebuildDictCatalogChromeAndList();
+        }
+        if (impl_->sysDictWindow && impl_->sysDictWindow.isVisible) {
+            impl_->rebuildSysDictPickerContent();
+        }
         macui::presentStandardWindow(impl_->window);
+
+        // Refresh hardware/permissions, installed GGUF models, and offline dictionaries off the UI thread.
+        impl_->refreshSystemCapabilitiesAsync();
+        impl_->refreshInstalledModelsAsync();
+        impl_->refreshDictDiscoveryAsync();
     }
 }
 
 void MacSettingsWindow::close() {
     @autoreleasepool {
         if (impl_) {
+            impl_->open = false;
+            if (impl_->aboutProgressBar) [impl_->aboutProgressBar stopAnimation:nil];
+            if (impl_->dictTabProgressBar) [impl_->dictTabProgressBar stopAnimation:nil];
+            if (impl_->dictActiveRowBar) [impl_->dictActiveRowBar stopAnimation:nil];
             if (impl_->updateMgr) impl_->updateMgr->setObserver(nullptr);
-            if (impl_->modelLibWindow) [impl_->modelLibWindow orderOut:nil];
-            if (impl_->window) [impl_->window orderOut:nil];
+            if (impl_->sysDictWindow) {
+                [impl_->sysDictWindow makeFirstResponder:nil];
+                [impl_->sysDictWindow orderOut:nil];
+            }
+            if (impl_->dictCatalogWindow) {
+                [impl_->dictCatalogWindow makeFirstResponder:nil];
+                [impl_->dictCatalogWindow orderOut:nil];
+            }
+            if (impl_->modelLibWindow) {
+                [impl_->modelLibWindow makeFirstResponder:nil];
+                [impl_->modelLibWindow orderOut:nil];
+            }
+            if (impl_->window) {
+                [impl_->window makeFirstResponder:nil];
+                [impl_->window orderOut:nil];
+            }
         }
     }
 }
 
+void MacSettingsWindow::setClosedCallback(std::function<void()> cb) {
+    if (impl_) impl_->onClosed = std::move(cb);
+}
+
+bool MacSettingsWindow::isOpen() const {
+    return impl_ && impl_->open;
+}
+
 bool MacSettingsWindow::isVisible() const {
     return impl_ && ((impl_->window && impl_->window.isVisible) ||
-                     (impl_->modelLibWindow && impl_->modelLibWindow.isVisible));
+                     (impl_->modelLibWindow && impl_->modelLibWindow.isVisible) ||
+                     (impl_->dictCatalogWindow && impl_->dictCatalogWindow.isVisible) ||
+                     (impl_->sysDictWindow && impl_->sysDictWindow.isVisible));
 }
 
 bool MacSettingsWindow::isMinimized() const {
     return impl_ && ((impl_->window && impl_->window.isMiniaturized) ||
-                     (impl_->modelLibWindow && impl_->modelLibWindow.isMiniaturized));
+                     (impl_->modelLibWindow && impl_->modelLibWindow.isMiniaturized) ||
+                     (impl_->dictCatalogWindow && impl_->dictCatalogWindow.isMiniaturized) ||
+                     (impl_->sysDictWindow && impl_->sysDictWindow.isMiniaturized));
 }
 
 void MacSettingsWindow::bringToFront() {
     @autoreleasepool {
         if (!impl_) return;
+        if (impl_->sysDictWindow && (impl_->sysDictWindow.isVisible || impl_->sysDictWindow.isMiniaturized)) {
+            macui::presentStandardWindow(impl_->sysDictWindow);
+        }
+        if (impl_->dictCatalogWindow && (impl_->dictCatalogWindow.isVisible || impl_->dictCatalogWindow.isMiniaturized)) {
+            macui::presentStandardWindow(impl_->dictCatalogWindow);
+        }
         if (impl_->modelLibWindow && (impl_->modelLibWindow.isVisible || impl_->modelLibWindow.isMiniaturized)) {
             macui::presentStandardWindow(impl_->modelLibWindow);
         }

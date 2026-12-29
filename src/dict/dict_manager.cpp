@@ -114,14 +114,23 @@ void DictManager::loadFromPaths(const std::vector<std::string>& paths,
         }
     };
     bool hasExplicitSystem = false;
+    std::vector<std::string> seenSystemTokens;
     for (const auto& p : paths) {
         if (isMacSystemDictToken(p)) {
-            if (!hasExplicitSystem && isSystemDictAvailable()) {
-                if (auto sys = createSystemDictReader(accent)) {
+            if (!isSystemDictAvailable()) continue;
+            if (std::find(seenSystemTokens.begin(), seenSystemTokens.end(), p) != seenSystemTokens.end()) continue;
+            seenSystemTokens.push_back(p);
+            const std::string specId = extractMacSystemDictId(p);
+            if (auto sys = createSystemDictReader(accent, specId)) {
+                if (specId.empty()) {
                     logSystemDicts();
                     next->push_back({ "System", p, "", std::move(sys) });
-                    hasExplicitSystem = true;
+                } else {
+                    std::string lang = inferHeadwordLang(*sys, p);
+                    logInfo("Enabled macOS Dictionary: " + sys->name() + " [" + specId + "]");
+                    next->push_back({ "System", p, std::move(lang), std::move(sys) });
                 }
+                hasExplicitSystem = true;
             }
             continue;
         }

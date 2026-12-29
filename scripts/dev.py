@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -114,6 +115,90 @@ def pick_unix_generator() -> str:
     return "Ninja" if shutil.which("ninja") else "Unix Makefiles"
 
 
+def detect_macos_sign_identity() -> tuple[str, str, bool]:
+    """Return (codesign_identity_arg, human_label, is_developer_id) for local macOS builds."""
+    out = ""
+    res = subprocess.run(
+        ["security", "find-identity", "-p", "codesigning"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        out = res.stdout
+
+    line_re = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"(.*)$')
+    entries: list[tuple[str, str, str]] = []
+    for raw_line in out.splitlines():
+        m = line_re.match(raw_line)
+        if not m:
+            continue
+        sha1, cn, suffix = m.group(1).upper(), m.group(2), m.group(3)
+        if "CSSMERR_TP_CERT_EXPIRED" in suffix or "CSSMERR_TP_CERT_REVOKED" in suffix:
+            continue
+        entries.append((sha1, cn, suffix))
+
+    env_id = os.environ.get("HOVERDICT_MACOS_SIGN_IDENTITY", "").strip()
+    if env_id:
+        if env_id == "-":
+            return ("-", "ad-hoc (- via HOVERDICT_MACOS_SIGN_IDENTITY)", False)
+        for sha1, cn, _ in entries:
+            if env_id.upper() == sha1 or env_id in cn:
+                is_dev_id = "Developer ID Application" in cn
+                return (sha1, f'"{cn}" ({sha1})', is_dev_id)
+        is_dev_id = "Developer ID Application" in env_id
+        return (env_id, env_id, is_dev_id)
+
+    for preferred in ("HoverDict Open Source Signing", "Developer ID Application"):
+        for sha1, cn, _ in entries:
+            if preferred in cn:
+                is_dev_id = "Developer ID Application" in cn
+                return (sha1, f'"{cn}" ({sha1})', is_dev_id)
+
+    return ("-", "ad-hoc (-, no HoverDict signing certificate in Keychain)", False)
+
+
+def sign_macos_app_bundle(app_bundle: Path, config: str) -> int:
+    """Sign macOS .app bundle so TCC permissions persist across local recompiles."""
+    sign_id, label, is_dev_id = detect_macos_sign_identity()
+    entitlements = ROOT / "resources" / "macos" / "entitlements.plist"
+    print(f"Code signing {app_bundle.name} with {label}...")
+
+    base_opts = ["codesign", "--force", "--sign", sign_id]
+    lib_opts = list(base_opts)
+    exec_opts = list(base_opts)
+
+    if sign_id != "-":
+        ts_flag = "--timestamp" if is_dev_id else "--timestamp=none"
+        lib_opts.append(ts_flag)
+        exec_opts.append(ts_flag)
+        if config.lower() != "debug":
+            exec_opts.extend(["--options", "runtime"])
+        if entitlements.exists():
+            exec_opts.extend(["--entitlements", str(entitlements)])
+
+    runtime_dir = app_bundle / "Contents" / "Resources" / "runtime"
+    if runtime_dir.is_dir():
+        for item in sorted(runtime_dir.rglob("*")):
+            if not item.is_file():
+                continue
+            if item.name == "llama-server":
+                if subprocess.run(exec_opts + [str(item)]).returncode != 0:
+                    return 1
+            elif item.suffix in (".dylib", ".so"):
+                if subprocess.run(lib_opts + [str(item)]).returncode != 0:
+                    return 1
+
+    if sign_id == "-":
+        app_cmd = base_opts + ["-r=designated => identifier \"com.hoverdict.app\"", str(app_bundle)]
+    else:
+        app_cmd = exec_opts + [str(app_bundle)]
+
+    if subprocess.run(app_cmd).returncode != 0:
+        return 1
+    return subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app_bundle)]).returncode
+
+
 def stage_windows_release(build_dir: Path) -> None:
     exe = build_dir / "HoverDict.exe"
     rel_dir = ROOT / "release"
@@ -154,6 +239,8 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         mac_ver = subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True, check=False)
         if mac_ver.returncode == 0:
             print(f"macOS ver:    {mac_ver.stdout.strip()}")
+        _, sign_label, _ = detect_macos_sign_identity()
+        print(f"codesign id:  {sign_label}")
         print("\nmacOS runtime notes:")
         print("  - Grant Screen Recording + Accessibility / Input Monitoring to HoverDict (or Terminal during dev).")
         print("  - Recommended Day-1 verification: ./build.sh --core-only --test")
@@ -208,7 +295,10 @@ def do_build(config: str, build_dir: Path, clean: bool, core_only: bool, stage: 
             return 1
         app_bundle = build_dir / "HoverDict.app"
         if not core_only and app_bundle.exists():
-            print(f"\nBuilt macOS bundle: {app_bundle}")
+            if sign_macos_app_bundle(app_bundle, config) != 0:
+                print(f"ERROR: Failed to code-sign {app_bundle}", file=sys.stderr)
+                return 1
+            print(f"\nBuilt & signed macOS bundle: {app_bundle}")
         return 0
 
     print(f"Unsupported OS: {SYSTEM}", file=sys.stderr)

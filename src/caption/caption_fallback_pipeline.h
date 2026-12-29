@@ -168,9 +168,16 @@ public:
 
     void setLocalOnly(bool localOnly);
     void resetSession(uint64_t newGen);
+    void stopSession(uint64_t newGen);
 
     void shutdownBlocking();
     void shutdownWorkers();
+    void reapRetiredThreads();
+    size_t liveWorkerCount() const;
+    bool hasLiveWorkers() const { return liveWorkerCount() > 0; }
+    bool hasUnreapedWorkers() const;
+    void setIdleTimeoutMsForTests(uint32_t ms);
+    void setOnWorkerRetired(std::function<void()> fn);
 
     bool hasActiveWork() const;
     bool isCurrentCallbackCancelled(uint64_t expectedClearEpoch = 0) const;
@@ -187,8 +194,10 @@ private:
     };
 
     void rotateQueueEpochLocked();
+    void resetQueueSession(uint64_t newGen, bool keepSessionActive);
     bool isChunkEpochCurrent(uint64_t gen, uint64_t epoch) const;
-    void ensureWorkersStartedLocked();
+    void spawnSlotLocked(size_t idx);
+    void scaleWorkersLocked();
     bool peerOwnsLatestTurnLocked(size_t selfIdx) const;
     void workerLoop(size_t workerIdx);
     Callbacks copyCallbacks() const;
@@ -209,6 +218,9 @@ private:
     uint64_t queueEpoch_ = 1;
     std::shared_ptr<std::atomic<bool>> decodeCancel_;
     bool workerExit_ = false;
+    bool sessionActive_ = false;
+    bool slotLive_[2]{ false, false };
+    uint32_t idleTimeoutMs_ = 15000;
     size_t busyWorkers_ = 0;
     uint64_t workerOwnedSegId_[2]{ 0, 0 };
     bool workerPreparingTurn_[2]{ false, false };
@@ -221,6 +233,8 @@ private:
     std::atomic<int> inFlightChunks_{ 0 };
     std::atomic<bool> localOnly_{ true };
 
+    std::vector<std::thread> retiredWorkers_;
+    std::function<void()> onWorkerRetired_;
     std::thread workers_[2];
 };
 
