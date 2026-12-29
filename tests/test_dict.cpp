@@ -961,9 +961,18 @@ void testMacSystemDictParser() {
         const DictEntry bankHit = dmSys.lookup("bank");
         EXPECT_TRUE(bankHit.found && !bankHit.dictBlocks.empty());
         const auto activeNames = listActiveSystemDictionaryNames();
-        if (activeNames.size() >= 2) {
-            const DictEntry multiLive = dmSys.lookup("apple");
-            EXPECT_TRUE(multiLive.found && multiLive.dictBlocks.size() >= 2);
+        for (const char* probeWord : { "good", "spotlight", "apple" }) {
+            size_t matchingActiveBundles = 0;
+            for (const auto& sd : activeSys) {
+                DictManager dmOne;
+                dmOne.loadFromPaths({ sd.token }, /*includeSystemDict=*/false, "us");
+                if (dmOne.lookup(probeWord).found) ++matchingActiveBundles;
+            }
+            if (matchingActiveBundles >= 2) {
+                const DictEntry multiLive = dmSys.lookup(probeWord);
+                EXPECT_TRUE(multiLive.found && multiLive.dictBlocks.size() >= matchingActiveBundles);
+                break;
+            }
         }
         bool hasZhDict = false;
         for (const auto& n : activeNames) {

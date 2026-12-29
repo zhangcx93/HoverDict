@@ -536,8 +536,10 @@ private:
                 for (CFIndex i = 0; i < cnt; ++i) {
                     auto d = static_cast<DCSDictionaryRef>(CFArrayGetValueAtIndex(activeArr, i));
                     if (!d || (api.isNetwork && api.isNetwork(d))) continue;
-                    if (resolveDictIdentifier(api, d) == targetDictId_ ||
-                        resolveDictDisplayName(api, d) == targetDictId_) {
+                    if (!isDictBundlePresentOnDisk(api, d)) continue;
+                    const std::string id = resolveDictIdentifier(api, d);
+                    if (isInternalHiddenSystemDictId(id)) continue;
+                    if (id == targetDictId_ || resolveDictDisplayName(api, d) == targetDictId_) {
                         matched = d;
                         freshDicts.push_back(makeCachedItemLocked(api, d));
                         sig = targetDictId_;
@@ -577,6 +579,8 @@ private:
                     auto dict = static_cast<DCSDictionaryRef>(CFArrayGetValueAtIndex(freshArr, i));
                     if (!dict) continue;
                     if (api.isNetwork && api.isNetwork(dict)) continue;
+                    if (!isDictBundlePresentOnDisk(api, dict)) continue;
+                    if (isInternalHiddenSystemDictId(resolveDictIdentifier(api, dict))) continue;
                     auto item = makeCachedItemLocked(api, dict);
                     sig += !item.id.empty() ? item.id : item.displayName;
                     sig.push_back('\n');
@@ -656,10 +660,11 @@ std::vector<SystemDictInfo> listActiveSystemDictionaries() {
             auto dict = static_cast<DCSDictionaryRef>(CFArrayGetValueAtIndex(active, i));
             if (!dict) continue;
             if (api.isNetwork && api.isNetwork(dict)) continue;
+            if (!isDictBundlePresentOnDisk(api, dict)) continue;
             std::string name = resolveDictDisplayName(api, dict);
             std::string id = resolveDictIdentifier(api, dict);
             if (id.empty()) id = name;
-            if (id.empty() || !seenIds.insert(id).second) continue;
+            if (id.empty() || isInternalHiddenSystemDictId(id) || !seenIds.insert(id).second) continue;
             SystemDictInfo info;
             info.id = id;
             info.token = makeMacSystemDictToken(id);
