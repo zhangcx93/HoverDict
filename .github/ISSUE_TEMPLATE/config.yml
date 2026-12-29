@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability Privately
+    url: https://github.com/zhangcx93/HoverDict/security/advisories/new
+    about: Please do not file public issues for security vulnerabilities. Use Private Vulnerability Reporting or see SECURITY.md.

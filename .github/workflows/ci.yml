@@ -23,6 +23,8 @@ jobs:
           fetch-depth: 0
       - name: Check VERSION, changelogs/releases.json, and CHANGELOG.md
         run: python3 scripts/bump_version.py --check
+      - name: Validate GitHub Repository Metadata (.github/repo-metadata.json)
+        run: python3 scripts/sync_github_metadata.py --check
       - name: Avoid Duplicate Runners When Release Workflow Handles VERSION Push
         id: scope
         env:

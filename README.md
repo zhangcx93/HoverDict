@@ -1,72 +1,100 @@
+<div align="center">
+
+<img src="docs/assets/icon.svg" width="88" height="88" alt="HoverDict App Icon" />
+
 # HoverDict
 
-A fast, native hover dictionary and contextual translator for **Windows** and **macOS** — point at any word anywhere on screen, with no app plugins, no text selection, no mojibake, and no focus-scrambling layout jumps.
+**The native OS-wide reading, contextual translation, and real-time bilingual Live Caption layer for Windows & macOS.**
+
+Point at any word anywhere on screen — across LaTeX papers, PDFs, browsers, videos, games, or live subtitles — for **0 ms offline definitions**, **Vision-LLM context**, and **streaming bilingual captions**, powered by **100% local `llama.cpp`** or **1-key Cloud AI**.
+
+[![Latest Release](https://img.shields.io/github/v/release/zhangcx93/HoverDict?style=flat-square&label=release&color=1A5FE2)](https://github.com/zhangcx93/HoverDict/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/zhangcx93/HoverDict/ci.yml?branch=main&style=flat-square&label=build)](https://github.com/zhangcx93/HoverDict/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%2013%2B%20(ARM64%20%26%20Intel)-1E2B3E?style=flat-square)](https://github.com/zhangcx93/HoverDict/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-0F766E?style=flat-square)](LICENSE)
+[![UI Languages](https://img.shields.io/badge/UI-13%20languages-475569?style=flat-square)](CHANGELOG.md)
+
+[**Download Latest Release**](https://github.com/zhangcx93/HoverDict/releases/latest) · [Why HoverDict](#why-hoverdict) · [Capabilities](#capabilities) · [AI & Speech Engines](#local-split-or-cloud--your-choice) · [Controls](#default-controls) · [Build](#build-from-source)
+
+</div>
+
+<p align="center">
+  <img src="docs/assets/hero-showcase.png" width="100%" alt="HoverDict — Hover Word Lookup with Bidirectional Alignment and Real-Time Bilingual Live Caption" />
+</p>
 
 ## Why HoverDict?
 
-HoverDict exists because most desktop dictionary tools still get in the way of reading:
+- **Zero plugins, native everywhere:** Built with **Direct2D / DirectWrite** on Windows and **AppKit / CoreGraphics** on macOS (`60–500 Hz` VSync-paced UI, `0 Hz` idle). One lightweight app works uniformly across PDFs, browsers, Zotero, IDEs, slides, videos, native UI, and Borderless games — no text selection, no copy hacks, and no per-app extensions.
+- **Engineered for scientific papers & real media:** Inspects rendered pixels instead of fragile PDF text layers — rejoining hyphenated breaks, isolating terms beside LaTeX equations or inline code, protecting look-alike CJK glyphs, and sending an unoccluded close-up around your cursor to a Vision LLM whenever typography is tiny or ambiguous.
+- **Calm, zero-reflow reading focus:** Offline definitions appear instantaneously at a fixed anchor without stealing window focus while contextual AI meanings stream smoothly underneath. Live Caption tracks a 2D eye focal point across line splits and freezes scroll automatically while you hover a subtitle word.
+- **Offline-first & private by design:** Zero telemetry. Run 100% offline with local dictionaries and an on-demand `llama.cpp` runtime (auto-unloading when idle), connect local servers, or paste a single **Gemini** / **OpenAI** key.
 
-- **They don't feel like modern software.** Too many dictionary apps feel clumsy — forcing you to select text, trigger copy hacks, wait on sluggish popups, or lose window focus just to check a word. Worse, when online definitions or translations stream in, the card abruptly reflows and pushes the text you were already reading right out from under your eyes.
-- **Word pickup breaks on scientific papers.** Readers who live in academic PDFs know the frustration: traditional text-layer and accessibility pickers constantly pull mojibake, broken ligatures, shattered characters, or mangled math tokens out of LaTeX papers and two-column layouts.
-- **"One plugin per app" is the wrong model.** Installing and maintaining separate extensions for your browser, PDF reader, Zotero, IDE, and note-taking app — only to hit a wall on figures, slides, videos, or native UI — shouldn't be necessary just to look up a word.
+## Capabilities
 
-HoverDict takes a different approach. Built as a lightweight native app (**Direct2D / DirectWrite** on Windows, **AppKit / CoreGraphics** on macOS), it reads directly from the screen and pairs instant offline dictionaries with **Vision LLM-assisted word picking**:
+### 1. Instant Hover Word Lookup & Language Learning
+- **0 ms Perceived Delay & Adaptive Highlighter:** Multi-key hold speculatively warms screen capture, local OCR, offline lookup, and local AI on key-down (cloud calls wait until hold confirms so accidental taps cost zero tokens), painting a click-through backdrop-adaptive highlight over the picked word that clears automatically on scroll.
+- **Offline Dictionaries + AI Typo & Gap Recovery:** Queries `.hdict` (ECDICT), StarDict, MDict (`.mdx`), and built-in **macOS System Dictionaries** (Oxford EN–ZH, Oxford English, Apple Dictionary) with automatic lemmatization, **AI spelling typo correction** (`homeostacis` → `homeostasis`), homograph disambiguation, and on-the-fly IPA/definition gap-filling.
+- **Interactive Bidirectional Alignment & Click-to-Speak:** Hover any word or phrase in the extracted sentence to highlight its exact counterpart in the translation — or hover any translated term to trace straight back to the original terminology. Click any aligned span for contextual System, Local Neural, or Streaming Cloud pronunciation, backed by deduplicated **multi-context lookup history**.
 
-- **Calm, zero-reflow popup card:** Offline definitions appear immediately in a fixed anchor near the word without stealing focus. Contextual AI explanations and translations expand smoothly underneath without shifting what you are already reading.
-- **High-accuracy word picking — even on dense papers:** HoverDict inspects rendered pixels rather than fragile PDF text layers, automatically detects OCR mojibake, rejoins hyphenated line breaks, isolates terms next to equations or code, and sends an unoccluded magnified close-up around your cursor to a Vision LLM whenever fonts are small, stylized, or ambiguous.
-- **Works uniformly everywhere with zero plugins:** One app covers PDFs, browsers, figures, slides, videos, native UI, and Borderless / Fullscreen games *(legacy Windows Exclusive Fullscreen cannot be overlaid without invasive injection)*.
+<p align="center">
+  <img src="docs/assets/alignment-showcase.png" width="100%" alt="HoverDict Interactive Bidirectional Word Alignment — Source to Translation and Translation to Source Trace with Click-to-Speak" />
+</p>
 
-## Highlights
+### 2. Real-Time Bilingual Live Caption & Subtitles
+- **System + Microphone Dual-Stream Audio:** Streams live transcription and bilingual subtitles over lectures, broadcasts, meetings, and games — combining boost-only quiet-speech leveling with prosody-aware VAD failover so speech stays locked in even across continuous background music and musical interludes.
+- **Semantic Clause Splitting & Hover-Inside-Captions:** Grammar-driven Stage-2 splitting peels completed thoughts into concise subtitle rows without pause-collapse or duplicate turn replays. Switch effortlessly between an **Always-on-Top Card** and a **Click-Through Frosted Glass Overlay**, and hover any word *directly inside live captions* for instant dictionary lookup.
 
-- **0 ms Perceived Delay (Speculative Pre-Lookup):** On multi-key shortcuts, screen capture, local OCR, offline dictionary lookup, and local AI warm up the instant you press the keys (cloud API calls wait until the hold confirms so accidental taps never waste tokens).
-- **Backdrop-Adaptive In-Place Highlighter:** Paints a subtle, click-through highlighter stroke directly over the picked word that adapts to light, dark, or tinted backgrounds. On Windows, it tracks the pixels underneath and clears automatically when you scroll or switch scenes.
-- **Offline Dictionaries First:** Instant lookup across `.hdict` (ECDICT), StarDict, MDict (`.mdx`), and built-in **macOS System Dictionaries** (Oxford EN–ZH, Oxford English, Apple Dictionary), complete with automatic lemmatization and an in-app dictionary catalog.
-- **Scene-Aware Context & CJK Look-Alike Protection:** Uses active app and visual context to distinguish homographs (e.g., `"Play"` in a game menu vs. a music player), fills missing definitions or phonetics on the fly, and pairs magnified Vision inspection with a font-independent local pixel-stroke matcher so rare or similar CJK characters aren't misread.
-- **Interactive Bidirectional Alignment & Click-to-Speak:** Hover any word or phrase in the extracted sentence to highlight its exact counterpart in the translation — and hover the translation to trace back to the original. Click any aligned word or phrase to hear native OS pronunciation.
-- **Drag & Snip Streaming Paragraph Translation:** Hold and drag over any paragraph, abstract, figure caption, or dialog box — or trigger crosshair snip — for live-streaming region translation (or instant local OCR + Copy when AI is off).
-- **Local, Split, or Cloud AI — Your Choice:**
-  - **Built-in Local AI:** 100% offline and private via an on-demand `llama.cpp` runtime (Metal on Apple Silicon; GPU / NPU / CPU on Windows) with an in-app Model Library and Hugging Face GGUF browser. Optionally enable a **Split Local Pipeline** pairing a fast vision model (e.g. `Qwen3-VL 4B`) with a dedicated translator (e.g. `Hy-MT3`).
-  - **External Local or Cloud:** Connect Ollama, LM Studio, OpenAI, Gemini, DeepSeek, OpenRouter, or any OpenAI-compatible endpoint — or disable AI completely for pure offline dictionary speed.
-- **Context-Cached Lookup History & 13-Language UI:** Revisiting past lookups restores their source app, sentence, and contextual explanation instantly without re-running AI. Includes built-in update checks and a 13-language interface.
+### 3. Drag & Snip Streaming Paragraph Translation
+- Hold-and-drag over any abstract, figure caption, or game dialog — or press the crosshair snip shortcut — for side-by-side live-streaming translation (or instant local OCR + Copy when AI is off) with one-click Pin locking.
+
+## Local, Split, or Cloud — Your Choice
+
+<p align="center">
+  <img src="docs/assets/ai-engines-showcase.png" width="100%" alt="HoverDict AI & Speech Engines and Scientific Paper Lookup" />
+</p>
+
+| Mode | Vision & Word Lookup | Context & Translation | Live Caption ASR | Pronunciation (TTS) |
+| --- | --- | --- | --- | --- |
+| **Built-in Local (`llama.cpp`)** | `Qwen3-VL` / `Qwen3.5` *(Metal, GPU/NPU/CPU)* | Unified VLM or Split MT (`Hy-MT3`) | Offline `Qwen3-ASR` | OS Voice or Local Neural (`LFM3-Audio`) |
+| **Official 1-Key Cloud** | **Gemini** (`Gemini Helium`) or **OpenAI** | Smart Multi-API progressive streaming | Gemini Live / OpenAI Realtime | Streaming Cloud Neural TTS *(disk-cached)* |
+| **External Local / Custom** | `Ollama`, `LM Studio`, `DeepSeek`, `OpenRouter`, OpenAI-compatible | Custom or split endpoint | Whisper / `Qwen3-ASR` / Deepgram | `Kokoro` / `/v1/audio/speech` / OS Voice |
+| **Pure Offline Dictionary** | WinRT / Apple Vision OCR + `.hdict` / StarDict / `.mdx` / macOS Dict | Local OCR + Copy | — | Native OS TTS (`WinRT` / `AVSpeech`) |
 
 ## Default Controls
 
-All triggers are customizable in **Settings → General**.
+All shortcuts, hold delays, and trackpad gestures are customizable in **Settings → General**.
 
 | Action | Windows | macOS |
 | --- | --- | --- |
-| Hover word lookup | Hold `Ctrl + Shift + Alt` (200 ms), or **Three-Finger Tap** *(touchpad)* | **Three-Finger Tap / Force Click**, or hold `Option` (200 ms) |
-| Box-drag paragraph translate | Hold `Mouse5` + drag *(short click = Forward)*, or `Alt` + Left-Click drag *(touchpad)* | `Option` + Left-Click drag *(trackpad)* or `Option` + Right-Click drag *(mouse)* |
-| Crosshair snip translate | `Ctrl + Shift + Q` | `Option + Shift + Q` |
+| **Hover word lookup** | Hold `Ctrl + Shift + Alt` (200 ms), or **Three-Finger Tap** *(touchpad)* | **Three-Finger Tap / Force Click**, or hold `Option` (200 ms) |
+| **Toggle Live Caption** | `Ctrl + Shift + F7` (or `[CC]` in Main Window / Tray) | `Ctrl + Shift + F7` (or `[CC]` in Main Window / Menu Bar) |
+| **Box-drag paragraph** | Hold `Mouse5` + drag, or `Alt` + Left-Click drag *(touchpad)* | `Option` + Left-Click drag *(trackpad)* or `Option` + Right-Click drag |
+| **Crosshair snip** | `Ctrl + Shift + Q` | `Option + Shift + Q` |
 
-## Download
+## Download & Install
 
-Prebuilt packages for **Windows (x64)** and **macOS (Apple Silicon & Intel, macOS 13+)** are published on [GitHub Releases](https://github.com/zhangcx93/HoverDict/releases), with lightweight in-app updates built in.
+Prebuilt packages for **Windows 10/11 (x64)** and **macOS 13+ (Apple Silicon & Intel)** are available on [**GitHub Releases**](https://github.com/zhangcx93/HoverDict/releases/latest), with lightweight in-app updates and 13-language release notes (`en`, `zh-Hans`, `zh-Hant`, `tr`, `ja`, `ko`, `es`, `fr`, `de`, `ru`, `ar`, `pt`, `it`).
 
-On macOS, the first-run setup guide walks through granting **Screen Recording** and **Accessibility** permissions so hover lookup and global shortcuts work across apps.
+- **Windows:** Extract `HoverDict-v*-win-x64.zip` anywhere and launch `HoverDict.exe` — offline dictionaries and `llama.cpp` models can be downloaded straight from the onboarding wizard or **Settings**.
+- **macOS:** Open the `.dmg`, drag `HoverDict.app` to `Applications`, and follow the first-run guide to grant **Screen Recording** and **Accessibility** permissions (*Microphone* is requested only if you enable Mic mode in Live Caption).
 
 ## Build from Source
 
-### Windows
-
-Requires Visual Studio C++ Build Tools and CMake:
-
+**Windows** *(Visual Studio 2022 C++ Build Tools + CMake)*:
 ```powershell
 .\build.ps1 -RunTests
 .\build\HoverDict.exe
 ```
 
-### macOS
-
-Requires macOS 13+, Xcode Command Line Tools, and CMake/Ninja (`brew install cmake ninja`):
-
+**macOS** *(macOS 13+, Xcode Command Line Tools + `brew install cmake ninja`)*:
 ```bash
 ./build.sh --test
 open build/macos-release/HoverDict.app
 ```
 
-To package a `.app` and `.dmg` in `dist/`:
+## Contributing, Privacy & License
 
-```bash
-./scripts/package_macos.sh
-```
+- **Contributing & Architecture:** See [CONTRIBUTING.md](CONTRIBUTING.md) for module layout, cross-platform invariants, and packaging scripts (`scripts/package_windows.ps1`, `scripts/package_macos.sh`).
+- **Privacy & Security:** Zero telemetry; screen crops and audio never leave your device unless you enable a Cloud API. See [SECURITY.md](SECURITY.md).
+- **Changelog & Notices:** Full version history in [CHANGELOG.md](CHANGELOG.md) and attributions in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **License:** Released under the [MIT License](LICENSE).

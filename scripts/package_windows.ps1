@@ -69,8 +69,11 @@ $fullInner = Join-Path $fullStage "HoverDict"
 if (Test-Path $fullStage) { Remove-Item -LiteralPath $fullStage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $fullInner | Out-Null
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $fullInner "HoverDict.exe") -Force
-if (Test-Path (Join-Path $Root "README.md")) {
-    Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination (Join-Path $fullInner "README.md") -Force
+foreach ($doc in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
+    $docSrc = Join-Path $Root $doc
+    if (Test-Path -LiteralPath $docSrc) {
+        Copy-Item -LiteralPath $docSrc -Destination (Join-Path $fullInner $doc) -Force
+    }
 }
 
 $fullZip = Join-Path $OutDir "HoverDict-v$Ver-win-x64.zip"

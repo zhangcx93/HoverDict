@@ -1,0 +1,55 @@
+name: Feature Request
+description: Suggest an enhancement, workflow improvement, model/dictionary support, or UI refinement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature Area
+      options:
+        - Hover Lookup
+        - Paragraph Snip
+        - Live Caption
+        - Local AI (llama.cpp)
+        - Cloud API
+        - Offline Dictionaries
+        - Pronunciation / TTS
+        - Settings / UI / Shortcuts
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Target Platform
+      options:
+        - Windows & macOS (Cross-Platform)
+        - Windows 11 / 10 (x64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What reading, translation, or captioning workflow are you trying to solve or speed up?
+      placeholder: "e.g. When watching bilingual lectures or reading dense PDFs..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision the feature working in HoverDict.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Alternatives or Additional Context (Optional)
+      description: Any existing workarounds, reference tools, or mockups.

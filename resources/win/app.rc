@@ -22,9 +22,10 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName",      "HoverDict"
-            VALUE "FileDescription",  "HoverDict - Fast Modern Hover Dictionary"
+            VALUE "FileDescription",  "HoverDict - Native Hover Dictionary, Vision Translator & Live Caption"
             VALUE "FileVersion",      HOVERDICT_VERSION_WIN_STR
             VALUE "InternalName",     "HoverDict"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 Chunxi Zhang. MIT License."
             VALUE "OriginalFilename", "HoverDict.exe"
             VALUE "ProductName",      "HoverDict"
             VALUE "ProductVersion",   HOVERDICT_VERSION_STR

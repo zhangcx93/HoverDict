@@ -1,0 +1,27 @@
+{
+  "repo": "zhangcx93/HoverDict",
+  "description": "Native OS-wide hover dictionary, Vision translator & real-time bilingual Live Caption layer for Windows & macOS — offline, local or cloud AI.",
+  "homepage": "https://github.com/zhangcx93/HoverDict/releases",
+  "topics": [
+    "dictionary",
+    "translator",
+    "live-captions",
+    "bilingual-subtitles",
+    "ocr",
+    "vision-language-model",
+    "llm",
+    "local-ai",
+    "llama-cpp",
+    "speech-to-text",
+    "language-learning",
+    "pdf-reader",
+    "scientific-papers",
+    "windows",
+    "macos",
+    "cross-platform",
+    "cpp",
+    "direct2d",
+    "gemini",
+    "offline-first"
+  ]
+}

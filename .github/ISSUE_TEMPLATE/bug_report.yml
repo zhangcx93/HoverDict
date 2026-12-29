@@ -1,0 +1,81 @@
+name: Bug Report
+description: Report a crash, inaccurate lookup/caption behavior, UI glitch, or performance issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file a bug report! Please fill out the details below so we can reproduce the issue quickly.
+        *(For security vulnerabilities, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.)*
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: HoverDict Version
+      description: Shown in Settings -> About (or the release archive filename).
+      placeholder: "e.g. v1.6.5"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature Area
+      options:
+        - Hover Lookup
+        - Paragraph Snip
+        - Live Caption
+        - Local AI (llama.cpp)
+        - External Local Server (Ollama / LM Studio)
+        - Cloud API (Gemini / OpenAI / Custom)
+        - Offline Dictionaries
+        - Pronunciation / TTS
+        - Settings / UI / Updater
+    validations:
+      required: true
+
+  - type: input
+    id: provider
+    attributes:
+      label: Active AI Provider & Model (if applicable)
+      placeholder: "e.g. Built-in Qwen3.5 9B, Official Gemini API, or Offline Dictionaries Only"
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Exact steps, target application/window, or media source needed to trigger the bug.
+      placeholder: |
+        1. Open ...
+        2. Hold Ctrl+Shift+Alt over ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What did you expect HoverDict to do, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostic Logs / Screenshots (Optional)
+      description: Attach screenshots or relevant log lines (please redact any private screen text or custom URLs).
+      render: text

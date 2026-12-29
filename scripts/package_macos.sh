@@ -391,6 +391,9 @@ if [[ "$SKIP_DMG" -eq 0 ]]; then
     mkdir -p "$DMG_STAGE"
     cp -R "$STAGED_APP" "$DMG_STAGE/HoverDict.app"
     ln -s /Applications "$DMG_STAGE/Applications"
+    if [[ -f "$ROOT_DIR/LICENSE" ]]; then
+        cp "$ROOT_DIR/LICENSE" "$DMG_STAGE/LICENSE"
+    fi
 
     DMG_OK=0
     for attempt in 1 2 3; do
