@@ -4,6 +4,7 @@
 #include "caption/caption_reconciler.h"
 #include "caption/caption_stage2_adapter.h"
 #include "caption/caption_stream_align.h"
+#include "common/cancel_signal.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
@@ -105,14 +106,27 @@ bool isLocalTranslateTarget(const CaptionTranslateTarget& t) {
 
 CaptionTranslationPool::CaptionTranslationPool() = default;
 
+void CaptionTranslationPool::wakeIdleWorkersLocked(size_t count) {
+    while (count > 0 && !idleWorkers_.empty()) {
+        WorkerNode* top = idleWorkers_.back();
+        idleWorkers_.pop_back();
+        if (top) top->cv.notify_one();
+        --count;
+    }
+}
+
+void CaptionTranslationPool::wakeAllIdleWorkersLocked() {
+    wakeIdleWorkersLocked(idleWorkers_.size());
+}
+
 CaptionTranslationPool::~CaptionTranslationPool() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         exit_ = true;
         sessionActive_ = false;
         resetQueueAndCachesLocked();
+        wakeAllIdleWorkersLocked();
     }
-    cv_.notify_all();
     shutdownBlocking();
     for (auto& n : workers_) if (n && n->thread.joinable()) n->thread.join();
 }
@@ -122,7 +136,7 @@ void CaptionTranslationPool::shutdownBlocking() {
         std::unique_lock<std::mutex> lk(mu_);
         sessionActive_ = false;
         resetQueueAndCachesLocked();
-        cv_.notify_all();
+        wakeAllIdleWorkersLocked();
         retiredCv_.wait(lk, [&]() { return liveWorkers_ == 0; });
     }
     reapRetiredThreads();
@@ -143,11 +157,9 @@ bool CaptionTranslationPool::hasUnreapedWorkers() const {
 }
 
 void CaptionTranslationPool::setIdleTimeoutMsForTests(uint32_t ms) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        idleTimeoutMs_ = ms;
-    }
-    cv_.notify_all();
+    std::lock_guard<std::mutex> lk(mu_);
+    idleTimeoutMs_ = ms;
+    wakeAllIdleWorkersLocked();
 }
 
 void CaptionTranslationPool::setForceCloudConcurrencyForTests(bool force) {
@@ -250,7 +262,7 @@ void CaptionTranslationPool::resetQueueAndCachesLocked() {
     consecutiveSpecCancelsBySeg_.clear();
     completedBySeg_.clear();
     streamedBySeg_.clear();
-    for (auto& slot : inFlight_) if (slot.cancel) slot.cancel->store(true, std::memory_order_release);
+    for (auto& slot : inFlight_) if (slot.cancel) signalCancel(*slot.cancel);
 }
 
 void CaptionTranslationPool::configure(const AppConfig& cfg, CaptionTranslateCallbacks cbs) {
@@ -269,28 +281,24 @@ void CaptionTranslationPool::configure(const AppConfig& cfg, CaptionTranslateCal
             scaleWorkersLocked();
             wake = true;
         }
+        if (wake) wakeAllIdleWorkersLocked();
     }
-    if (wake) cv_.notify_all();
 }
 
 void CaptionTranslationPool::resetSession(uint64_t newSessionGen) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        activeSessionGen_ = newSessionGen;
-        sessionActive_ = true;
-        resetQueueAndCachesLocked();
-    }
-    cv_.notify_all();
+    std::lock_guard<std::mutex> lk(mu_);
+    activeSessionGen_ = newSessionGen;
+    sessionActive_ = true;
+    resetQueueAndCachesLocked();
+    wakeAllIdleWorkersLocked();
 }
 
 void CaptionTranslationPool::stopSession(uint64_t newSessionGen) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        activeSessionGen_ = newSessionGen;
-        sessionActive_ = false;
-        resetQueueAndCachesLocked();
-    }
-    cv_.notify_all();
+    std::lock_guard<std::mutex> lk(mu_);
+    activeSessionGen_ = newSessionGen;
+    sessionActive_ = false;
+    resetQueueAndCachesLocked();
+    wakeAllIdleWorkersLocked();
 }
 
 uint64_t CaptionTranslationPool::currentCallbackRevision() const {
@@ -316,10 +324,9 @@ void CaptionTranslationPool::cancelSegment(uint64_t sessionGen, uint64_t segId, 
         pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
                                       [&](const QueuedEntry& e) { return e.job.segId == segId; }), pending_.end());
         for (auto& slot : inFlight_) {
-            if (slot.segId == segId && slot.cancel) slot.cancel->store(true, std::memory_order_release);
+            if (slot.segId == segId && slot.cancel) signalCancel(*slot.cancel);
         }
     }
-    cv_.notify_all();
 }
 
 bool CaptionTranslationPool::hasActiveWork() const {
@@ -407,7 +414,7 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
             if (slot.segId != job.segId || slot.revision >= rev || !slot.cancel ||
                 slot.cancel->load(std::memory_order_acquire)) continue;
             if (job.isFinal) {
-                slot.cancel->store(true, std::memory_order_release);
+                signalCancel(*slot.cancel);
             } else {
                 const bool sameTM = (slot.targetLang == effTargetLang && slot.model == wantModel);
                 const bool keepRunning = sameTM && !slot.origNormKey.empty() && normKey.size() >= slot.origNormKey.size() &&
@@ -415,7 +422,7 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
                      isMinorEditContinuation(slot.origNormKey, normKey));
                 auto& cancelStreak = consecutiveSpecCancelsBySeg_[job.segId];
                 if (!keepRunning && (!sameTM || cancelStreak == 0u)) {
-                    slot.cancel->store(true, std::memory_order_release);
+                    signalCancel(*slot.cancel);
                     if (sameTM) ++cancelStreak;
                 }
             }
@@ -445,10 +452,11 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
             pending_.push_back(QueuedEntry{ std::move(job), rev, poolEpoch_ });
             notifyWorker = true;
         }
-        if (notifyWorker) scaleWorkersLocked();
+        if (notifyWorker) {
+            scaleWorkersLocked();
+            wakeIdleWorkersLocked(countRunnablePendingLocked());
+        }
     }
-
-    if (notifyWorker) cv_.notify_one();
     if (!evictedFinals.empty() && evictedCbs.onFinished) {
         ScopedPoolCallbackEmit emitScope(this, cbEmitMu_, 0ULL);
         for (const auto& ev : evictedFinals) evictedCbs.onFinished(ev.first, ev.second, false, {}, true, {});
@@ -479,6 +487,9 @@ bool CaptionTranslationPool::popNextJob(WorkerNode* selfNode,
     };
 
     bool timedOut = false;
+    bool hasIdleDeadline = false;
+    uint32_t armedIdleTimeoutMs = 0;
+    std::chrono::steady_clock::time_point idleDeadline{};
     while (true) {
         if (exit_) return retireSelfLocked();
         const int bestIdx = findBestRunnablePendingLocked();
@@ -510,7 +521,16 @@ bool CaptionTranslationPool::popNextJob(WorkerNode* selfNode,
             return e.job.sessionGen != activeSessionGen_ || e.epoch != poolEpoch_;
         }), pending_.end());
         if (!sessionActive_ || timedOut || idleTimeoutMs_ == 0) return retireSelfLocked();
-        if (cv_.wait_for(lk, std::chrono::milliseconds(idleTimeoutMs_)) == std::cv_status::timeout) {
+        if (!hasIdleDeadline || armedIdleTimeoutMs != idleTimeoutMs_) {
+            armedIdleTimeoutMs = idleTimeoutMs_;
+            idleDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(armedIdleTimeoutMs);
+            hasIdleDeadline = true;
+        }
+        idleWorkers_.push_back(selfNode);
+        const auto waitRes = selfNode->cv.wait_until(lk, idleDeadline);
+        auto idleIt = std::find(idleWorkers_.begin(), idleWorkers_.end(), selfNode);
+        if (idleIt != idleWorkers_.end()) idleWorkers_.erase(idleIt);
+        if (waitRes == std::cv_status::timeout) {
             timedOut = true;
         }
     }
@@ -607,8 +627,9 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
                     if (it->cancel == cancel) { inFlight_.erase(it); break; }
                 }
                 if (isLocal && activeLocalCount_ > 0) --activeLocalCount_;
+                const size_t runnable = countRunnablePendingLocked();
+                if (runnable > 0) wakeIdleWorkersLocked(runnable);
             }
-            cv_.notify_all();
 
             ScopedPoolCallbackEmit emitScope(this, cbEmitMu_, entry.revision);
             bool stillCurrent = false, effFinal = false;
@@ -741,7 +762,7 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
             lastEmitMs = 0;
             return ai_detail::executeChatCompletionStream(req, [&](const std::string& delta) {
                 acc += delta;
-                if (!isStillCurrent()) { cancel->store(true, std::memory_order_release); return; }
+                if (!isStillCurrent()) { signalCancel(*cancel); return; }
                 const uint64_t now = platform::monotonicMs();
                 if (lastEmitMs != 0 && now - lastEmitMs < 16ULL) return;
                 std::string partialOut;

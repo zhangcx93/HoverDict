@@ -1,6 +1,7 @@
 #include "ai/runtime_internal.h"
 #include "ai/http_client.h"
 #include "ai/runtime_downloader.h"
+#include "common/cancel_signal.h"
 #include "common/log.h"
 #include "platform/platform.h"
 
@@ -199,7 +200,7 @@ void LocalRuntimeManager::startManagedLlamaLocked(const ManagedLlamaConfig& cfg,
                                                   const InstanceSpec& wantTranslate,
                                                   StatusCallback onStatus,
                                                   bool skipWarmup) {
-    stopRequested_.store(true, std::memory_order_release);
+    signalCancel(stopRequested_);
     std::thread prevStartup;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -413,7 +414,7 @@ void LocalRuntimeManager::startManagedLlamaLocked(const ManagedLlamaConfig& cfg,
 
 void LocalRuntimeManager::startManagedLlamaAsync(const ManagedLlamaConfig& cfg, StatusCallback onStatus,
                                                  bool skipWarmup) {
-    stopRequested_.store(true, std::memory_order_release);
+    signalCancel(stopRequested_);
     std::lock_guard<std::mutex> lcLock(lifecycleMu_);
     InstanceSpec wantPrimary, wantTranslate;
     buildInstanceSpecs(cfg, wantPrimary, wantTranslate);
@@ -486,6 +487,10 @@ bool LocalRuntimeManager::ensureManagedLlamaReady(const ManagedLlamaConfig& cfg,
     const uint64_t deadline = platform::monotonicMs() + 65000ULL;
     bool ready = false;
     {
+        ScopedCancelWatch cancelWatch(cancelFlag, [this]() {
+            std::lock_guard<std::mutex> lk(mu_);
+            startupCv_.notify_all();
+        });
         std::unique_lock<std::mutex> lock(mu_);
         while (startupInProgress_.load(std::memory_order_acquire)) {
             if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
@@ -496,10 +501,10 @@ bool LocalRuntimeManager::ensureManagedLlamaReady(const ManagedLlamaConfig& cfg,
                 return false;
             }
             const uint64_t remMs = deadline - now;
-            const uint64_t waitMs = cancelFlag ? std::min<uint64_t>(remMs, 25ULL) : remMs;
-            startupCv_.wait_for(lock, std::chrono::milliseconds(waitMs), [this]() {
+            startupCv_.wait_for(lock, std::chrono::milliseconds(remMs), [this, cancelFlag]() {
                 return !startupInProgress_.load(std::memory_order_acquire) ||
-                       stopRequested_.load(std::memory_order_acquire);
+                       stopRequested_.load(std::memory_order_acquire) ||
+                       (cancelFlag && cancelFlag->load(std::memory_order_acquire));
             });
         }
 
@@ -517,7 +522,7 @@ bool LocalRuntimeManager::ensureManagedLlamaReady(const ManagedLlamaConfig& cfg,
 }
 
 void LocalRuntimeManager::requestStop() {
-    stopRequested_.store(true, std::memory_order_release);
+    signalCancel(stopRequested_);
     std::lock_guard<std::mutex> lock(mu_);
     startupCv_.notify_all();
 }
@@ -542,39 +547,47 @@ void LocalRuntimeManager::stopManagedLlama() {
 }
 
 uint64_t LocalRuntimeManager::requestStandbyForSuspend() {
-    std::lock_guard<std::mutex> lock(mu_);
-    const bool activeOrStarting =
-        primaryProc_.isAlive() || translateProc_.isAlive() ||
-        runningPrimary_.valid() || runningTranslate_.valid() ||
-        startupInProgress_.load(std::memory_order_acquire);
-    if (!activeOrStarting || inStandby_.load(std::memory_order_acquire)) {
-        return 0;
+    uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const bool activeOrStarting =
+            primaryProc_.isAlive() || translateProc_.isAlive() ||
+            runningPrimary_.valid() || runningTranslate_.valid() ||
+            startupInProgress_.load(std::memory_order_acquire);
+        if (!activeOrStarting || inStandby_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        inStandby_.store(true, std::memory_order_release);
+        stopRequested_.store(true, std::memory_order_release);
+        gen = standbyGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        startupCv_.notify_all();
     }
-    inStandby_.store(true, std::memory_order_release);
-    stopRequested_.store(true, std::memory_order_release);
-    const uint64_t gen = standbyGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    startupCv_.notify_all();
+    signalCancel(stopRequested_);
     return gen;
 }
 
 uint64_t LocalRuntimeManager::requestStandbyIfIdle(uint64_t nowMs, uint64_t idleTimeoutMs) {
     reapFinishedStartupThread();
-    std::lock_guard<std::mutex> lock(mu_);
-    const bool hasRunning = primaryProc_.isAlive() || translateProc_.isAlive();
-    if (!shouldUnloadManagedLlamaForIdle(
-            hasRunning,
-            inStandby_.load(std::memory_order_acquire),
-            startupInProgress_.load(std::memory_order_acquire),
-            activeRequests_.load(std::memory_order_acquire),
-            lastActivityMs_.load(std::memory_order_acquire),
-            nowMs,
-            idleTimeoutMs)) {
-        return 0;
+    uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const bool hasRunning = primaryProc_.isAlive() || translateProc_.isAlive();
+        if (!shouldUnloadManagedLlamaForIdle(
+                hasRunning,
+                inStandby_.load(std::memory_order_acquire),
+                startupInProgress_.load(std::memory_order_acquire),
+                activeRequests_.load(std::memory_order_acquire),
+                lastActivityMs_.load(std::memory_order_acquire),
+                nowMs,
+                idleTimeoutMs)) {
+            return 0;
+        }
+        inStandby_.store(true, std::memory_order_release);
+        stopRequested_.store(true, std::memory_order_release);
+        gen = standbyGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        startupCv_.notify_all();
     }
-    inStandby_.store(true, std::memory_order_release);
-    stopRequested_.store(true, std::memory_order_release);
-    const uint64_t gen = standbyGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    startupCv_.notify_all();
+    signalCancel(stopRequested_);
     return gen;
 }
 
@@ -582,7 +595,7 @@ void LocalRuntimeManager::stopManagedLlamaForStandby(uint64_t standbyGen) {
     if (standbyGen == 0) return;
     std::lock_guard<std::mutex> lcLock(lifecycleMu_);
     if (standbyGen_.load(std::memory_order_acquire) != standbyGen) return;
-    stopRequested_.store(true, std::memory_order_release);
+    signalCancel(stopRequested_);
     std::thread prevStartup;
     {
         std::lock_guard<std::mutex> lock(mu_);

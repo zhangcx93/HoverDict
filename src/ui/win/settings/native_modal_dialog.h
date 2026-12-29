@@ -1,10 +1,12 @@
 #pragma once
 
+#include "platform/win/win32_window_utils.h"
 #include "ui/win/d2d_widgets.h"
 #include "ui/win/settings/settings_widgets.h"
 #include "ui/win/tray_icon.h"
 
 #include <windows.h>
+#include <chrono>
 #include <functional>
 #include <string>
 #include <vector>
@@ -47,8 +49,12 @@ protected:
     bool beginLayout();
     void addTarget(int kind, const RectF& r, int idx = -1) { targets_.push_back({ kind, idx, r }); }
     void addClippedTarget(int kind, const RectF& r, const RectF& clip, int idx = -1);
-    static bool applyScrollWheel(float& scrollY, float maxScrollY, int delta, float step = 48.0f);
+    bool applyScrollWheel(float& scrollY, float maxScrollY, int delta, float step = 48.0f);
     void relayoutAndRepaint();
+    void startAnimPacer();
+    void stopAnimPacer();
+    void tickAnimation();
+    void requestHoverRepaint();
 
     HWND makeEdit(int id, DWORD extraStyle, const wchar_t* cue = nullptr) {
         return editHost_.createEdit(id, extraStyle, cue);
@@ -99,6 +105,16 @@ protected:
     settings_ui::NativeEditHost editHost_;
     std::vector<ClickTarget> targets_;
     int hoveredTargetIdx_ = -1;
+    bool trackingMouseLeave_ = false;
+    POINT lastMouseClientPx_{ -99999, -99999 };
+    platform::win32::VsyncFramePacer vsyncPacer_;
+    bool vsyncReady_ = false;
+    bool animRunning_ = false;
+    bool hoverPaintPending_ = false;
+    float* scrollTargetPtr_ = nullptr;
+    float scrollMaxY_ = 0.0f;
+    float targetScrollY_ = 0.0f;
+    std::chrono::steady_clock::time_point lastAnimTick_{};
     ui::D2DSurface surface_;
 };
 

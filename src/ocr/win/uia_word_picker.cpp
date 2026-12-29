@@ -11,9 +11,11 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cwchar>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -131,6 +133,42 @@ bool isBrowserClassNeedingAxWake(HWND hRoot, HWND hChild) {
     return check(hChild) || check(hRoot);
 }
 
+// Thread-safe 64-entry cache of browser PIDs whose renderer accessibility tree has already been
+// poked asynchronously via `AccessibleObjectFromWindow(OBJID_CLIENT)`. Avoids redundant MSAA wake
+// messages on already-awake pages while allowing a single re-poke after 30s if a renderer restarted.
+bool tryClaimBrowserAxWakeSlot(DWORD pid, uint64_t nowTickMs) {
+    if (pid == 0) return false;
+    struct WokenEntry {
+        DWORD pid = 0;
+        uint64_t tickMs = 0;
+    };
+    static std::mutex sMu;
+    static std::array<WokenEntry, 64> sEntries{};
+    constexpr uint64_t kRewakeCooldownMs = 30000ULL;
+
+    std::lock_guard<std::mutex> lk(sMu);
+    size_t victimIdx = 0;
+    uint64_t oldestTick = UINT64_MAX;
+    for (size_t i = 0; i < sEntries.size(); ++i) {
+        if (sEntries[i].pid == pid) {
+            if (nowTickMs >= sEntries[i].tickMs && (nowTickMs - sEntries[i].tickMs) < kRewakeCooldownMs) {
+                return false;
+            }
+            sEntries[i].tickMs = nowTickMs;
+            return true;
+        }
+        if (sEntries[i].pid == 0) {
+            victimIdx = i;
+            oldestTick = 0;
+        } else if (sEntries[i].tickMs < oldestTick) {
+            oldestTick = sEntries[i].tickMs;
+            victimIdx = i;
+        }
+    }
+    sEntries[victimIdx] = { pid, nowTickMs };
+    return true;
+}
+
 bool extractRectFromSafeArray(SAFEARRAY* psa, int cursorY, RectI& outRect) {
     outRect = {};
     if (!psa || SafeArrayGetDim(psa) != 1) return false;
@@ -196,34 +234,54 @@ bool tryUiaTextPatternPickup(UiaThreadContext& ctx,
                              uint32_t dpi,
                              const WordExistsFn& isKnownWord,
                              const OcrPickupOptions& opts,
+                             std::chrono::steady_clock::time_point t0,
+                             bool& outSawAwakeDomNode,
                              OcrHit& outHit) {
+    outSawAwakeDomNode = false;
+    auto isCancelled = [&]() -> bool {
+        return opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire);
+    };
+    if (isCancelled()) return false;
+
     const POINT pt{ cursorX, cursorY };
     HWND targetHwnd = hChild ? hChild : hRoot;
     ComPtr<IUIAutomationElement> elem;
+    UIA_HWND elemHwnd = nullptr;
     if (FAILED(ctx.uia->ElementFromPoint(pt, elem.GetAddressOf())) || !elem) {
         if (!targetHwnd || FAILED(ctx.uia->ElementFromHandle(targetHwnd, elem.GetAddressOf())) || !elem) {
             return false;
         }
-    } else {
-        UIA_HWND elemHwnd = nullptr;
-        if (SUCCEEDED(elem->get_CurrentNativeWindowHandle(&elemHwnd)) && elemHwnd) {
-            HWND nh = reinterpret_cast<HWND>(elemHwnd);
-            HWND nhRoot = GetAncestor(nh, GA_ROOT);
-            if (!nhRoot) nhRoot = nh;
-            if (platform::win32::isHoverDictOverlayWindow(nh) ||
-                platform::win32::isHoverDictOverlayWindow(nhRoot) ||
-                (hRoot && nhRoot != hRoot)) {
-                elem.Reset();
-                if (!targetHwnd || FAILED(ctx.uia->ElementFromHandle(targetHwnd, elem.GetAddressOf())) || !elem) {
-                    return false;
-                }
+        elemHwnd = reinterpret_cast<UIA_HWND>(targetHwnd);
+    } else if (SUCCEEDED(elem->get_CurrentNativeWindowHandle(&elemHwnd)) && elemHwnd) {
+        HWND nh = reinterpret_cast<HWND>(elemHwnd);
+        HWND nhRoot = GetAncestor(nh, GA_ROOT);
+        if (!nhRoot) nhRoot = nh;
+        if (platform::win32::isHoverDictOverlayWindow(nh) ||
+            platform::win32::isHoverDictOverlayWindow(nhRoot) ||
+            (hRoot && nhRoot != hRoot)) {
+            elem.Reset();
+            elemHwnd = nullptr;
+            if (!targetHwnd || FAILED(ctx.uia->ElementFromHandle(targetHwnd, elem.GetAddressOf())) || !elem) {
+                return false;
             }
+            elemHwnd = reinterpret_cast<UIA_HWND>(targetHwnd);
         }
     }
 
     CONTROLTYPEID ctrlType = 0;
-    if (SUCCEEDED(elem->get_CurrentControlType(&ctrlType)) && ctrlType == UIA_ImageControlTypeId) {
-        return false; // Let pixel OCR + Vision handle images
+    if (SUCCEEDED(elem->get_CurrentControlType(&ctrlType))) {
+        if (elemHwnd == nullptr &&
+            (ctrlType == UIA_ImageControlTypeId || ctrlType == UIA_CustomControlTypeId)) {
+            outSawAwakeDomNode = true;
+        }
+        // Fast-skip non-text chrome and image nodes before walking 32 parent levels.
+        if (ctrlType == UIA_ImageControlTypeId ||
+            ctrlType == UIA_ScrollBarControlTypeId ||
+            ctrlType == UIA_TitleBarControlTypeId ||
+            ctrlType == UIA_ThumbControlTypeId ||
+            ctrlType == UIA_SeparatorControlTypeId) {
+            return false;
+        }
     }
 
     auto isInteractiveControlType = [](CONTROLTYPEID ct) {
@@ -251,6 +309,7 @@ bool tryUiaTextPatternPickup(UiaThreadContext& ctx,
     ComPtr<IUIAutomationTextPattern> textPat;
     ComPtr<IUIAutomationElement> cur = elem;
     for (int depth = 0; depth < 32 && cur; ++depth) {
+        if (isCancelled()) return false;
         CONTROLTYPEID curType = 0;
         const bool hasType = SUCCEEDED(cur->get_CurrentControlType(&curType));
         if (depth <= 2 && hasType && isInteractiveControlType(curType) && isConciseControlLabel(cur.Get())) {
@@ -289,6 +348,7 @@ bool tryUiaTextPatternPickup(UiaThreadContext& ctx,
 
     ScopedBstr bstrWin;
     if (FAILED(winRange->GetText(640, &bstrWin.b)) || bstrWin.len() == 0) return false;
+    outSawAwakeDomNode = true;
 
     ComPtr<IUIAutomationTextRange> prefixRange;
     if (FAILED(winRange->Clone(prefixRange.GetAddressOf())) || !prefixRange) return false;
@@ -331,9 +391,18 @@ bool tryUiaTextPatternPickup(UiaThreadContext& ctx,
         return (toIdx >= fromIdx) ? count : -count;
     };
 
+    size_t boundQueryCount = 0;
     auto queryBounds = [&](size_t cpStart, size_t cpEnd, RectI& outRect) -> bool {
         outRect = {};
-        if (cpStart >= cpEnd || cpEnd > chars.size()) return false;
+        if (isCancelled() || cpStart >= cpEnd || cpEnd > chars.size()) return false;
+        // Always allow initial disambiguation + primary wordRect queries; cap optional
+        // neighbor-box UIA IPCs to 35ms total so sluggish Chromium/Electron hosts never stall hovers.
+        if (boundQueryCount >= 3) {
+            const double elapsedMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (elapsedMs > 35.0) return false;
+        }
+        ++boundQueryCount;
         const std::wstring expected = sliceExpectedWide(cpStart, cpEnd);
         const int graphemeDelta = countGraphemeUnits(pointCpIdx, cpStart);
         const int graphemeLen = std::max(1, countGraphemeUnits(cpStart, cpEnd));
@@ -640,23 +709,29 @@ OcrHit tryUiaWordPickupAtPoint(int cursorX,
 
     thread_local UiaThreadContext sUiaCtx;
     if (sUiaCtx.ensure()) {
-        if (tryUiaTextPatternPickup(sUiaCtx, hRoot, hChild, cursorX, cursorY, dpi, isKnownWord, opts, hit)) {
+        bool sawAwakeDomNode = false;
+        if (tryUiaTextPatternPickup(sUiaCtx, hRoot, hChild, cursorX, cursorY, dpi,
+                                    isKnownWord, opts, t0, sawAwakeDomNode, hit)) {
             hit.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             return hit;
         }
-        // Wake dormant Chromium/Firefox renderer accessibility tree once on first touch and retry
-        if (isBrowserClassNeedingAxWake(hRoot, hChild) &&
+        // Zero-sleep browser AX wake: when Chromium/Firefox saw an unpopulated render widget (not an
+        // already-awake DOM image/canvas/margin) and this PID has not been woken yet, send OBJID_CLIENT
+        // once to wake its AX tree asynchronously and return immediately so pixel OCR handles this hover
+        // with 0ms delay while subsequent hovers hit the warm AX tree in <2ms.
+        if (!sawAwakeDomNode && isBrowserClassNeedingAxWake(hRoot, hChild) &&
             !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
-            IAccessible* pAcc = nullptr;
-            if (SUCCEEDED(AccessibleObjectFromWindow(hChild ? hChild : hRoot, OBJID_CLIENT,
-                                                     IID_IAccessible, reinterpret_cast<void**>(&pAcc))) && pAcc) {
-                pAcc->Release();
+            HWND wakeHwnd = hChild ? hChild : hRoot;
+            DWORD browserPid = 0;
+            GetWindowThreadProcessId(wakeHwnd, &browserPid);
+            if (tryClaimBrowserAxWakeSlot(browserPid, GetTickCount64())) {
+                IAccessible* pAcc = nullptr;
+                if (SUCCEEDED(AccessibleObjectFromWindow(wakeHwnd, OBJID_CLIENT,
+                                                         IID_IAccessible, reinterpret_cast<void**>(&pAcc))) && pAcc) {
+                    pAcc->Release();
+                }
             }
-            Sleep(25);
-            if (tryUiaTextPatternPickup(sUiaCtx, hRoot, hChild, cursorX, cursorY, dpi, isKnownWord, opts, hit)) {
-                hit.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                return hit;
-            }
+            return OcrHit{};
         }
     }
 

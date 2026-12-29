@@ -436,13 +436,16 @@ void MainWindow::clearSearchEditSilently(bool onlyIfNonEmpty) {
 void MainWindow::clearHoverState() {
     if (hoveredCtrl_ != CtrlNone || hoveredPillIdx_ >= 0 || hoveredPillDelete_ ||
         hoveredEncounterIdx_ >= 0 || hoveredEncounterSpeakerIdx_ >= 0 || sentenceHover_.active()) {
+        const RectF oldR = hoveredRegionDip(
+            hoveredCtrl_, hoveredPillIdx_, hoveredEncounterIdx_, hoveredEncounterSpeakerIdx_, sentenceHover_);
         hoveredCtrl_ = CtrlNone;
         hoveredPillIdx_ = -1;
         hoveredPillDelete_ = false;
         hoveredEncounterIdx_ = -1;
         hoveredEncounterSpeakerIdx_ = -1;
         sentenceHover_ = {};
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        if (!oldR.empty()) invalidateDipRect(oldR);
+        else if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
 

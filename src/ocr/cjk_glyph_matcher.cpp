@@ -16,7 +16,8 @@ namespace hoverdict {
 namespace {
 
 constexpr char kCacheMagic[8] = { 'H', 'D', 'C', 'J', 'K', 'D', 'E', 'F' };
-constexpr uint32_t kCacheVersion = 1;
+constexpr uint32_t kDefFeatureVersion = 1;
+constexpr uint32_t kCacheFormatVersion = 2; // v2 places 4-byte invNorms before 1-byte validMask/descriptors
 constexpr int kGlyphCanvas = 52;
 constexpr float kQuantScale = 420.0f;
 
@@ -28,6 +29,7 @@ struct CacheHeader {
     uint32_t charCount;
     uint64_t poolHash;
 };
+static_assert(sizeof(CacheHeader) == 32, "CacheHeader must remain 32-byte aligned");
 
 uint64_t computePoolHash(const std::vector<uint32_t>& cps) {
     uint64_t h = 14695981039346656037ULL;
@@ -35,7 +37,7 @@ uint64_t computePoolHash(const std::vector<uint32_t>& cps) {
         h ^= v;
         h *= 1099511628211ULL;
     };
-    mix(kCacheVersion);
+    mix(kDefFeatureVersion);
     mix(CjkGlyphMatcher::kDim);
     mix(cps.size());
     for (uint32_t cp : cps) mix(cp);
@@ -214,7 +216,7 @@ void CjkGlyphMatcher::stop() {
 
 size_t CjkGlyphMatcher::indexedCharCount() const {
     std::lock_guard<std::mutex> lock(dataMu_);
-    return index_ ? index_->codepoints.size() : 0;
+    return index_ ? index_->charCount : 0;
 }
 
 std::wstring CjkGlyphMatcher::defaultCachePath() {
@@ -247,35 +249,76 @@ std::vector<uint32_t> CjkGlyphMatcher::collectCodepoints(const std::function<boo
 
 bool CjkGlyphMatcher::loadCacheLocked(const std::wstring& cachePath, uint64_t expectedHash, IndexData& out) const {
     if (cachePath.empty()) return false;
-    std::ifstream f(fsPathFromWide(cachePath), std::ios::binary);
-    if (!f.is_open()) return false;
+    const std::string pathUtf8 = pathToUtf8(fsPathFromWide(cachePath));
+    if (pathUtf8.empty() || !out.mappedFile.open(pathUtf8)) return false;
+
+    const uint8_t* base = out.mappedFile.data();
+    const uint64_t fileBytes = out.mappedFile.size();
+    if (!base || fileBytes < sizeof(CacheHeader) || (reinterpret_cast<uintptr_t>(base) & 3u) != 0) {
+        out.mappedFile.close();
+        return false;
+    }
 
     CacheHeader hdr{};
-    bool ok = static_cast<bool>(f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) &&
-              std::memcmp(hdr.magic, kCacheMagic, sizeof(kCacheMagic)) == 0 &&
-              hdr.version == kCacheVersion &&
-              hdr.fontCount == IndexData::kFontCount &&
-              hdr.dim == kDim &&
-              hdr.poolHash == expectedHash &&
-              hdr.charCount > 0 && hdr.charCount <= 30000;
-    if (ok) {
-        const size_t n = hdr.charCount;
-        const size_t slots = n * IndexData::kFontCount;
-        out.poolHash = hdr.poolHash;
-        out.codepoints.resize(n);
-        out.validMask.resize(slots);
-        out.invNorms.resize(slots);
-        out.descriptors.resize(slots * kDim);
-        ok = static_cast<bool>(f.read(reinterpret_cast<char*>(out.codepoints.data()), static_cast<std::streamsize>(n * sizeof(uint32_t)))) &&
-             static_cast<bool>(f.read(reinterpret_cast<char*>(out.validMask.data()), static_cast<std::streamsize>(slots * sizeof(uint8_t)))) &&
-             static_cast<bool>(f.read(reinterpret_cast<char*>(out.invNorms.data()), static_cast<std::streamsize>(slots * sizeof(float)))) &&
-             static_cast<bool>(f.read(reinterpret_cast<char*>(out.descriptors.data()), static_cast<std::streamsize>(slots * kDim * sizeof(int8_t))));
+    std::memcpy(&hdr, base, sizeof(hdr));
+    const bool hdrOk = std::memcmp(hdr.magic, kCacheMagic, sizeof(kCacheMagic)) == 0 &&
+                       (hdr.version == kCacheFormatVersion || hdr.version == 1u) &&
+                       hdr.fontCount == IndexData::kFontCount &&
+                       hdr.dim == kDim &&
+                       hdr.poolHash == expectedHash &&
+                       hdr.charCount > 0 && hdr.charCount <= 30000;
+    if (!hdrOk) {
+        out.mappedFile.close();
+        return false;
     }
-    return ok;
+
+    const size_t n = hdr.charCount;
+    const size_t slots = n * IndexData::kFontCount;
+    const size_t cpBytes = n * sizeof(uint32_t);
+    const size_t normBytes = slots * sizeof(float);
+    const size_t maskBytes = slots * sizeof(uint8_t);
+    const size_t descBytes = slots * static_cast<size_t>(kDim) * sizeof(int8_t);
+    const uint64_t expectedBytes = static_cast<uint64_t>(sizeof(CacheHeader)) +
+                                   cpBytes + normBytes + maskBytes + descBytes;
+    if (fileBytes != expectedBytes) {
+        out.mappedFile.close();
+        return false;
+    }
+
+    size_t off = sizeof(CacheHeader);
+    out.codepointsPtr = reinterpret_cast<const uint32_t*>(base + off);
+    off += cpBytes;
+
+    if (hdr.version == kCacheFormatVersion) {
+        // v2 layout: CacheHeader (32B) -> codepoints (4B*n) -> invNorms (4B*slots) -> validMask -> descriptors.
+        // Guaranteed 4-byte aligned for every `n`.
+        out.invNormsPtr = reinterpret_cast<const float*>(base + off);
+        off += normBytes;
+        out.validMaskPtr = base + off;
+        off += maskBytes;
+    } else {
+        // Legacy v1 layout: validMask precedes invNorms; only zero-copy map when `slots` is 4-byte aligned
+        // (true for standard 20,992-char BMP cache where slots == 62,976); otherwise rebuild once into v2.
+        if ((slots & 3u) != 0) {
+            out.mappedFile.close();
+            return false;
+        }
+        out.validMaskPtr = base + off;
+        off += maskBytes;
+        out.invNormsPtr = reinterpret_cast<const float*>(base + off);
+        off += normBytes;
+    }
+    out.descriptorsPtr = reinterpret_cast<const int8_t*>(base + off);
+    out.poolHash = hdr.poolHash;
+    out.charCount = n;
+    return true;
 }
 
 void CjkGlyphMatcher::saveCache(const std::wstring& cachePath, const IndexData& data) const {
-    if (cachePath.empty() || data.codepoints.empty()) return;
+    if (cachePath.empty() || data.charCount == 0 || !data.codepointsPtr ||
+        !data.invNormsPtr || !data.validMaskPtr || !data.descriptorsPtr) {
+        return;
+    }
     if (!ensureParentDirExists(cachePath)) return;
 
     std::wstring tmpPath = cachePath + L".tmp";
@@ -286,19 +329,19 @@ void CjkGlyphMatcher::saveCache(const std::wstring& cachePath, const IndexData& 
 
         CacheHeader hdr{};
         std::memcpy(hdr.magic, kCacheMagic, sizeof(kCacheMagic));
-        hdr.version = kCacheVersion;
+        hdr.version = kCacheFormatVersion;
         hdr.fontCount = IndexData::kFontCount;
         hdr.dim = kDim;
-        hdr.charCount = static_cast<uint32_t>(data.codepoints.size());
+        hdr.charCount = static_cast<uint32_t>(data.charCount);
         hdr.poolHash = data.poolHash;
 
-        const size_t n = data.codepoints.size();
+        const size_t n = data.charCount;
         const size_t slots = n * IndexData::kFontCount;
         f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-        f.write(reinterpret_cast<const char*>(data.codepoints.data()), static_cast<std::streamsize>(n * sizeof(uint32_t)));
-        f.write(reinterpret_cast<const char*>(data.validMask.data()), static_cast<std::streamsize>(slots * sizeof(uint8_t)));
-        f.write(reinterpret_cast<const char*>(data.invNorms.data()), static_cast<std::streamsize>(slots * sizeof(float)));
-        f.write(reinterpret_cast<const char*>(data.descriptors.data()), static_cast<std::streamsize>(slots * kDim * sizeof(int8_t)));
+        f.write(reinterpret_cast<const char*>(data.codepointsPtr), static_cast<std::streamsize>(n * sizeof(uint32_t)));
+        f.write(reinterpret_cast<const char*>(data.invNormsPtr), static_cast<std::streamsize>(slots * sizeof(float)));
+        f.write(reinterpret_cast<const char*>(data.validMaskPtr), static_cast<std::streamsize>(slots * sizeof(uint8_t)));
+        f.write(reinterpret_cast<const char*>(data.descriptorsPtr), static_cast<std::streamsize>(slots * kDim * sizeof(int8_t)));
         f.flush();
         ok = f.good();
     }
@@ -327,10 +370,10 @@ bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& code
     const size_t n = codepoints.size();
     const size_t slots = n * IndexData::kFontCount;
     out.poolHash = computePoolHash(codepoints);
-    out.codepoints = codepoints;
-    out.validMask.assign(slots, 0);
-    out.invNorms.assign(slots, 0.0f);
-    out.descriptors.assign(slots * kDim, 0);
+    out.ownedCodepoints = codepoints;
+    out.ownedValidMask.assign(slots, 0);
+    out.ownedInvNorms.assign(slots, 0.0f);
+    out.ownedDescriptors.assign(slots * kDim, 0);
 
     std::vector<float> mask(static_cast<size_t>(kGlyphCanvas) * kGlyphCanvas, 0.0f);
     float img32[kGridSize * kGridSize];
@@ -357,12 +400,15 @@ bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& code
             computeDefFrom32x32(img32, feat);
 
             const size_t slot = i * IndexData::kFontCount + static_cast<size_t>(f);
-            int norm2 = quantizeDefVec(feat, out.descriptors.data() + slot * kDim);
+            int norm2 = quantizeDefVec(feat, out.ownedDescriptors.data() + slot * kDim);
             if (norm2 > 0) {
-                out.validMask[slot] = 1;
-                out.invNorms[slot] = 1.0f / std::sqrt(static_cast<float>(norm2));
+                out.ownedValidMask[slot] = 1;
+                out.ownedInvNorms[slot] = 1.0f / std::sqrt(static_cast<float>(norm2));
             }
         }
+    }
+    if (!cancelled) {
+        out.bindOwnedViews();
     }
     return !cancelled;
 }
@@ -376,7 +422,15 @@ void CjkGlyphMatcher::buildSync(const std::function<bool(const std::string&)>& i
     auto data = std::make_shared<IndexData>();
     if (!loadCacheLocked(cachePath, hash, *data)) {
         if (!buildIndexFromCodepoints(cps, stopFlag_, nullptr, *data)) return;
+        {
+            std::lock_guard<std::mutex> lock(dataMu_);
+            index_ = data; // Releases any prior MappedFile on cachePath before atomicReplaceFileW
+        }
         saveCache(cachePath, *data);
+        auto mapped = std::make_shared<IndexData>();
+        if (loadCacheLocked(cachePath, hash, *mapped)) {
+            data = std::move(mapped);
+        }
     }
     {
         std::lock_guard<std::mutex> lock(dataMu_);
@@ -406,11 +460,21 @@ void CjkGlyphMatcher::warmup(std::vector<uint32_t> codepoints,
     auto data = std::make_shared<IndexData>();
     const bool fromCache = loadCacheLocked(cachePath, hash, *data);
     if (!fromCache) {
+        platform::setCurrentThreadLowPriority();
         if (!buildIndexFromCodepoints(codepoints, stopFlag_, cancelFlag, *data)) return;
         if (isCancelled()) return;
+        {
+            std::lock_guard<std::mutex> lock(dataMu_);
+            index_ = data; // Releases any prior MappedFile on cachePath before atomicReplaceFileW
+        }
         saveCache(cachePath, *data);
+        auto mapped = std::make_shared<IndexData>();
+        if (loadCacheLocked(cachePath, hash, *mapped)) {
+            data = std::move(mapped);
+        }
     }
     if (isCancelled()) return;
+    const bool isMapped = data->mappedFile.isOpen();
     {
         std::lock_guard<std::mutex> lock(dataMu_);
         index_ = std::move(data);
@@ -419,7 +483,8 @@ void CjkGlyphMatcher::warmup(std::vector<uint32_t> codepoints,
     const int ms = static_cast<int>(
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     logInfo("CJK pixel-stroke glyph index ready (" + std::to_string(codepoints.size()) +
-            " chars, " + (fromCache ? "cache" : "built") + " in " + std::to_string(ms) + "ms)");
+            " chars, " + (fromCache ? "mmap-cache" : (isMapped ? "built+mmap" : "built")) +
+            " in " + std::to_string(ms) + "ms)");
 }
 
 CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
@@ -432,7 +497,7 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
         std::lock_guard<std::mutex> lock(dataMu_);
         idx = index_;
     }
-    if (!idx || idx->codepoints.empty()) return out;
+    if (!idx || idx->charCount == 0 || !idx->codepointsPtr) return out;
 
     const float pxScale = std::max(1.0f, img.pixelScale);
     const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f) * pxScale;
@@ -737,15 +802,15 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
 
     float best1 = -2.0f, best2 = -2.0f;
     uint32_t cp1 = 0, cp2 = 0;
-    const size_t n = idx->codepoints.size();
+    const size_t n = idx->charCount;
     const int8_t* qPtr = out.queryVec.data();
     for (size_t i = 0; i < n; ++i) {
         const float charBest = scoreIndexChar(*idx, i, qPtr, qInvNorm, -2.0f);
         if (charBest > best1) {
             best2 = best1; cp2 = cp1;
-            best1 = charBest; cp1 = idx->codepoints[i];
+            best1 = charBest; cp1 = idx->codepointsPtr[i];
         } else if (charBest > best2) {
-            best2 = charBest; cp2 = idx->codepoints[i];
+            best2 = charBest; cp2 = idx->codepointsPtr[i];
         }
     }
 
@@ -781,9 +846,9 @@ float CjkGlyphMatcher::scoreIndexChar(const IndexData& idx, size_t charIdx,
     const size_t baseSlot = charIdx * IndexData::kFontCount;
     for (int f = 0; f < IndexData::kFontCount; ++f) {
         const size_t slot = baseSlot + static_cast<size_t>(f);
-        if (!idx.validMask[slot]) continue;
-        const float sc = static_cast<float>(dotInt8(qPtr, idx.descriptors.data() + slot * kDim)) *
-                         qInvNorm * idx.invNorms[slot];
+        if (!idx.validMaskPtr[slot]) continue;
+        const float sc = static_cast<float>(dotInt8(qPtr, idx.descriptorsPtr + slot * kDim)) *
+                         qInvNorm * idx.invNormsPtr[slot];
         if (sc > best) best = sc;
     }
     return best;
@@ -802,12 +867,14 @@ float CjkGlyphMatcher::scoreCandidate(const CjkGlyphMatch& match, const std::str
         std::lock_guard<std::mutex> lock(dataMu_);
         idx = index_;
     }
-    if (!idx || idx->codepoints.empty()) return -1.0f;
+    if (!idx || idx->charCount == 0 || !idx->codepointsPtr) return -1.0f;
 
-    auto it = std::lower_bound(idx->codepoints.begin(), idx->codepoints.end(), cp);
-    if (it == idx->codepoints.end() || *it != cp) return -1.0f;
+    const uint32_t* begin = idx->codepointsPtr;
+    const uint32_t* end = begin + idx->charCount;
+    const uint32_t* it = std::lower_bound(begin, end, cp);
+    if (it == end || *it != cp) return -1.0f;
 
-    const size_t i = static_cast<size_t>(it - idx->codepoints.begin());
+    const size_t i = static_cast<size_t>(it - begin);
     const float qInvNorm = 1.0f / std::sqrt(static_cast<float>(match.queryNorm2));
     return scoreIndexChar(*idx, i, match.queryVec.data(), qInvNorm, -1.0f);
 }

@@ -1,6 +1,7 @@
 #include "app/lookup_orchestrator.h"
 #include "app/hover_lookup_pipeline.h"
 #include "ai/ai_client.h"
+#include "common/cancel_signal.h"
 #include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -44,9 +45,15 @@ void LookupOrchestrator::stop() {
 }
 
 void LookupOrchestrator::cancelActive() {
-    std::lock_guard<std::mutex> lock(cancelMu_);
-    if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
-    if (activeAiGate_) activeAiGate_->cancel();
+    std::shared_ptr<std::atomic<bool>> flag;
+    std::shared_ptr<AiGate> gate;
+    {
+        std::lock_guard<std::mutex> lock(cancelMu_);
+        flag = activeCancel_;
+        gate = activeAiGate_;
+    }
+    if (flag) signalCancel(*flag);
+    if (gate) gate->cancel();
 }
 
 void LookupOrchestrator::releaseActiveAiGate() {
@@ -86,13 +93,17 @@ uint64_t LookupOrchestrator::submitJob(bool isParagraphRegion, int cursorX, int 
     // for 0ms popup latency without burning GPU/CPU/API calls before hold confirmation.
     const bool useAiGate = !isParagraphRegion && deferCloudAi && (prov != AiProvider::Off);
     auto aiGate = useAiGate ? std::make_shared<AiGate>() : nullptr;
+    std::shared_ptr<std::atomic<bool>> prevCancel;
+    std::shared_ptr<AiGate> prevGate;
     {
         std::lock_guard<std::mutex> lock(cancelMu_);
-        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
-        if (activeAiGate_) activeAiGate_->cancel();
+        prevCancel = std::move(activeCancel_);
+        prevGate = std::move(activeAiGate_);
         activeCancel_ = cancelFlag;
         activeAiGate_ = aiGate;
     }
+    if (prevCancel) signalCancel(*prevCancel);
+    if (prevGate) prevGate->cancel();
     bool hasDirectHit = false;
     OcrHit directHit;
     if (!isParagraphRegion && deps_.resolveDirectHit) {

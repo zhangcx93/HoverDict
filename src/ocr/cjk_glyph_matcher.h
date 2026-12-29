@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "platform/mapped_file.h"
 
 #include <atomic>
 #include <cstdint>
@@ -79,11 +80,29 @@ private:
     struct IndexData {
         static constexpr int kFontCount = 3; // Microsoft YaHei Regular, Microsoft YaHei Bold, SimSun Regular
         uint64_t poolHash = 0;
-        std::vector<uint32_t> codepoints;
-        // Flat layout: [charIdx * kFontCount + fontIdx] -> kDim int8_t values, validMask marks rendered slots
-        std::vector<int8_t> descriptors;
-        std::vector<float> invNorms;
-        std::vector<uint8_t> validMask;
+        size_t charCount = 0;
+
+        // Zero-copy views pointing either into read-only `mappedFile` (~0 KB private dirty heap)
+        // or into the fallback `owned*` vectors when freshly built without a writable cache path.
+        const uint32_t* codepointsPtr = nullptr;
+        const float* invNormsPtr = nullptr;
+        const uint8_t* validMaskPtr = nullptr;
+        const int8_t* descriptorsPtr = nullptr;
+
+        platform::MappedFile mappedFile;
+
+        std::vector<uint32_t> ownedCodepoints;
+        std::vector<float> ownedInvNorms;
+        std::vector<uint8_t> ownedValidMask;
+        std::vector<int8_t> ownedDescriptors;
+
+        void bindOwnedViews() {
+            charCount = ownedCodepoints.size();
+            codepointsPtr = ownedCodepoints.empty() ? nullptr : ownedCodepoints.data();
+            invNormsPtr = ownedInvNorms.empty() ? nullptr : ownedInvNorms.data();
+            validMaskPtr = ownedValidMask.empty() ? nullptr : ownedValidMask.data();
+            descriptorsPtr = ownedDescriptors.empty() ? nullptr : ownedDescriptors.data();
+        }
     };
 
     static float scoreIndexChar(const IndexData& idx, size_t charIdx,

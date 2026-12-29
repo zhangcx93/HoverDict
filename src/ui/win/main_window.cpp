@@ -198,13 +198,29 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
     hInst_ = hInst;
     cfg_ = cfg;
     totalDictEntries_ = totalDictEntries;
+    dark_ = ui::resolveDarkTheme(cfg_.theme);
     hasTouchpad_ = platform::detectTouchpadCapabilities().hasTouchpad;
     refreshElevatedGameBanner();
     history_ = history;
     cbs_ = std::move(cbs);
+    chrome_.updateLayout(clientW_);
+    const float sepX = clientW_ - chrome_.captionButtonsTotalWidth() - 5.0f;
+    const float btnTop = (kTitleBarH - 28.0f) * 0.5f;
+    settingsBtnRect_ = { sepX - 36.0f, btnTop, sepX - 6.0f, btnTop + 28.0f };
+    float rightEdge = settingsBtnRect_.left;
+    snipBtnRect_ = cbs_.onStartSnip ? RectF{ rightEdge - 34.0f, btnTop, rightEdge - 4.0f, btnTop + 28.0f } : RectF{};
+    if (!snipBtnRect_.empty()) rightEdge = snipBtnRect_.left;
+    captionBtnRect_ = cbs_.onToggleLiveCaption ? RectF{ rightEdge - 34.0f, btnTop, rightEdge - 4.0f, btnTop + 28.0f } : RectF{};
+    syncHistoryPills();
+    return true;
+}
+
+bool MainWindow::ensureWindowCreated() {
+    if (hwnd_) return true;
+    if (!hInst_) hInst_ = GetModuleHandleW(nullptr);
     if (!initD2D()) return false;
 
-    appIcons_.load(hInst_);
+    if (!appIcons_.bigIcon && !appIcons_.smallIcon) appIcons_.load(hInst_);
     WNDCLASSEXW wc{ sizeof(wc), CS_HREDRAW | CS_VREDRAW,
                     ui::windowThunk<MainWindow, &MainWindow::hwnd_, &MainWindow::handleMessage>,
                     0, 0, hInst_, nullptr, LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, kMainWndClass, nullptr };
@@ -224,7 +240,7 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
     if (!hwnd_) return false;
 
     vsyncReady_ = vsyncPacer_.start(hwnd_, WM_APP_MAIN_VSYNC);
-    if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt(pos);
+    if (vsyncReady_) vsyncPacer_.updateTargetMonitor(hwnd_);
     appIcons_.applyTo(hwnd_);
     chrome_.attach(hwnd_);
     syncHistoryPills();
@@ -248,7 +264,7 @@ void MainWindow::destroy() {
 }
 
 void MainWindow::showAndFocus() {
-    if (!hwnd_) return;
+    if (!ensureWindowCreated()) return;
     refreshElevatedGameBanner();
     if (!isVisible()) {
         clearSearchEditSilently();
@@ -272,17 +288,31 @@ void MainWindow::hide() {
     syncPillDeleteRevealTimer(-1);
     if (hwnd_) KillTimer(hwnd_, kTimerCopiedToast);
     copiedToast_ = false;
-    scrollY_ = targetScrollY_;
+    lastMouseClientPx_ = { -99999, -99999 };
+    lastMouseX_ = lastMouseY_ = -1.0f;
+    trackingMouseLeave_ = false;
+    hoveredCtrl_ = CtrlNone;
+    hoveredPillIdx_ = -1;
+    hoveredPillDelete_ = false;
+    hoveredEncounterIdx_ = -1;
+    hoveredEncounterSpeakerIdx_ = -1;
+    sentenceHover_ = {};
+    clearDisplayState();
     historyScrollX_ = targetHistoryScrollX_;
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
-    surf_.releaseBackBuffer();
+    surf_.releaseTargetOnly();
 }
 
 void MainWindow::updateConfig(const AppConfig& cfg, size_t totalDictEntries) {
     cfg_ = cfg;
     totalDictEntries_ = totalDictEntries;
+    dark_ = ui::resolveDarkTheme(cfg_.theme);
     hasTouchpad_ = platform::detectTouchpadCapabilities().hasTouchpad;
     refreshElevatedGameBanner();
+    if (!hwnd_) {
+        syncHistoryPills();
+        return;
+    }
     if (!cfg_.historyEnabled && selectedHistoryId_ != 0) {
         clearDisplayState();
     }
@@ -379,6 +409,8 @@ void MainWindow::setSpeaking(uint64_t gen, bool speaking) {
 }
 
 void MainWindow::handleDisplayOrThemeChange() {
+    dark_ = ui::resolveDarkTheme(cfg_.theme);
+    if (!hwnd_) return;
     surf_.releaseTargetOnly();
     updateThemeAndTitlebar();
     updateSearchEditFontAndLayout();
@@ -389,6 +421,7 @@ void MainWindow::handleDisplayOrThemeChange() {
 }
 
 void MainWindow::setQueryAndTrigger(const std::string& query, bool runAi) {
+    if (!hwnd_ && !ensureWindowCreated()) return;
     if (!searchEdit_) return;
     ui::setEditTextUtf8(searchEdit_, query);
     onSearchTextChanged();
@@ -528,6 +561,61 @@ void MainWindow::hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& 
     }
 }
 
+RectF MainWindow::hoveredRegionDip(int ctrl, int pillIdx, int encIdx, int encSpkIdx,
+                                   const ui::SentenceWordHover& sentHov) const {
+    auto bodyToClient = [&](const RectF& r) -> RectF {
+        return r.empty() ? RectF{} : RectF{ r.left, r.top - scrollY_, r.right, r.bottom - scrollY_ };
+    };
+    switch (ctrl) {
+        case CtrlClearSearch:    return clearBtnRect_;
+        case CtrlSubmit:         return translateBtnRect_;
+        case CtrlHoverPill:      return hoverPillRect_;
+        case CtrlSettings:       return settingsBtnRect_;
+        case CtrlSnipTop:        return snipBtnRect_;
+        case CtrlLiveCaptionTop: return captionBtnRect_;
+        case CtrlSetupGuide:     return bodyToClient(setupGuideBtnRect_);
+        case CtrlEnableAdmin:    return bodyToClient(adminGameBtnRect_);
+        case CtrlWordSpeaker:    return bodyToClient(wordSpeakerRect_);
+        case CtrlSentSpeaker:    return bodyToClient(sentSpeakerRect_);
+        case CtrlCopyResult:     return bodyToClient(copyResultRect_);
+        case CtrlLemmaChip:      return bodyToClient(lemmaChipRect_);
+        case CtrlGenerateAi:     return bodyToClient(generateAiBtnRect_);
+        case CtrlEncounterSpeaker:
+            if (encSpkIdx >= 0 && encSpkIdx < static_cast<int>(wordEncounters_.size())) {
+                return bodyToClient(wordEncounters_[static_cast<size_t>(encSpkIdx)].speakerRect);
+            }
+            break;
+        default: break;
+    }
+    if (pillIdx >= 0 && pillIdx < static_cast<int>(histPills_.size())) {
+        return histPills_[static_cast<size_t>(pillIdx)].pillRect;
+    }
+    if (sentHov.active()) {
+        const float boxW = std::max(180.0f, clientW_ - kPadX * 2.0f - 40.0f);
+        if (displayIsSentence_ && sentenceBlock_.boxH > 4.0f) {
+            return bodyToClient({ sentenceBoxX_, sentenceBoxY_,
+                                  sentenceBoxX_ + boxW, sentenceBoxY_ + sentenceBlock_.boxH });
+        }
+        if (encIdx >= 0 && encIdx < static_cast<int>(wordEncounters_.size())) {
+            const auto& enc = wordEncounters_[static_cast<size_t>(encIdx)];
+            return bodyToClient({ enc.boxX, enc.boxY, enc.boxX + boxW, enc.boxY + enc.sentBlock.boxH });
+        }
+    }
+    return {};
+}
+
+void MainWindow::invalidateDipRect(const RectF& rDip) {
+    if (!hwnd_ || rDip.empty()) return;
+    const float sc = std::max(1.0f, dpiScale_);
+    RECT rcPx{
+        static_cast<LONG>(std::floor((rDip.left - 4.0f) * sc)),
+        static_cast<LONG>(std::floor((rDip.top - 4.0f) * sc)),
+        static_cast<LONG>(std::ceil((rDip.right + 4.0f) * sc)),
+        static_cast<LONG>(std::ceil((rDip.bottom + 4.0f) * sc))
+    };
+    InvalidateRect(hwnd_, &rcPx, FALSE);
+}
+
 void MainWindow::refreshHoverAtCursor(bool forceRepaint) {
     if (!hwnd_ || lastMouseX_ < 0.0f || lastMouseY_ < 0.0f) return;
     int nextCtrl = CtrlNone, nextPill = -1, nextEncSpk = -1;
@@ -543,7 +631,7 @@ void MainWindow::refreshHoverAtCursor(bool forceRepaint) {
         const float ys = lastMouseY_ + scrollY_;
         if (displayIsSentence_ && hasAi_ && ai_.ok && sentenceBlock_.boxH > 4.0f) {
             nextSentHover = sentenceBlock_.hitTest(lastMouseX_ - sentenceBoxX_, ys - sentenceBoxY_);
-        } else if (!displayIsSentence_) {
+        } else if (!displayIsSentence_ && GetForegroundWindow() == hwnd_) {
             for (int i = 0; i < static_cast<int>(wordEncounters_.size()); ++i) {
                 const auto& enc = wordEncounters_[static_cast<size_t>(i)];
                 if (enc.sentBlock.boxH <= 4.0f) continue;
@@ -556,16 +644,35 @@ void MainWindow::refreshHoverAtCursor(bool forceRepaint) {
             }
         }
     }
-    if (forceRepaint || nextCtrl != hoveredCtrl_ || nextPill != hoveredPillIdx_ ||
-        nextPillDel != hoveredPillDelete_ || nextEncIdx != hoveredEncounterIdx_ ||
-        nextEncSpk != hoveredEncounterSpeakerIdx_ || nextSentHover != sentenceHover_) {
+    const bool hoverChanged = (nextCtrl != hoveredCtrl_ || nextPill != hoveredPillIdx_ ||
+                               nextPillDel != hoveredPillDelete_ || nextEncIdx != hoveredEncounterIdx_ ||
+                               nextEncSpk != hoveredEncounterSpeakerIdx_ || nextSentHover != sentenceHover_);
+    if (forceRepaint || hoverChanged) {
+        const RectF oldR = hoverChanged
+            ? hoveredRegionDip(hoveredCtrl_, hoveredPillIdx_, hoveredEncounterIdx_, hoveredEncounterSpeakerIdx_, sentenceHover_)
+            : RectF{};
+        const RectF newR = hoverChanged
+            ? hoveredRegionDip(nextCtrl, nextPill, nextEncIdx, nextEncSpk, nextSentHover)
+            : RectF{};
         hoveredCtrl_ = nextCtrl;
         hoveredPillIdx_ = nextPill;
         hoveredPillDelete_ = nextPillDel;
         hoveredEncounterIdx_ = nextEncIdx;
         hoveredEncounterSpeakerIdx_ = nextEncSpk;
         sentenceHover_ = std::move(nextSentHover);
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        if (forceRepaint) {
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else {
+            RectF unionR = oldR;
+            if (!newR.empty()) {
+                unionR = unionR.empty()
+                    ? newR
+                    : RectF{ std::min(unionR.left, newR.left), std::min(unionR.top, newR.top),
+                             std::max(unionR.right, newR.right), std::max(unionR.bottom, newR.bottom) };
+            }
+            if (!unionR.empty()) invalidateDipRect(unionR);
+            else InvalidateRect(hwnd_, nullptr, FALSE);
+        }
     }
 }
 
@@ -588,6 +695,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     {
         LRESULT chromeRes = 0;
         if (msg == WM_NCMOUSEMOVE) {
+            lastMouseClientPx_ = { -99999, -99999 };
             syncPillDeleteRevealTimer(-1);
             clearHoverState();
         }
@@ -636,8 +744,11 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == SIZE_MINIMIZED) {
                 stopAnimPacer();
                 syncPillDeleteRevealTimer(-1);
+                KillTimer(hwnd_, kTimerCopiedToast);
+                copiedToast_ = false;
                 scrollY_ = targetScrollY_;
                 historyScrollX_ = targetHistoryScrollX_;
+                surf_.releaseBackBuffer();
                 return 0;
             }
             if (speaker_.speaking) startAnimPacer();
@@ -645,8 +756,17 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
+        case WM_WINDOWPOSCHANGED: {
+            const LRESULT res = DefWindowProcW(hwnd_, msg, wParam, lParam);
+            if (vsyncReady_ && lParam) {
+                const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
+                if ((wp->flags & SWP_NOMOVE) == 0) vsyncPacer_.updateTargetMonitor(hwnd_);
+            }
+            return res;
+        }
+
         case WM_MOVE:
-            if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+            if (vsyncReady_) vsyncPacer_.updateTargetMonitor(hwnd_);
             return 0;
 
         case WM_APP_MAIN_VSYNC: {
@@ -718,8 +838,15 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
                 if (TrackMouseEvent(&tme)) trackingMouseLeave_ = true;
             }
-            lastMouseX_ = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
-            lastMouseY_ = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
+            const int mxPx = GET_X_LPARAM(lParam);
+            const int myPx = GET_Y_LPARAM(lParam);
+            if (!chromeDirty && !railPointerDown_ &&
+                mxPx == lastMouseClientPx_.x && myPx == lastMouseClientPx_.y) {
+                return 0;
+            }
+            lastMouseClientPx_ = { mxPx, myPx };
+            lastMouseX_ = static_cast<float>(mxPx) / dpiScale_;
+            lastMouseY_ = static_cast<float>(myPx) / dpiScale_;
             if (handleRailMouseMove(lastMouseX_)) return 0;
             refreshHoverAtCursor(chromeDirty);
             return 0;
@@ -754,6 +881,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_MOUSELEAVE:
             trackingMouseLeave_ = false;
+            lastMouseClientPx_ = { -99999, -99999 };
             lastMouseX_ = lastMouseY_ = -1.0f;
             syncPillDeleteRevealTimer(-1);
             clearHoverState();
@@ -881,7 +1009,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC dc = BeginPaint(hwnd_, &ps);
-            renderToDC(dc);
+            renderToDC(dc, &ps.rcPaint);
             EndPaint(hwnd_, &ps);
             return 0;
         }

@@ -2,6 +2,9 @@
 
 #include <atomic>
 #include <cstdint>
+#ifdef _WIN32
+#include <functional>
+#endif
 #include <memory>
 #include <string>
 #include <vector>
@@ -82,6 +85,10 @@ bool tryRunSelfUpdateHelperIfRequested(int& outExitCode);
 bool cleanupSelfUpdateArtifacts();
 
 #ifdef _WIN32
+// Registers an event-driven callback invoked on a Win32 wait-pool worker when any ManagedProcess
+// exits unexpectedly (i.e. without ManagedProcess::terminate() having been called).
+void setWin32ManagedProcessUnexpectedExitHandler(std::function<void(uint32_t pid)> handler);
+
 // Launches a new elevated instance of the current executable via UAC ("runas") with `extraArgs`.
 // Returns true if the elevated child process started (caller should exit cleanly); false if UAC was cancelled.
 bool tryRelaunchCurrentProcessElevated(const std::wstring& extraArgs = L"");

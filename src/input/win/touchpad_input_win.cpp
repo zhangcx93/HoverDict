@@ -1,4 +1,5 @@
 #include "input/win/touchpad_input_win.h"
+#include "platform/win/cursor_state_win.h"
 
 extern "C" {
 #include <hidsdi.h>
@@ -254,6 +255,7 @@ TouchpadGestureEvent WinPrecisionTouchpadInput::handleRawInput(HRAWINPUT hRawInp
 
         packetContacts_.clear();
         packetContacts_.reserve(caps->slots.size());
+        int activeConfident = 0;
         for (size_t si = 0; si < caps->slots.size(); ++si) {
             const auto& slot = caps->slots[si];
             USAGE digUsages[16]{};
@@ -267,11 +269,25 @@ TouchpadGestureEvent WinPrecisionTouchpadInput::handleRawInput(HRAWINPUT hRawInp
                 }
             }
 
+            if (skipCoords) {
+                if (tipDown && confident) {
+                    TouchpadContact c{};
+                    c.id = static_cast<uint32_t>(si);
+                    c.tipDown = true;
+                    c.confident = true;
+                    packetContacts_.push_back(c);
+                    activeConfident = 1;
+                    break;
+                }
+                continue;
+            }
+
             TouchpadContact c{};
             c.id = static_cast<uint32_t>(si);
             c.tipDown = tipDown;
             c.confident = confident;
-            if (tipDown && !skipCoords) {
+            if (tipDown) {
+                if (confident) ++activeConfident;
                 ULONG cid = static_cast<ULONG>(si);
                 if (slot.hasContactId) {
                     HidP_GetUsageValue(HidP_Input, kPageDigitizer, slot.linkCollection, kUsageContactId, &cid, ppd, rep, repLen);
@@ -286,9 +302,15 @@ TouchpadGestureEvent WinPrecisionTouchpadInput::handleRawInput(HRAWINPUT hRawInp
             packetContacts_.push_back(c);
         }
 
-        const uint8_t reportCnt = caps->hasContactCount
-            ? static_cast<uint8_t>(std::min<ULONG>(contactCount, 255))
-            : static_cast<uint8_t>(packetContacts_.size());
+        if (activeConfident >= 2 || (caps->hasContactCount && contactCount >= 2)) {
+            platform::win32::cursorState().notifyHighlightInputActivity();
+        }
+
+        const uint8_t reportCnt = skipCoords
+            ? static_cast<uint8_t>(activeConfident)
+            : (caps->hasContactCount
+                ? static_cast<uint8_t>(std::min<ULONG>(contactCount, 255))
+                : static_cast<uint8_t>(packetContacts_.size()));
         TouchpadGestureEvent ev = recognizer_.processPacket(
             timestampMs, static_cast<uint32_t>(scanTime), reportCnt, buttonDown, packetContacts_);
         if (ev != TouchpadGestureEvent::None) emitted = ev;

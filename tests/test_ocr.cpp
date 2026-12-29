@@ -645,6 +645,51 @@ void testCjkGlyphMatcherAndLookAlikes() {
         nieDict.senses.push_back({ "", "疲惫", "tired; exhausted" });
         const std::string hint = CjkGlyphMatcher::formatVisualHint(nieM, &nieDict);
         EXPECT_TRUE(hint.find("苶") != std::string::npos && hint.find("nié") != std::string::npos && hint.find("茶") == std::string::npos);
+
+        // Multi-character OutlinedCjkVideo 920x520 line ('熥 艮 薅 皴 苶') at 144 DPI
+        {
+            HDC sdc = GetDC(nullptr);
+            HDC mdc = CreateCompatibleDC(sdc);
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = 920; bmi.bmiHeader.biHeight = -520;
+            bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            HBITMAP hbmp = CreateDIBSection(mdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            HGDIOBJ oldB = SelectObject(mdc, hbmp);
+            HBRUSH bgBr = CreateSolidBrush(RGB(206, 194, 175));
+            RECT fullRc{ 0, 0, 920, 520 };
+            FillRect(mdc, &fullRc, bgBr);
+            DeleteObject(bgBr);
+            SetBkMode(mdc, TRANSPARENT);
+            auto drawOut = [&](const wchar_t* t, int x, int y, int sz, COLORREF fc) {
+                HFONT f = CreateFontW(-sz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Microsoft YaHei");
+                HGDIOBJ of = SelectObject(mdc, f);
+                SetTextColor(mdc, RGB(12, 12, 12));
+                for (int dy = -3; dy <= 3; ++dy) for (int dx = -3; dx <= 3; ++dx) if (dx * dx + dy * dy <= 10) TextOutW(mdc, x + dx, y + dy, t, static_cast<int>(wcslen(t)));
+                SetTextColor(mdc, fc);
+                TextOutW(mdc, x, y, t, static_cast<int>(wcslen(t)));
+                SelectObject(mdc, of); DeleteObject(f);
+            };
+            drawOut(L"\x71A5", 90, 86, 52, RGB(252, 244, 130));
+            drawOut(L"\x826E", 162, 86, 52, RGB(252, 244, 130));
+            drawOut(L"\x8585", 234, 86, 52, RGB(252, 244, 130));
+            drawOut(L"\x76B4", 306, 86, 52, RGB(252, 244, 130));
+            drawOut(L"\x82F6", 378, 86, 52, RGB(236, 86, 86));
+            CapturedImage scene;
+            scene.width = 920; scene.height = 520; scene.dpi = 144;
+            scene.screenX = 140; scene.screenY = 110;
+            scene.bgra.assign(static_cast<const uint8_t*>(bits), static_cast<const uint8_t*>(bits) + 920 * 520 * 4);
+            for (size_t i = 3; i < scene.bgra.size(); i += 4) scene.bgra[i] = 255;
+            SelectObject(mdc, oldB); DeleteObject(hbmp); DeleteDC(mdc); ReleaseDC(nullptr, sdc);
+
+            scene.cursorX = 140 + 404; scene.cursorY = 110 + 114;
+            CjkGlyphMatch mNie = cachedMatcher.matchAtCursor(scene);
+            scene.cursorX = 140 + 260; scene.cursorY = 110 + 114;
+            CjkGlyphMatch mHao = cachedMatcher.matchAtCursor(scene);
+            EXPECT_EQ(mNie.topCharUtf8, std::string("苶"));
+            EXPECT_EQ(mHao.topCharUtf8, std::string("薅"));
+        }
     }
 
     if (hasYaHeiUi && cachedMatcher.isReady()) {

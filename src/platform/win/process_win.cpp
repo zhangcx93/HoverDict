@@ -1,5 +1,6 @@
 #include "platform/process.h"
 #include "ai/local_runtime.h"
+#include "common/cancel_signal.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -116,11 +118,50 @@ bool tryLowerWinGpuPriority(HANDLE hProcess) {
     return fn && fn(hProcess, 1) == 0;
 }
 
+std::mutex& unexpectedExitHandlerMutex() {
+    static auto* mu = new std::mutex();
+    return *mu;
+}
+
+std::function<void(uint32_t)>& unexpectedExitHandlerStorage() {
+    static auto* fn = new std::function<void(uint32_t)>();
+    return *fn;
+}
+
+void notifyUnexpectedManagedProcessExit(uint32_t pid) {
+    std::function<void(uint32_t)> cb;
+    {
+        std::lock_guard<std::mutex> lk(unexpectedExitHandlerMutex());
+        cb = unexpectedExitHandlerStorage();
+    }
+    if (cb) cb(pid);
+}
+
+struct ProcessExitWatchCtx {
+    std::atomic<bool> intentionalStop{ false };
+    uint32_t pid = 0;
+};
+
+void CALLBACK onManagedProcessExitedStatic(PVOID lpParameter, BOOLEAN /*TimerOrWaitFired*/) {
+    auto* ctx = static_cast<ProcessExitWatchCtx*>(lpParameter);
+    if (!ctx) return;
+    if (!ctx->intentionalStop.load(std::memory_order_acquire)) {
+        notifyUnexpectedManagedProcessExit(ctx->pid);
+    }
+}
+
 } // namespace
+
+void setWin32ManagedProcessUnexpectedExitHandler(std::function<void(uint32_t pid)> handler) {
+    std::lock_guard<std::mutex> lk(unexpectedExitHandlerMutex());
+    unexpectedExitHandlerStorage() = std::move(handler);
+}
 
 struct ManagedProcess::Impl {
     HANDLE job = nullptr;
     HANDLE proc = nullptr;
+    HANDLE waitHandle = nullptr;
+    std::unique_ptr<ProcessExitWatchCtx> watchCtx;
 
     void ensureJob() {
         if (job) return;
@@ -184,6 +225,15 @@ bool ManagedProcess::start(const ProcessLaunchOptions& opts, std::string& outErr
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     impl_->proc = pi.hProcess;
+
+    auto ctx = std::make_unique<ProcessExitWatchCtx>();
+    ctx->pid = static_cast<uint32_t>(pi.dwProcessId);
+    HANDLE wh = nullptr;
+    if (RegisterWaitForSingleObject(&wh, pi.hProcess, onManagedProcessExitedStatic,
+                                    ctx.get(), INFINITE, WT_EXECUTEONLYONCE)) {
+        impl_->waitHandle = wh;
+        impl_->watchCtx = std::move(ctx);
+    }
     return true;
 }
 
@@ -203,6 +253,14 @@ bool ManagedProcess::tryLowerGpuPriority() const {
 
 void ManagedProcess::terminate(uint32_t waitMs) {
     if (!impl_) return;
+    if (impl_->watchCtx) {
+        impl_->watchCtx->intentionalStop.store(true, std::memory_order_release);
+    }
+    if (impl_->waitHandle) {
+        UnregisterWaitEx(impl_->waitHandle, INVALID_HANDLE_VALUE);
+        impl_->waitHandle = nullptr;
+    }
+    impl_->watchCtx.reset();
     if (impl_->proc) {
         TerminateProcess(impl_->proc, 0);
         WaitForSingleObject(impl_->proc, waitMs);
@@ -236,8 +294,19 @@ bool runProcessWait(const std::string& exePathUtf8,
         outError = "Failed to launch " + exePathUtf8 + " (error " + std::to_string(GetLastError()) + ")";
         return false;
     }
-    while (WaitForSingleObject(pi.hProcess, 100) != WAIT_OBJECT_0) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+    HANDLE cancelEv = cancelFlag ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    ScopedCancelWatch watch(cancelFlag, [cancelEv]() {
+        if (cancelEv) SetEvent(cancelEv);
+    });
+    const DWORD waitSlice = cancelFlag ? 100u : INFINITE;
+    while (true) {
+        HANDLE handles[2] = { pi.hProcess, cancelEv };
+        const DWORD cnt = (cancelFlag && cancelEv) ? 2u : 1u;
+        const DWORD rc = WaitForMultipleObjects(cnt, handles, FALSE, waitSlice);
+        if (rc == WAIT_OBJECT_0) break;
+        if (rc == WAIT_OBJECT_0 + 1 || (cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+            watch.reset();
+            if (cancelEv) CloseHandle(cancelEv);
             TerminateProcess(pi.hProcess, 1);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
@@ -245,6 +314,8 @@ bool runProcessWait(const std::string& exePathUtf8,
             return false;
         }
     }
+    watch.reset();
+    if (cancelEv) CloseHandle(cancelEv);
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hThread);

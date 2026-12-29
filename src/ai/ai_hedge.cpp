@@ -1,5 +1,6 @@
 #include "ai/ai_internal.h"
 #include "ai/http_client.h"
+#include "common/cancel_signal.h"
 #include "common/log.h"
 #include "platform/platform.h"
 
@@ -17,7 +18,7 @@ namespace ai_detail {
 namespace {
 
 bool isHedgeTransientFailure(const HttpResponse& resp, const std::atomic<bool>* cancelFlag) {
-    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
     if (resp.error == "Cancelled") return false;
     if (resp.statusCode == 0) return true;
     return resp.statusCode == 429 || resp.statusCode == 500 ||
@@ -25,13 +26,27 @@ bool isHedgeTransientFailure(const HttpResponse& resp, const std::atomic<bool>* 
 }
 
 bool sleepInterruptibleHedgeMs(int ms, const std::atomic<bool>* cancelFlag) {
-    const uint64_t endTick = platform::monotonicMs() + static_cast<uint64_t>(std::max(0, ms));
-    while (platform::monotonicMs() < endTick) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) return false;
-        uint64_t rem = endTick - platform::monotonicMs();
-        platform::sleepMs(static_cast<uint32_t>(std::min<uint64_t>(20, rem)));
+    if (ms <= 0) return !(cancelFlag && cancelFlag->load(std::memory_order_acquire));
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) return false;
+    if (!cancelFlag) {
+        platform::sleepMs(static_cast<uint32_t>(ms));
+        return true;
     }
-    return !(cancelFlag && cancelFlag->load(std::memory_order_relaxed));
+    std::mutex mu;
+    std::condition_variable cv;
+    bool cancelled = false;
+    ScopedCancelWatch watch(cancelFlag, [&]() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cancelled = true;
+        }
+        cv.notify_all();
+    });
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait_for(lk, std::chrono::milliseconds(ms), [&]() {
+        return cancelled || cancelFlag->load(std::memory_order_acquire);
+    });
+    return !cancelled && !cancelFlag->load(std::memory_order_acquire);
 }
 
 // Tracks per-(endpoint|model|modality) TTFB percentiles and a token bucket to launch
@@ -141,6 +156,7 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
         std::mutex mu;
         std::condition_variable cv;
         std::atomic<bool> cancel[2]{ { false }, { false } };
+        bool cancelled = false;
         bool started[2]{ false, false };
         bool done[2]{ false, false };
         uint64_t startMs[2]{ 0, 0 };
@@ -159,9 +175,9 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
     bool specHedgeExhausted = !AdaptiveHedgeTracker::instance().hasToken(hedgeKey);
 
     // Direct calling-thread fast path when speculative concurrent hedging cannot fire:
-    // 0 child std::threads spawned and 0 15ms wait_for wakeups.
+    // 0 child std::threads spawned and 0 timer wakeups.
     if (specHedgeExhausted || initRem < hedgeDelayMs + 1500) {
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire)) {
             HttpResponse cancelled;
             cancelled.error = "Cancelled";
             return cancelled;
@@ -174,7 +190,7 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
             AdaptiveHedgeTracker::instance().recordSuccess(hedgeKey, dur0);
             return resp0;
         }
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire)) {
             HttpResponse cancelled;
             cancelled.error = "Cancelled";
             return cancelled;
@@ -201,7 +217,7 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
             AdaptiveHedgeTracker::instance().recordSuccess(hedgeKey, dur1);
             return resp1;
         }
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire)) {
             HttpResponse cancelled;
             cancelled.error = "Cancelled";
             return cancelled;
@@ -212,10 +228,22 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
     auto st = std::make_shared<PostRaceState>();
     std::thread t0, t1;
     JoinThreadsGuard joinGuard{ &t0, &t1 };
+    ScopedCancelWatch cancelWatch(p.cancelFlag, [st]() {
+        signalCancel(st->cancel[0]);
+        signalCancel(st->cancel[1]);
+        {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->cancelled = true;
+        }
+        st->cv.notify_all();
+    });
 
     auto launch = [&](int idx, bool isolated, int timeoutMs) {
-        st->started[idx] = true;
-        st->startMs[idx] = platform::monotonicMs();
+        {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->started[idx] = true;
+            st->startMs[idx] = platform::monotonicMs();
+        }
         std::thread& th = (idx == 0) ? t0 : t1;
         th = std::thread([st, idx, isolated, timeoutMs, &p]() {
             HttpResponse r = httpPostJson(p.targetUrl, p.bodyStr, p.bearerTok, std::max(500, timeoutMs),
@@ -232,37 +260,46 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
     };
 
     const uint64_t raceStart = platform::monotonicMs();
+    const auto raceStartTp = std::chrono::steady_clock::now();
+    const auto hedgeDeadlineTp = raceStartTp + std::chrono::milliseconds(hedgeDelayMs);
     launch(0, false, initRem);
 
     int chosen = -1;
     bool hedged = false;
     while (chosen < 0) {
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
-            st->cancel[0].store(true, std::memory_order_release);
-            st->cancel[1].store(true, std::memory_order_release);
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire)) {
+            signalCancel(st->cancel[0]);
+            signalCancel(st->cancel[1]);
+            cancelWatch.reset();
             HttpResponse cancelled;
             cancelled.error = "Cancelled";
             return cancelled;
         }
         std::unique_lock<std::mutex> lk(st->mu);
         auto wakePred = [&]() {
-            return (!st->started[1] && st->done[0]) ||
+            return st->cancelled ||
+                   (!st->started[1] && st->done[0]) ||
                    (st->done[0] && st->resp[0].ok()) ||
                    (st->started[1] && st->done[1] && st->resp[1].ok()) ||
                    (st->done[0] && st->started[1] && st->done[1]) ||
-                   (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed));
+                   (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire));
         };
-        if (!p.cancelFlag && (specHedgeExhausted || st->started[1])) {
-            st->cv.wait(lk, wakePred);
+        const bool waitingToLaunchHedge =
+            !specHedgeExhausted && !st->started[1] && !st->done[0] && remMs() >= 1500;
+        if (waitingToLaunchHedge) {
+            st->cv.wait_until(lk, hedgeDeadlineTp, wakePred);
         } else {
-            const uint64_t now = platform::monotonicMs();
-            const uint64_t elapsedBeforeWait = (now >= raceStart) ? (now - raceStart) : 0ULL;
-            const uint64_t untilHedge = (static_cast<uint64_t>(hedgeDelayMs) > elapsedBeforeWait)
-                ? (static_cast<uint64_t>(hedgeDelayMs) - elapsedBeforeWait) : 1ULL;
-            const uint64_t waitMs = p.cancelFlag ? std::min<uint64_t>(15ULL, untilHedge) : untilHedge;
-            st->cv.wait_for(lk, std::chrono::milliseconds(waitMs), wakePred);
+            st->cv.wait(lk, wakePred);
         }
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) continue;
+        if (st->cancelled || (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire))) {
+            lk.unlock();
+            signalCancel(st->cancel[0]);
+            signalCancel(st->cancel[1]);
+            cancelWatch.reset();
+            HttpResponse cancelled;
+            cancelled.error = "Cancelled";
+            return cancelled;
+        }
 
         const bool d0 = st->done[0];
         const bool d1 = st->started[1] && st->done[1];
@@ -279,6 +316,9 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
             lk.unlock();
             logInfo("AI transient failure (" + (sc > 0 ? ("HTTP " + std::to_string(sc)) : err) + "); retrying once...");
             if (sc > 0 && !sleepInterruptibleHedgeMs(280, p.cancelFlag)) {
+                signalCancel(st->cancel[0]);
+                signalCancel(st->cancel[1]);
+                cancelWatch.reset();
                 HttpResponse cancelled;
                 cancelled.error = "Cancelled";
                 return cancelled;
@@ -296,12 +336,12 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
             break;
         }
 
-        const uint64_t elapsed = platform::monotonicMs() - raceStart;
-        if (!specHedgeExhausted && !d0 && !st->started[1] &&
-            elapsed >= static_cast<uint64_t>(hedgeDelayMs) && remMs() >= 1500) {
-            if (AdaptiveHedgeTracker::instance().tryConsumeToken(hedgeKey)) {
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (!specHedgeExhausted && !d0 && !st->started[1] && nowTp >= hedgeDeadlineTp) {
+            const int r = remMs();
+            if (r >= 1500 && AdaptiveHedgeTracker::instance().tryConsumeToken(hedgeKey)) {
                 hedged = true;
-                const int r = remMs();
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(nowTp - raceStartTp).count();
                 lk.unlock();
                 logInfo("AI TTFB hedge launched after " + std::to_string(elapsed) +
                         "ms (threshold=" + std::to_string(hedgeDelayMs) + "ms)");
@@ -312,7 +352,8 @@ HttpResponse runHedgedPostRequest(const HedgeCallParams& p) {
         }
     }
 
-    st->cancel[1 - chosen].store(true, std::memory_order_release);
+    cancelWatch.reset();
+    signalCancel(st->cancel[1 - chosen]);
     if (t0.joinable()) t0.join();
     if (t1.joinable()) t1.join();
 
@@ -342,6 +383,7 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
     struct StreamRaceState {
         std::mutex mu;
         std::condition_variable cv;
+        bool cancelled = false;
         int winner = -1;
         StreamSlot slots[2];
     };
@@ -358,9 +400,9 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
     bool specHedgeExhausted = !AdaptiveHedgeTracker::instance().hasToken(hedgeKey);
 
     // Direct calling-thread fast path when speculative concurrent hedging cannot fire:
-    // 0 child std::threads spawned and 0 15ms wait_for wakeups.
+    // 0 child std::threads spawned and 0 timer wakeups.
     if (specHedgeExhausted || initRem < hedgeDelayMs + 1500) {
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire)) {
             out.resp.error = "Cancelled";
             out.resp.statusCode = 0;
             return out;
@@ -380,7 +422,7 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
             att.resp = httpPostJsonStream(
                 p.targetUrl, p.bodyStr, p.bearerTok, std::max(1000, callTimeoutMs),
                 [&](const char* data, size_t len) -> bool {
-                    if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) return false;
+                    if (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire)) return false;
                     if (len > 0) {
                         if (!outReceivedBytes) {
                             outReceivedBytes = true;
@@ -391,7 +433,7 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
                     return true;
                 },
                 p.cancelFlag, p.extraHdrs, false);
-            if (att.resp.ok() && !(p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed))) {
+            if (att.resp.ok() && !(p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire))) {
                 if (firstByteMs < 0) {
                     firstByteMs = static_cast<int>(platform::monotonicMs() - startMs);
                 }
@@ -407,7 +449,7 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
 
         bool receivedBytes0 = false;
         HedgedStreamResult att0 = runDirectAttempt(initRem, receivedBytes0);
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire)) {
             out.resp.error = "Cancelled";
             out.resp.statusCode = 0;
             return out;
@@ -429,7 +471,7 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
         }
         bool receivedBytes1 = false;
         HedgedStreamResult att1 = runDirectAttempt(rem1, receivedBytes1);
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire)) {
             out.resp.error = "Cancelled";
             out.resp.statusCode = 0;
             return out;
@@ -443,10 +485,22 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
     auto st = std::make_shared<StreamRaceState>();
     std::thread t0, t1;
     JoinThreadsGuard joinGuard{ &t0, &t1 };
+    ScopedCancelWatch cancelWatch(p.cancelFlag, [st]() {
+        signalCancel(st->slots[0].cancel);
+        signalCancel(st->slots[1].cancel);
+        {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->cancelled = true;
+        }
+        st->cv.notify_all();
+    });
 
     auto launch = [&](int idx, bool isolated, int callTimeoutMs) {
-        st->slots[idx].started = true;
-        st->slots[idx].startMs = platform::monotonicMs();
+        {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->slots[idx].started = true;
+            st->slots[idx].startMs = platform::monotonicMs();
+        }
         std::thread& th = (idx == 0) ? t0 : t1;
         th = std::thread([st, idx, isolated, callTimeoutMs, kind, &p, &onDelta]() {
             auto& sl = st->slots[idx];
@@ -461,21 +515,25 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
             HttpResponse r = httpPostJsonStream(
                 p.targetUrl, p.bodyStr, p.bearerTok, std::max(1000, callTimeoutMs),
                 [&](const char* data, size_t len) -> bool {
-                    if (sl.cancel.load(std::memory_order_relaxed)) return false;
+                    if (sl.cancel.load(std::memory_order_acquire)) return false;
                     if (!won && len > 0) {
-                        std::lock_guard<std::mutex> lk(st->mu);
-                        if (sl.cancel.load(std::memory_order_relaxed)) return false;
-                        if (st->winner == -1) {
-                            st->winner = idx;
-                            st->slots[1 - idx].cancel.store(true, std::memory_order_release);
-                            sl.firstByteMs = static_cast<int>(platform::monotonicMs() - sl.startMs);
-                            won = true;
-                            st->cv.notify_all();
-                        } else if (st->winner != idx) {
-                            return false;
-                        } else {
-                            won = true;
+                        bool signalOther = false;
+                        {
+                            std::lock_guard<std::mutex> lk(st->mu);
+                            if (sl.cancel.load(std::memory_order_acquire)) return false;
+                            if (st->winner == -1) {
+                                st->winner = idx;
+                                sl.firstByteMs = static_cast<int>(platform::monotonicMs() - sl.startMs);
+                                won = true;
+                                signalOther = true;
+                                st->cv.notify_all();
+                            } else if (st->winner != idx) {
+                                return false;
+                            } else {
+                                won = true;
+                            }
                         }
+                        if (signalOther) signalCancel(st->slots[1 - idx].cancel);
                     }
                     if (won) extractor.feed(data, len, emitChunk);
                     return true;
@@ -483,13 +541,17 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
                 &sl.cancel, p.extraHdrs, isolated);
             if (r.ok()) {
                 if (!won) {
-                    std::lock_guard<std::mutex> lk(st->mu);
-                    if (!sl.cancel.load(std::memory_order_relaxed) && st->winner == -1) {
-                        st->winner = idx;
-                        st->slots[1 - idx].cancel.store(true, std::memory_order_release);
-                        sl.firstByteMs = static_cast<int>(platform::monotonicMs() - sl.startMs);
-                        won = true;
+                    bool signalOther = false;
+                    {
+                        std::lock_guard<std::mutex> lk(st->mu);
+                        if (!sl.cancel.load(std::memory_order_acquire) && st->winner == -1) {
+                            st->winner = idx;
+                            sl.firstByteMs = static_cast<int>(platform::monotonicMs() - sl.startMs);
+                            won = true;
+                            signalOther = true;
+                        }
                     }
+                    if (signalOther) signalCancel(st->slots[1 - idx].cancel);
                 }
                 if (won) {
                     extractor.finish(emitChunk);
@@ -509,36 +571,46 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
     };
 
     const uint64_t raceStart = platform::monotonicMs();
+    const auto raceStartTp = std::chrono::steady_clock::now();
+    const auto hedgeDeadlineTp = raceStartTp + std::chrono::milliseconds(hedgeDelayMs);
     launch(0, false, initRem);
 
     int chosen = -1;
     bool hedged = false;
     while (chosen < 0) {
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) {
-            st->slots[0].cancel.store(true, std::memory_order_release);
-            st->slots[1].cancel.store(true, std::memory_order_release);
+        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire)) {
+            signalCancel(st->slots[0].cancel);
+            signalCancel(st->slots[1].cancel);
+            cancelWatch.reset();
             out.resp.error = "Cancelled";
             out.resp.statusCode = 0;
             return out;
         }
         std::unique_lock<std::mutex> lk(st->mu);
         auto wakePred = [&]() {
-            return (st->winner >= 0 && st->slots[st->winner].done) ||
+            return st->cancelled ||
+                   (st->winner >= 0 && st->slots[st->winner].done) ||
                    (st->winner == -1 && !st->slots[1].started && st->slots[0].done) ||
                    (st->winner == -1 && st->slots[0].done && st->slots[1].started && st->slots[1].done) ||
-                   (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed));
+                   (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire));
         };
-        if (!p.cancelFlag && (specHedgeExhausted || st->slots[1].started)) {
-            st->cv.wait(lk, wakePred);
+        const bool waitingToLaunchHedge =
+            !specHedgeExhausted && !st->slots[1].started && st->winner < 0 &&
+            !st->slots[0].done && remMs() >= 1500;
+        if (waitingToLaunchHedge) {
+            st->cv.wait_until(lk, hedgeDeadlineTp, wakePred);
         } else {
-            const uint64_t now = platform::monotonicMs();
-            const uint64_t elapsedBeforeWait = (now >= raceStart) ? (now - raceStart) : 0ULL;
-            const uint64_t untilHedge = (static_cast<uint64_t>(hedgeDelayMs) > elapsedBeforeWait)
-                ? (static_cast<uint64_t>(hedgeDelayMs) - elapsedBeforeWait) : 1ULL;
-            const uint64_t waitMs = p.cancelFlag ? std::min<uint64_t>(15ULL, untilHedge) : untilHedge;
-            st->cv.wait_for(lk, std::chrono::milliseconds(waitMs), wakePred);
+            st->cv.wait(lk, wakePred);
         }
-        if (p.cancelFlag && p.cancelFlag->load(std::memory_order_relaxed)) continue;
+        if (st->cancelled || (p.cancelFlag && p.cancelFlag->load(std::memory_order_acquire))) {
+            lk.unlock();
+            signalCancel(st->slots[0].cancel);
+            signalCancel(st->slots[1].cancel);
+            cancelWatch.reset();
+            out.resp.error = "Cancelled";
+            out.resp.statusCode = 0;
+            return out;
+        }
         if (st->winner >= 0) {
             if (st->slots[st->winner].done) { chosen = st->winner; break; }
             continue;
@@ -556,6 +628,9 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
             lk.unlock();
             logInfo("AI stream transient failure (" + (sc > 0 ? ("HTTP " + std::to_string(sc)) : err) + "); retrying once...");
             if (sc > 0 && !sleepInterruptibleHedgeMs(280, p.cancelFlag)) {
+                signalCancel(st->slots[0].cancel);
+                signalCancel(st->slots[1].cancel);
+                cancelWatch.reset();
                 out.resp.error = "Cancelled";
                 out.resp.statusCode = 0;
                 return out;
@@ -573,12 +648,12 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
             break;
         }
 
-        const uint64_t elapsed = platform::monotonicMs() - raceStart;
-        if (!specHedgeExhausted && !d0 && !st->slots[1].started &&
-            elapsed >= static_cast<uint64_t>(hedgeDelayMs) && remMs() >= 1500) {
-            if (AdaptiveHedgeTracker::instance().tryConsumeToken(hedgeKey)) {
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (!specHedgeExhausted && !d0 && !st->slots[1].started && st->winner < 0 && nowTp >= hedgeDeadlineTp) {
+            const int rem = remMs();
+            if (rem >= 1500 && AdaptiveHedgeTracker::instance().tryConsumeToken(hedgeKey)) {
                 hedged = true;
-                const int rem = remMs();
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(nowTp - raceStartTp).count();
                 lk.unlock();
                 logInfo("AI stream TTFB hedge launched after " + std::to_string(elapsed) +
                         "ms (threshold=" + std::to_string(hedgeDelayMs) + "ms)");
@@ -589,7 +664,8 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
         }
     }
 
-    st->slots[1 - chosen].cancel.store(true, std::memory_order_release);
+    cancelWatch.reset();
+    signalCancel(st->slots[1 - chosen].cancel);
     if (t0.joinable()) t0.join();
     if (t1.joinable()) t1.join();
 

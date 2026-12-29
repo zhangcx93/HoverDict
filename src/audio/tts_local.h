@@ -121,6 +121,9 @@ public:
     // Returns true if a running process was terminated.
     bool unloadIfIdle(uint64_t nowMs, uint64_t idleTimeoutMs = kDefaultIdleUnloadMs);
 
+    // Lock-free idle-unload eligibility check reading atomic activity/startup state (never locks mu_).
+    bool shouldUnloadForIdle(uint64_t nowMs, uint64_t idleTimeoutMs = kDefaultIdleUnloadMs) const;
+
     bool isRunning() const;
     int activePort() const;
     uint32_t processId() const;

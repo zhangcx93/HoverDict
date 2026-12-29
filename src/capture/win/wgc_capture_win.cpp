@@ -56,18 +56,6 @@ bool isWindows11Build22000OrNewer() {
     return sWin11;
 }
 
-bool isRunningOnHiddenQaDesktop() {
-    static const bool sHiddenQa = []() {
-        HDESK hDesk = GetThreadDesktop(GetCurrentThreadId());
-        if (!hDesk) return false;
-        wchar_t name[128]{};
-        DWORD needed = 0;
-        if (!GetUserObjectInformationW(hDesk, UOI_NAME, name, sizeof(name), &needed)) return false;
-        return _wcsnicmp(name, L"HoverDict_QA_", 13) == 0;
-    }();
-    return sHiddenQa;
-}
-
 bool wrapD3dDeviceForWinrt(ID3D11Device* d3dDevice,
                            winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice& outDevice) {
     outDevice = nullptr;
@@ -102,6 +90,18 @@ struct SingleFrameWaitState {
 };
 
 } // namespace
+
+bool isRunningOnHiddenQaDesktop() {
+    static const bool sHiddenQa = []() {
+        HDESK hDesk = GetThreadDesktop(GetCurrentThreadId());
+        if (!hDesk) return false;
+        wchar_t name[128]{};
+        DWORD needed = 0;
+        if (!GetUserObjectInformationW(hDesk, UOI_NAME, name, sizeof(name), &needed)) return false;
+        return _wcsnicmp(name, L"HoverDict_QA_", 13) == 0;
+    }();
+    return sHiddenQa;
+}
 
 bool isBorderlessWgcSupportedWin11() {
     if (!isWindows11Build22000OrNewer() || isRunningOnHiddenQaDesktop()) return false;

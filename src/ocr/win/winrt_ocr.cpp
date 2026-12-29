@@ -3,9 +3,12 @@
 #include "ocr/ocr_game_preprocess.h"
 #include "ocr/ocr_internal.h"
 #include "ocr/sentence_extractor.h"
+#include "common/cancel_signal.h"
 #include "common/i18n.h"
+#include "common/latest_worker.h"
 #include "common/log.h"
 #include "common/utf8.h"
+#include "platform/win/win32_window_utils.h"
 
 #include <windows.h>
 #include <MemoryBuffer.h>
@@ -18,6 +21,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -33,15 +38,104 @@ struct WinrtOcrEngine::Impl {
     struct CachedEngine {
         std::string tag;       // Original BCP-47 tag (e.g. "en-US", "zh-Hans-CN", "tr-TR")
         std::string lowerTag;  // Lowercased tag
+        Language winrtLang{ nullptr };
         bool isCjk = false;
         bool isLatin = false;
+        bool createTried = false;
         OcrEngine engine{ nullptr };
+    };
+
+    struct PendingUiaPickup {
+        int cursorX = 0;
+        int cursorY = 0;
+        std::shared_ptr<std::atomic<bool>> localCancel = std::make_shared<std::atomic<bool>>(false);
+        std::mutex doneMu;
+        std::condition_variable doneCv;
+        bool done = false;
+        bool executed = false;
+        uintptr_t resolvedRootHwnd = 0;
+        OcrHit result;
+
+        void markDone(bool didExecute) {
+            {
+                std::lock_guard<std::mutex> lk(doneMu);
+                if (done) return;
+                executed = didExecute;
+                done = true;
+            }
+            doneCv.notify_all();
+        }
+    };
+
+    struct UiaWorkerJob {
+        std::shared_ptr<PendingUiaPickup> state;
+        WordExistsFn isKnownWord;
+        std::vector<std::string> sourceLanguages;
+
+        UiaWorkerJob() = default;
+        UiaWorkerJob(UiaWorkerJob&& o) noexcept
+            : state(std::move(o.state)),
+              isKnownWord(std::move(o.isKnownWord)),
+              sourceLanguages(std::move(o.sourceLanguages)) {}
+        UiaWorkerJob& operator=(UiaWorkerJob&& o) noexcept {
+            if (this != &o) {
+                if (state) state->markDone(false);
+                state = std::move(o.state);
+                isKnownWord = std::move(o.isKnownWord);
+                sourceLanguages = std::move(o.sourceLanguages);
+            }
+            return *this;
+        }
+        UiaWorkerJob(const UiaWorkerJob&) = delete;
+        UiaWorkerJob& operator=(const UiaWorkerJob&) = delete;
+        ~UiaWorkerJob() {
+            if (state) state->markDone(false);
+        }
     };
 
     std::mutex mu;
     std::vector<CachedEngine> engines;
     int maxImageDim = 4096;
     bool initTried = false;
+
+    std::mutex pendingUiaMu;
+    std::shared_ptr<PendingUiaPickup> pendingUia;
+    LatestSlotWorker<UiaWorkerJob> uiaWorker;
+
+    Impl() {
+        uiaWorker.start([](UiaWorkerJob& job, const std::atomic<bool>& workerStop) {
+            auto st = std::move(job.state);
+            if (!st) return;
+            if (workerStop.load(std::memory_order_acquire) ||
+                st->localCancel->load(std::memory_order_acquire)) {
+                st->markDone(false);
+                return;
+            }
+            const POINT pt{ st->cursorX, st->cursorY };
+            HWND hRoot = platform::win32::findTargetRootWindowAtPoint(pt);
+            st->resolvedRootHwnd = reinterpret_cast<uintptr_t>(hRoot);
+            if (hRoot && !st->localCancel->load(std::memory_order_acquire)) {
+                HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                const uint32_t dpi = platform::win32::queryMonitorDpi(hMon);
+                OcrPickupOptions localOpts;
+                localOpts.sourceLanguages = std::move(job.sourceLanguages);
+                localOpts.cancelFlag = st->localCancel.get();
+                st->result = tryUiaWordPickupAtPoint(
+                    st->cursorX, st->cursorY, dpi, job.isKnownWord, localOpts, st->resolvedRootHwnd);
+            }
+            st->markDone(true);
+        }, /*comMta=*/true, /*lazy=*/true, /*idleTimeoutMs=*/30000);
+    }
+
+    ~Impl() {
+        std::shared_ptr<PendingUiaPickup> pending;
+        {
+            std::lock_guard<std::mutex> lk(pendingUiaMu);
+            pending = std::move(pendingUia);
+        }
+        if (pending) signalCancel(*pending->localCancel);
+        uiaWorker.stop();
+    }
 
     static int tagScoreForSourceCode(const std::string& lowTag, const std::string& srcCode) {
         if (srcCode == "en") {
@@ -60,7 +154,9 @@ struct WinrtOcrEngine::Impl {
         return 0;
     }
 
-    bool ensureEngines() {
+    // Caches lightweight `AvailableRecognizerLanguages()` metadata once (<1ms) without instantiating
+    // every installed neural language pack upfront.
+    bool ensureCatalogLocked() {
         if (!engines.empty()) return true;
         if (initTried) return false;
         initTried = true;
@@ -71,31 +167,53 @@ struct WinrtOcrEngine::Impl {
             for (const auto& lang : avail) {
                 std::string tag = wideToUtf8(std::wstring(lang.LanguageTag().c_str()));
                 std::string low = toLowerAscii(tag);
-                OcrEngine eng = OcrEngine::TryCreateFromLanguage(lang);
-                if (eng) {
-                    if (!logList.empty()) logList += ", ";
-                    logList += tag;
-                    engines.push_back({ tag, low, isCjkLanguageCode(low), isLatinLanguageCode(low), std::move(eng) });
-                }
+                if (!logList.empty()) logList += ", ";
+                logList += tag;
+                engines.push_back({ tag, low, lang, isCjkLanguageCode(low), isLatinLanguageCode(low), false, nullptr });
             }
             if (engines.empty()) {
                 OcrEngine fb = OcrEngine::TryCreateFromUserProfileLanguages();
                 if (fb) {
-                    std::string tag = wideToUtf8(std::wstring(fb.RecognizerLanguage().LanguageTag().c_str()));
+                    Language fbLang = fb.RecognizerLanguage();
+                    std::string tag = wideToUtf8(std::wstring(fbLang.LanguageTag().c_str()));
                     std::string low = toLowerAscii(tag);
                     logList = tag;
-                    engines.push_back({ tag, low, isCjkLanguageCode(low), isLatinLanguageCode(low), std::move(fb) });
+                    engines.push_back({ tag, low, fbLang, isCjkLanguageCode(low), isLatinLanguageCode(low), true, std::move(fb) });
                 }
             }
             if (engines.empty()) {
-                logErr("WinRT OcrEngine creation failed: no supported language installed");
+                logErr("WinRT OcrEngine discovery failed: no supported language installed");
                 return false;
             }
-            logInfo("WinRT OCR packs ready: [" + logList + "]");
+            logInfo("WinRT OCR packs available: [" + logList + "]");
         } catch (const hresult_error& e) {
-            logErr("WinRT OcrEngine init exception: " + wideToUtf8(std::wstring(e.message().c_str())));
+            logErr("WinRT OcrEngine catalog exception: " + wideToUtf8(std::wstring(e.message().c_str())));
         }
         return !engines.empty();
+    }
+
+    OcrEngine getOrCreateEngine(size_t idx) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (idx >= engines.size()) return nullptr;
+        auto& ce = engines[idx];
+        if (!ce.createTried) {
+            ce.createTried = true;
+            try {
+                if (ce.winrtLang) {
+                    ce.engine = OcrEngine::TryCreateFromLanguage(ce.winrtLang);
+                }
+                if (!ce.engine) {
+                    ce.engine = OcrEngine::TryCreateFromUserProfileLanguages();
+                }
+                if (ce.engine) {
+                    logInfo("WinRT OCR engine loaded: " + ce.tag);
+                }
+            } catch (const hresult_error& e) {
+                logWarn("WinRT OcrEngine load failed (" + ce.tag + "): " +
+                        wideToUtf8(std::wstring(e.message().c_str())));
+            }
+        }
+        return ce.engine;
     }
 
     // Builds an ordered list of installed engine indices matching `opts.sourceLanguages`.
@@ -186,8 +304,8 @@ struct WinrtOcrEngine::Impl {
 
     static RectI computeOcrSubRect(const CapturedImage& img) {
         const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
-        const int halfW = static_cast<int>(std::round(840.0f * dpiScale));
-        const int halfH = static_cast<int>(std::round(240.0f * dpiScale));
+        const int halfW = static_cast<int>(std::round(540.0f * dpiScale));
+        const int halfH = static_cast<int>(std::round(160.0f * dpiScale));
         return clampAndRebalanceRect(img.cursorX - img.screenX, img.cursorY - img.screenY,
                                      halfW, halfH, { 0, 0, img.width, img.height });
     }
@@ -403,7 +521,8 @@ struct WinrtOcrEngine::Impl {
         return hasGarbledLineInRadius(lines, cursorX, cursorY, dpi, 180.0f, 36.0f);
     }
 
-    static OcrHit runEngineOnBitmap(const CachedEngine& ce,
+    static OcrHit runEngineOnBitmap(OcrEngine const& engine,
+                                    const std::string& engineTag,
                                     SoftwareBitmap const& bmp,
                                     const CapturedImage& img,
                                     const RectI& subRect,
@@ -413,15 +532,16 @@ struct WinrtOcrEngine::Impl {
                                     const OcrPickupOptions& opts,
                                     std::vector<OcrLineBox>* outLines = nullptr) {
         OcrHit hit;
+        if (!engine) return hit;
         try {
-            OcrResult res = ce.engine.RecognizeAsync(bmp).get();
+            OcrResult res = engine.RecognizeAsync(bmp).get();
             std::vector<OcrLineBox> lines = extractLines(
                 res, img.screenX + subRect.left, img.screenY + subRect.top, scaleX, scaleY);
             mergeTightSplitAsciiWords(lines, isKnownWord);
             hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
             if (outLines) *outLines = std::move(lines);
         } catch (const hresult_error& e) {
-            logWarn("WinRT OCR pass exception (" + ce.tag + "): " + wideToUtf8(std::wstring(e.message().c_str())));
+            logWarn("WinRT OCR pass exception (" + engineTag + "): " + wideToUtf8(std::wstring(e.message().c_str())));
         }
         return hit;
     }
@@ -467,16 +587,16 @@ struct WinrtOcrEngine::Impl {
         return hasLower;
     }
 
-    static OcrHit runPass(const std::vector<CachedEngine>& engList,
-                          int maxDim,
-                          const CapturedImage& img,
-                          const RectI& subRect,
-                          int scaleFactor,
-                          bool invertContrast,
-                          const WordExistsFn& isKnownWord,
-                          const OcrPickupOptions& opts,
-                          const std::vector<size_t>& order,
-                          PassDiagnostics* outDiag = nullptr) {
+    OcrHit runPass(const std::vector<CachedEngine>& engList,
+                   int maxDim,
+                   const CapturedImage& img,
+                   const RectI& subRect,
+                   int scaleFactor,
+                   bool invertContrast,
+                   const WordExistsFn& isKnownWord,
+                   const OcrPickupOptions& opts,
+                   const std::vector<size_t>& order,
+                   PassDiagnostics* outDiag = nullptr) {
         OcrHit hit;
         PassDiagnostics diag;
         if (order.empty()) {
@@ -488,9 +608,19 @@ struct WinrtOcrEngine::Impl {
             SoftwareBitmap bmp = buildSoftwareBitmap(img, subRect, scaleFactor, invertContrast, maxDim, sx, sy);
             ScopeClose<SoftwareBitmap> bmpGuard{ bmp };
 
+            size_t startPos = 0;
+            OcrEngine primaryEng{ nullptr };
+            while (startPos < order.size() && !(primaryEng = getOrCreateEngine(order[startPos]))) {
+                ++startPos;
+            }
+            if (!primaryEng) {
+                if (outDiag) *outDiag = diag;
+                return hit;
+            }
+
             std::vector<OcrLineBox> primaryLines;
-            size_t activeEngIdx = order[0];
-            hit = runEngineOnBitmap(engList[activeEngIdx], bmp, img, subRect, sx, sy, isKnownWord, opts, &primaryLines);
+            size_t activeEngIdx = order[startPos];
+            hit = runEngineOnBitmap(primaryEng, engList[activeEngIdx].tag, bmp, img, subRect, sx, sy, isKnownWord, opts, &primaryLines);
             if (!primaryLines.empty()) diag.sawAnyLines = true;
             const bool primarySawGarbled = hasGarbledLineNearCursor(primaryLines, img.cursorX, img.cursorY, img.dpi);
             bool activeSawGarbled = primarySawGarbled;
@@ -498,7 +628,7 @@ struct WinrtOcrEngine::Impl {
             if (hasGarbledLineAtCursorRow(primaryLines, img.cursorX, img.cursorY, img.dpi)) diag.sawGarbledAtCursorRow = true;
             if (hasWordBoxAtCursor(primaryLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
 
-            for (size_t k = 1; k < order.size(); ++k) {
+            for (size_t k = startPos + 1; k < order.size(); ++k) {
                 if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) break;
                 bool needNext = !hit.found;
                 if (!needNext) {
@@ -540,8 +670,11 @@ struct WinrtOcrEngine::Impl {
                 }
                 if (!needNext) break;
 
+                OcrEngine nextEngine = getOrCreateEngine(order[k]);
+                if (!nextEngine) continue;
+
                 std::vector<OcrLineBox> nextLines;
-                OcrHit nextHit = runEngineOnBitmap(engList[order[k]], bmp, img, subRect, sx, sy, isKnownWord, opts, &nextLines);
+                OcrHit nextHit = runEngineOnBitmap(nextEngine, engList[order[k]].tag, bmp, img, subRect, sx, sy, isKnownWord, opts, &nextLines);
                 if (!nextLines.empty()) diag.sawAnyLines = true;
                 const bool nextSawGarbled = hasGarbledLineNearCursor(nextLines, img.cursorX, img.cursorY, img.dpi);
                 if (nextSawGarbled) diag.sawGarbledNearCursor = true;
@@ -549,7 +682,7 @@ struct WinrtOcrEngine::Impl {
                 if (hasWordBoxAtCursor(nextLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
 
                 if (!hit.found && nextHit.found &&
-                    engList[order[0]].isLatin && engList[order[k]].isCjk &&
+                    engList[order[startPos]].isLatin && engList[order[k]].isCjk &&
                     primarySawGarbled &&
                     !isCleanLatinWordFromCjkRescue(nextHit.word, isKnownWord)) {
                     nextHit = OcrHit{};
@@ -617,38 +750,120 @@ struct WinrtOcrEngine::Impl {
 WinrtOcrEngine::WinrtOcrEngine() : impl_(new Impl()) {}
 WinrtOcrEngine::~WinrtOcrEngine() { delete impl_; }
 
+void WinrtOcrEngine::beginDirectPickupAtCursor(int cursorX, int cursorY,
+                                               const WordExistsFn& isKnownWord,
+                                               const OcrPickupOptions& opts) {
+    if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) {
+        std::shared_ptr<Impl::PendingUiaPickup> prev;
+        {
+            std::lock_guard<std::mutex> lk(impl_->pendingUiaMu);
+            prev = std::move(impl_->pendingUia);
+        }
+        if (prev) signalCancel(*prev->localCancel);
+        return;
+    }
+
+    auto st = std::make_shared<Impl::PendingUiaPickup>();
+    st->cursorX = cursorX;
+    st->cursorY = cursorY;
+    std::shared_ptr<Impl::PendingUiaPickup> prev;
+    {
+        std::lock_guard<std::mutex> lk(impl_->pendingUiaMu);
+        prev = std::move(impl_->pendingUia);
+        impl_->pendingUia = st;
+    }
+    if (prev) signalCancel(*prev->localCancel);
+
+    Impl::UiaWorkerJob job;
+    job.state = std::move(st);
+    job.isKnownWord = isKnownWord;
+    job.sourceLanguages = opts.sourceLanguages;
+    impl_->uiaWorker.submit(std::move(job));
+}
+
 OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
                                          const WordExistsFn& isKnownWord,
                                          const OcrPickupOptions& opts) {
     auto t0 = std::chrono::steady_clock::now();
     OcrHit hit;
-    if (!img.valid()) return hit;
+    std::shared_ptr<Impl::PendingUiaPickup> prefetchedUia;
+    {
+        std::lock_guard<std::mutex> lk(impl_->pendingUiaMu);
+        prefetchedUia = std::move(impl_->pendingUia);
+    }
+    if (!img.valid()) {
+        if (prefetchedUia) signalCancel(*prefetchedUia->localCancel);
+        return hit;
+    }
 
-    // Tier-0: Zero-mistake Windows UI Automation / Win32 Edit selectable-text pickup (<2-15ms).
+    // Tier-0: Zero-mistake Windows UI Automation / Win32 Edit selectable-text pickup (<2-15ms),
+    // overlapped concurrently with ScreenCapture when `beginDirectPickupAtCursor` was invoked.
     if (img.targetRootHwnd != 0) {
-        OcrHit uiaHit = tryUiaWordPickupAtPoint(
-            img.cursorX, img.cursorY, img.dpi, isKnownWord, opts, img.targetRootHwnd);
+        OcrHit uiaHit;
+        bool usedPrefetch = false;
+        if (prefetchedUia &&
+            prefetchedUia->cursorX == img.cursorX &&
+            prefetchedUia->cursorY == img.cursorY) {
+            ScopedCancelWatch cancelWatch(opts.cancelFlag, [&prefetchedUia]() {
+                prefetchedUia->localCancel->store(true, std::memory_order_release);
+                prefetchedUia->doneCv.notify_all();
+            });
+            {
+                std::unique_lock<std::mutex> dlk(prefetchedUia->doneMu);
+                prefetchedUia->doneCv.wait(dlk, [&]() {
+                    return prefetchedUia->done ||
+                           (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire));
+                });
+            }
+            if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) {
+                signalCancel(*prefetchedUia->localCancel);
+                return hit;
+            }
+            if (prefetchedUia->done &&
+                prefetchedUia->executed &&
+                !prefetchedUia->localCancel->load(std::memory_order_acquire) &&
+                prefetchedUia->resolvedRootHwnd == img.targetRootHwnd) {
+                uiaHit = std::move(prefetchedUia->result);
+                usedPrefetch = true;
+            }
+        } else if (prefetchedUia) {
+            signalCancel(*prefetchedUia->localCancel);
+        }
+
+        if (!usedPrefetch && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+            uiaHit = tryUiaWordPickupAtPoint(
+                img.cursorX, img.cursorY, img.dpi, isKnownWord, opts, img.targetRootHwnd);
+        }
         if (uiaHit.found) {
+            uiaHit.wordRect = ocr_detail::tightenWordRectToInk(
+                img, uiaHit.wordRect, img.cursorX, img.cursorY);
             uiaHit.elapsedMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
             return uiaHit;
         }
+    } else if (prefetchedUia) {
+        signalCancel(*prefetchedUia->localCancel);
+    }
+
+    if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return hit;
+    if (!ocr_detail::hasPlausibleGlyphContrastNearCursor(img)) {
+        return hit;
     }
 
     std::vector<Impl::CachedEngine> engSnap;
     int maxDim = 4096;
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
-        if (!impl_->ensureEngines()) return hit;
+        if (!impl_->ensureCatalogLocked()) return hit;
         engSnap = impl_->engines;
         maxDim = impl_->maxImageDim;
     }
 
     std::vector<size_t> order = Impl::selectEngineOrderFor(engSnap, opts);
     const RectI subRect = Impl::computeOcrSubRect(img);
-    const int scale = (img.dpi <= 120 && subRect.width() <= 1920 && subRect.height() <= 900) ? 2 : 1;
+    const int scale = (img.dpi < 120 && subRect.width() <= 1920 && subRect.height() <= 900) ? 2 : 1;
     Impl::PassDiagnostics pass1Diag;
-    hit = Impl::runPass(engSnap, maxDim, img, subRect, scale, false, isKnownWord, opts, order, &pass1Diag);
+    hit = impl_->runPass(engSnap, maxDim, img, subRect, scale, false, isKnownWord, opts, order, &pass1Diag);
 
     // On HiDPI screens (scale == 1, including 120 DPI / 125% and 144 DPI / 150% 4K), small fonts
     // (<=18 DIPs) can suffer interior-stroke collapse on CJK glyphs (e.g. 闻->闫) or miss entirely at 1x.
@@ -669,7 +884,7 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
                 static_cast<int>(std::round(96.0f * dpiScale)),
                 { 0, 0, img.width, img.height });
             if (focusRect.width() <= 1920 && focusRect.height() <= 600) {
-                OcrHit hiHit = Impl::runPass(engSnap, maxDim, img, focusRect, 2, false, isKnownWord, opts, order);
+                OcrHit hiHit = impl_->runPass(engSnap, maxDim, img, focusRect, 2, false, isKnownWord, opts, order);
                 if (hiHit.found) {
                     if (!hit.found) {
                         hit = std::move(hiHit);
@@ -690,7 +905,7 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
         CapturedImage outlinedStrip;
         if (tryBuildOutlinedSubtitleStrip(img, outlinedStrip)) {
             const RectI stripLocal{ 0, 0, outlinedStrip.width, outlinedStrip.height };
-            OcrHit outHit = Impl::runPass(engSnap, maxDim, outlinedStrip, stripLocal, 2, false, isKnownWord, opts, order);
+            OcrHit outHit = impl_->runPass(engSnap, maxDim, outlinedStrip, stripLocal, 2, false, isKnownWord, opts, order);
             if (outHit.found) {
                 hit = std::move(outHit);
             }
@@ -703,7 +918,7 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
             ((pass1Diag.sawBoxAtCursor || pass1Diag.sawGarbledNearCursor) && localStats.contrast >= 110) ||
             (pass1Diag.sawAnyLines && localStats.contrast >= 140);
         if (localStats.avgLum < 145.0 && !rejectedHighContrastScript) {
-            OcrHit retry = Impl::runPass(engSnap, maxDim, img, subRect, scale, true, isKnownWord, opts, order);
+            OcrHit retry = impl_->runPass(engSnap, maxDim, img, subRect, scale, true, isKnownWord, opts, order);
             if (retry.found) {
                 hit = std::move(retry);
             }
@@ -724,7 +939,7 @@ std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
     int maxDim = 4096;
     {
         std::lock_guard<std::mutex> lock(impl_->mu);
-        if (!impl_->ensureEngines()) return {};
+        if (!impl_->ensureCatalogLocked()) return {};
         engSnap = impl_->engines;
         maxDim = impl_->maxImageDim;
     }
@@ -733,7 +948,7 @@ std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
     if (order.empty()) return {};
 
     const RectI fullRect{ 0, 0, img.width, img.height };
-    const int scale = (img.dpi <= 120 && img.width <= 1600 && img.height <= 1200) ? 2 : 1;
+    const int scale = (img.dpi < 120 && img.width <= 1600 && img.height <= 1200) ? 2 : 1;
 
     auto runRegionPass = [&](bool invertContrast) -> std::string {
         std::string best;
@@ -743,7 +958,9 @@ std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
             Impl::ScopeClose<SoftwareBitmap> bmpGuard{ bmp };
             for (size_t idx : order) {
                 if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) break;
-                OcrResult res = engSnap[idx].engine.RecognizeAsync(bmp).get();
+                OcrEngine engine = impl_->getOrCreateEngine(idx);
+                if (!engine) continue;
+                OcrResult res = engine.RecognizeAsync(bmp).get();
                 auto lines = Impl::extractLines(res, img.screenX, img.screenY, sx, sy);
                 std::string text = ocr_detail::joinOcrLinesToParagraphs(std::move(lines));
                 if (text.empty()) continue;

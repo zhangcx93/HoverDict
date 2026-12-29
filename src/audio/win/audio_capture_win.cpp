@@ -1,4 +1,5 @@
 #include "audio/audio_capture.h"
+#include "audio/win/audio_meter_wake_win.h"
 #include "common/log.h"
 
 #include <windows.h>
@@ -54,6 +55,37 @@ namespace {
 #endif
 
 constexpr size_t kMaxSilenceChunkSamples = (kCaptionSampleRate * 80) / 1000; // 1280 samples (80 ms)
+constexpr uint64_t kSilenceTailFlushHorizonMs = 4000ULL;
+
+bool hasAudiblePcm16Samples(const std::vector<int16_t>& buf) {
+    for (int16_t s : buf) {
+        if (s <= -12 || s >= 12) return true;
+    }
+    return false;
+}
+
+struct ScopedMmcssAudioThread {
+    HMODULE mod = nullptr;
+    HANDLE task = nullptr;
+    using SetFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+    using RevertFn = BOOL(WINAPI*)(HANDLE);
+    RevertFn revertFn = nullptr;
+
+    ScopedMmcssAudioThread() {
+        mod = LoadLibraryW(L"avrt.dll");
+        if (!mod) return;
+        auto setFn = reinterpret_cast<SetFn>(GetProcAddress(mod, "AvSetMmThreadCharacteristicsW"));
+        revertFn = reinterpret_cast<RevertFn>(GetProcAddress(mod, "AvRevertMmThreadCharacteristics"));
+        if (setFn && revertFn) {
+            DWORD taskIdx = 0;
+            task = setFn(L"Audio", &taskIdx);
+        }
+    }
+    ~ScopedMmcssAudioThread() {
+        if (task && revertFn) revertFn(task);
+        if (mod) FreeLibrary(mod);
+    }
+};
 
 std::wstring queryDefaultEndpointId(IMMDeviceEnumerator* enumr, bool isLoopback) {
     if (!enumr) return {};
@@ -194,15 +226,31 @@ struct WasapiEndpointStream {
     ComPtr<IMMDevice> device;
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
+    HANDLE event = nullptr;
     uint32_t sampleRate = kCaptionSampleRate;
     uint32_t channels = 1;
     uint32_t blockAlign = 2;
     bool isFloat = false;
     bool isDirect16kMono = false;
     bool isProcessLoopback = false;
+    bool eventDriven = false;
     bool active = false;
     std::wstring deviceId;
     StreamingResampler16k resampler;
+
+    ~WasapiEndpointStream() {
+        close();
+        if (event) {
+            CloseHandle(event);
+            event = nullptr;
+        }
+    }
+
+    HANDLE ensureEvent() {
+        if (!event) event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        else ResetEvent(event);
+        return event;
+    }
 
     void close() {
         if (client && active) client->Stop();
@@ -211,19 +259,13 @@ struct WasapiEndpointStream {
         device.Reset();
         deviceId.clear();
         resampler.reset();
+        if (event) ResetEvent(event);
         isProcessLoopback = false;
+        eventDriven = false;
         active = false;
     }
 
-    // Windows 10 Build 20348+ / Windows 11 pre-master-volume Process Loopback:
-    // taps all other applications' raw audio BEFORE Windows master volume, endpoint mute, and OEM APOs
-    // (critical on HDMI/DP monitors & USB DACs without hardware volume where software master volume
-    // otherwise attenuates standard endpoint loopback by -20..-40 dB), while automatically excluding
-    // HoverDict's own process tree (zero TTS feedback loop).
-    bool openProcessLoopback(IMMDeviceEnumerator* enumr) {
-        const std::wstring defId = queryDefaultEndpointId(enumr, /*isLoopback=*/true);
-        if (defId.empty()) return false;
-
+    static bool activateProcessLoopbackClient(ComPtr<IAudioClient>& outClient) {
         AUDIOCLIENT_ACTIVATION_PARAMS ap{};
         ap.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
         ap.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
@@ -237,12 +279,23 @@ struct WasapiEndpointStream {
         ComPtr<ProcessLoopbackActivationHandler> handler;
         handler.Attach(new ProcessLoopbackActivationHandler());
         ComPtr<IActivateAudioInterfaceAsyncOperation> op;
-        HRESULT hr = ActivateAudioInterfaceAsync(
+        const HRESULT hr = ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &actPv, handler.Get(), &op);
         if (FAILED(hr)) return false;
+        return handler->wait(2000, outClient) && static_cast<bool>(outClient);
+    }
+
+    // Windows 10 Build 20348+ / Windows 11 pre-master-volume Process Loopback:
+    // taps all other applications' raw audio BEFORE Windows master volume, endpoint mute, and OEM APOs
+    // (critical on HDMI/DP monitors & USB DACs without hardware volume where software master volume
+    // otherwise attenuates standard endpoint loopback by -20..-40 dB), while automatically excluding
+    // HoverDict's own process tree (zero TTS feedback loop).
+    bool openProcessLoopback(IMMDeviceEnumerator* enumr) {
+        const std::wstring defId = queryDefaultEndpointId(enumr, /*isLoopback=*/true);
+        if (defId.empty()) return false;
 
         ComPtr<IAudioClient> plClient;
-        if (!handler->wait(2000, plClient) || !plClient) return false;
+        if (!activateProcessLoopbackClient(plClient)) return false;
 
         WAVEFORMATEX wf{};
         wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
@@ -252,8 +305,25 @@ struct WasapiEndpointStream {
         wf.nBlockAlign = 8;
         wf.nAvgBytesPerSec = 48000u * 8u;
         const REFERENCE_TIME bufDur = 2000000; // 200 ms buffer
-        hr = plClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, bufDur, 0, &wf, nullptr);
-        if (FAILED(hr)) return false;
+
+        bool useEventCb = false;
+        HANDLE ev = ensureEvent();
+        HRESULT hr = E_FAIL;
+        if (ev) {
+            hr = plClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                      AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                      bufDur, 0, &wf, nullptr);
+            if (SUCCEEDED(hr) && SUCCEEDED(plClient->SetEventHandle(ev))) {
+                useEventCb = true;
+            } else {
+                plClient.Reset();
+                if (!activateProcessLoopbackClient(plClient)) return false;
+            }
+        }
+        if (!useEventCb) {
+            hr = plClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, bufDur, 0, &wf, nullptr);
+            if (FAILED(hr)) return false;
+        }
 
         ComPtr<IAudioCaptureClient> plCap;
         if (FAILED(plClient->GetService(__uuidof(IAudioCaptureClient),
@@ -271,6 +341,7 @@ struct WasapiEndpointStream {
         isFloat = true;
         isDirect16kMono = false;
         isProcessLoopback = true;
+        eventDriven = useEventCb;
         active = true;
         return true;
     }
@@ -298,15 +369,42 @@ struct WasapiEndpointStream {
             CoTaskMemFree(rawId);
         }
 
-        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                              reinterpret_cast<void**>(client.GetAddressOf()));
-        if (FAILED(hr) || !client) {
+        auto activateEndpointClient = [&]() -> bool {
+            client.Reset();
+            return SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                              reinterpret_cast<void**>(client.GetAddressOf()))) &&
+                   static_cast<bool>(client);
+        };
+        if (!activateEndpointClient()) {
             outErr = "Failed to activate WASAPI audio client";
             return false;
         }
 
         const DWORD baseFlags = isLoopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
         const REFERENCE_TIME bufDur = 2000000; // 200 ms buffer (prevents ring-buffer underruns)
+        HANDLE ev = ensureEvent();
+        bool useEventCb = false;
+
+        auto tryInitWithOptionalEvent = [&](DWORD flags, const WAVEFORMATEX* fmt) -> bool {
+            if (ev) {
+                if (!client && !activateEndpointClient()) return false;
+                if (SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                                 flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                 bufDur, 0, fmt, nullptr)) &&
+                    SUCCEEDED(client->SetEventHandle(ev))) {
+                    useEventCb = true;
+                    return true;
+                }
+                client.Reset();
+            }
+            if (!client && !activateEndpointClient()) return false;
+            if (SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, bufDur, 0, fmt, nullptr))) {
+                useEventCb = false;
+                return true;
+            }
+            client.Reset();
+            return false;
+        };
 
         // Always open the endpoint's native mix format first (OBS/Chromium best practice: avoids Windows
         // APO / AUTOCONVERTPCM loopback channel-dropping & pitch/rate bugs on 48kHz/5.1/7.1 endpoints).
@@ -316,28 +414,19 @@ struct WasapiEndpointStream {
         if (SUCCEEDED(mixHr) && mixFmt) {
             const bool flt = isWaveFormatFloat(mixFmt);
             const bool i16 = isWaveFormatInt16(mixFmt);
-            if (flt || i16) {
-                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags, bufDur, 0, mixFmt, nullptr);
-                if (SUCCEEDED(hr)) {
-                    sampleRate = mixFmt->nSamplesPerSec;
-                    channels = mixFmt->nChannels;
-                    blockAlign = mixFmt->nBlockAlign;
-                    isFloat = flt;
-                    isDirect16kMono = (i16 && sampleRate == kCaptionSampleRate && channels == 1);
-                    initializedNative = true;
-                }
+            if ((flt || i16) && tryInitWithOptionalEvent(baseFlags, mixFmt)) {
+                sampleRate = mixFmt->nSamplesPerSec;
+                channels = mixFmt->nChannels;
+                blockAlign = mixFmt->nBlockAlign;
+                isFloat = flt;
+                isDirect16kMono = (i16 && sampleRate == kCaptionSampleRate && channels == 1);
+                initializedNative = true;
             }
             CoTaskMemFree(mixFmt);
         }
 
         if (!initializedNative) {
             // Fallback for exotic integer-24-only capture drivers: request Windows SRC conversion
-            client.Reset();
-            if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                        reinterpret_cast<void**>(client.GetAddressOf()))) || !client) {
-                outErr = "Failed to re-activate WASAPI audio client";
-                return false;
-            }
             WAVEFORMATEX want{};
             want.wFormatTag = WAVE_FORMAT_PCM;
             want.nChannels = 1;
@@ -345,10 +434,9 @@ struct WasapiEndpointStream {
             want.wBitsPerSample = 16;
             want.nBlockAlign = 2;
             want.nAvgBytesPerSec = kCaptionSampleRate * 2u;
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                    baseFlags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                                    bufDur, 0, &want, nullptr);
-            if (FAILED(hr)) {
+            if (!tryInitWithOptionalEvent(
+                    baseFlags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    &want)) {
                 outErr = "Audio device format unsupported by WASAPI shared mode";
                 return false;
             }
@@ -368,6 +456,7 @@ struct WasapiEndpointStream {
             outErr = "Failed to start WASAPI audio stream";
             return false;
         }
+        eventDriven = useEventCb;
         active = true;
         return true;
     }
@@ -455,7 +544,8 @@ struct AudioCaptureEngine::Impl {
         if (!pcm || count == 0) return;
         const float prev = meterLevel.load(std::memory_order_relaxed);
         const float smoothed = smoothPcm16MeterLevel(prev, pcm, count);
-        meterLevel.store(smoothed, std::memory_order_release);
+        meterLevel.store(smoothed, std::memory_order_seq_cst);
+        notifyWin32CaptionMeterAudible(smoothed);
 
         SamplesCallback cb;
         {
@@ -466,6 +556,7 @@ struct AudioCaptureEngine::Impl {
     }
 
     void workerMain() {
+        ScopedMmcssAudioThread mmcssGuard;
         const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool shouldUninit = SUCCEEDED(coHr);
 
@@ -490,6 +581,7 @@ struct AudioCaptureEngine::Impl {
         uint64_t appliedGen = 0;
         uint8_t appliedSrc = 255;
         uint64_t nextRetryTick = 0;
+        uint64_t lastAudibleTick = 0;
 
         std::vector<int16_t> sysBuf, micBuf, mixBuf;
         const std::vector<int16_t> silenceBlock(kMaxSilenceChunkSamples, 0);
@@ -503,8 +595,9 @@ struct AudioCaptureEngine::Impl {
                     silencePacer.reset(0);
                     appliedGen = 0;
                 }
-                meterLevel.store(0.0f, std::memory_order_release);
-                WaitForSingleObject(wakeEvent, 60);
+                lastAudibleTick = 0;
+                meterLevel.store(0.0f, std::memory_order_seq_cst);
+                WaitForSingleObject(wakeEvent, INFINITE);
                 continue;
             }
 
@@ -552,7 +645,9 @@ struct AudioCaptureEngine::Impl {
                         logInfo(std::string("AudioCapture active: source=") + audioCaptureSourceToString(srcEnum) +
                                 " sys=" + std::to_string(sysStream.sampleRate) + "Hz/" + std::to_string(sysStream.channels) + "ch" +
                                 (sysStream.active ? (sysStream.isProcessLoopback ? " [pre-volume]" : " [endpoint]") : "") +
-                                (needMic ? (" mic=" + std::to_string(micStream.sampleRate) + "Hz/" + std::to_string(micStream.channels) + "ch") : ""));
+                                (sysStream.active && sysStream.eventDriven ? " [event]" : "") +
+                                (needMic ? (" mic=" + std::to_string(micStream.sampleRate) + "Hz/" + std::to_string(micStream.channels) + "ch" +
+                                            (micStream.active && micStream.eventDriven ? " [event]" : "")) : ""));
                     } else {
                         nextRetryTick = nowTick + 1200ULL;
                         emitError(!errSys.empty() ? errSys : errMic);
@@ -571,6 +666,12 @@ struct AudioCaptureEngine::Impl {
             }
 
             const uint64_t postDrainTick = GetTickCount64();
+            if (hasAudiblePcm16Samples(sysBuf) || hasAudiblePcm16Samples(micBuf)) {
+                lastAudibleTick = postDrainTick;
+            }
+            const bool withinSilenceFlushTail =
+                (lastAudibleTick != 0 && postDrainTick <= lastAudibleTick + kSilenceTailFlushHorizonMs);
+
             if (sysStream.active && micStream.active) {
                 if (!sysBuf.empty()) mixer.pushSystem(sysBuf.data(), sysBuf.size(), postDrainTick);
                 if (!micBuf.empty()) mixer.pushMic(micBuf.data(), micBuf.size(), postDrainTick);
@@ -578,8 +679,13 @@ struct AudioCaptureEngine::Impl {
                 if (!mixBuf.empty()) {
                     emitSamples(mixBuf.data(), mixBuf.size());
                     silencePacer.onRealSamples(postDrainTick, mixBuf.size());
-                } else if (size_t silN = silencePacer.pollSilenceSamples(postDrainTick); silN > 0) {
-                    emitSamples(silenceBlock.data(), std::min(silN, silenceBlock.size()));
+                } else if (withinSilenceFlushTail) {
+                    if (size_t silN = silencePacer.pollSilenceSamples(postDrainTick); silN > 0) {
+                        emitSamples(silenceBlock.data(), std::min(silN, silenceBlock.size()));
+                    }
+                } else {
+                    silencePacer.reset(0);
+                    meterLevel.store(0.0f, std::memory_order_seq_cst);
                 }
             } else if (!sysBuf.empty()) {
                 emitSamples(sysBuf.data(), sysBuf.size());
@@ -588,14 +694,53 @@ struct AudioCaptureEngine::Impl {
                 emitSamples(micBuf.data(), micBuf.size());
                 silencePacer.onRealSamples(postDrainTick, micBuf.size());
             } else if (sysStream.active || micStream.active) {
-                if (size_t silN = silencePacer.pollSilenceSamples(postDrainTick); silN > 0) {
-                    // WASAPI Loopback stops delivering packets when system audio output is paused/idle.
-                    // Pumping exact 1.0x wall-clock zero-PCM lets VAD & Realtime server-VAD flush without delay.
-                    emitSamples(silenceBlock.data(), std::min(silN, silenceBlock.size()));
+                if (withinSilenceFlushTail) {
+                    if (size_t silN = silencePacer.pollSilenceSamples(postDrainTick); silN > 0) {
+                        // WASAPI Loopback stops delivering packets when system audio output is paused/idle.
+                        // Pumping exact 1.0x wall-clock zero-PCM for 4.0s flushes VAD & Realtime turns cleanly,
+                        // then drops to INFINITE (0.0 Hz) kernel event wait until the first new audio sample.
+                        emitSamples(silenceBlock.data(), std::min(silN, silenceBlock.size()));
+                    }
+                } else {
+                    silencePacer.reset(0);
+                    meterLevel.store(0.0f, std::memory_order_seq_cst);
                 }
             }
 
-            WaitForSingleObject(wakeEvent, 16);
+            if (rebindGen.load(std::memory_order_acquire) != appliedGen && nextRetryTick == 0) {
+                continue;
+            }
+
+            HANDLE waitHandles[3] = { wakeEvent, nullptr, nullptr };
+            DWORD handleCount = 1;
+            if (sysStream.active && sysStream.eventDriven && sysStream.event) {
+                waitHandles[handleCount++] = sysStream.event;
+            }
+            if (micStream.active && micStream.eventDriven && micStream.event) {
+                waitHandles[handleCount++] = micStream.event;
+            }
+
+            const bool anyNonEventFallback =
+                (sysStream.active && !sysStream.eventDriven) || (micStream.active && !micStream.eventDriven);
+            const bool mixerPending =
+                (sysStream.active && micStream.active) && (!mixer.sysFifo.empty() || !mixer.micFifo.empty());
+            const uint64_t waitNowTick = GetTickCount64();
+            DWORD waitMs = INFINITE;
+            if (anyNonEventFallback) {
+                waitMs = 16;
+            } else if (mixerPending) {
+                waitMs = 16;
+            } else if (lastAudibleTick != 0 && waitNowTick <= lastAudibleTick + kSilenceTailFlushHorizonMs) {
+                waitMs = 50;
+            }
+            if (nextRetryTick != 0) {
+                const DWORD retryWait = (waitNowTick < nextRetryTick)
+                    ? static_cast<DWORD>(std::min<uint64_t>(nextRetryTick - waitNowTick, 1500ULL))
+                    : 0u;
+                if (waitMs == INFINITE || retryWait < waitMs) waitMs = retryWait;
+            }
+
+            WaitForMultipleObjects(handleCount, waitHandles, FALSE, waitMs);
         }
 
         sysStream.close();

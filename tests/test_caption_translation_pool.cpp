@@ -920,3 +920,73 @@ void testCaptionWorkerLifecycleAndZeroIdleThreads() {
         orchSrv.stop();
     }
 }
+
+void testEventDrivenPrimitivesAndScaleDown() {
+    // 1) CaptionTranslationPool scales 5 -> 1 even while steady 1-clause completions keep calling releaseAndEmit
+    {
+        RequestGate burstGate;
+        TestHttpMockServer srv;
+        EXPECT_TRUE(srv.start([&](const RecordedHttpRequest& req) -> MockHttpReply {
+            if (req.body.find("BURST_HOLD_") != std::string::npos) burstGate.enter();
+            return makeOaiSseReply({ "\xE5\xB7\xB2\xE7\xBF\xBB\xE8\xAF\x91" });
+        }));
+        CaptionTranslationPool pool;
+        pool.setForceCloudConcurrencyForTests(true);
+        pool.setIdleTimeoutMsForTests(80);
+        std::mutex mu; std::condition_variable cv; int finished = 0;
+        CaptionTranslateCallbacks cbs;
+        cbs.onFinished = [&](uint64_t, uint64_t, bool, const std::string&, bool, const std::string&) {
+            std::lock_guard<std::mutex> lk(mu); ++finished; cv.notify_all();
+        };
+        pool.configure(AppConfig{}, std::move(cbs));
+        pool.resetSession(1);
+        CaptionTranslateTarget tgt;
+        tgt.endpoint = srv.baseUrl() + "/v1/chat/completions";
+        tgt.model = "cloud-fast"; tgt.targetLanguage = "Simplified Chinese";
+        for (uint64_t s = 1; s <= 5; ++s) {
+            pool.submit(makeJob(s, 1, "BURST_HOLD_" + std::to_string(s) + " clause.", true, tgt));
+        }
+        EXPECT_TRUE(burstGate.waitEntered(5));
+        EXPECT_EQ(pool.liveWorkerCount(), static_cast<size_t>(5));
+        burstGate.release();
+        { std::unique_lock<std::mutex> lk(mu); EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(3), [&]() { return finished >= 5; })); }
+
+        uint64_t nextSeg = 10; bool scaledDown = false;
+        const uint64_t deadline = platform::monotonicMs() + 2500ULL;
+        while (platform::monotonicMs() < deadline) {
+            const int prev = finished;
+            pool.submit(makeJob(nextSeg++, 1, "Steady single sentence traffic.", true, tgt));
+            { std::unique_lock<std::mutex> lk(mu); cv.wait_for(lk, std::chrono::milliseconds(500), [&]() { return finished > prev; }); }
+            if (pool.liveWorkerCount() <= 1u) { scaledDown = true; break; }
+            platform::sleepMs(20);
+        }
+        EXPECT_TRUE(scaledDown);
+        pool.stopSession(2); pool.reapRetiredThreads(); srv.stop();
+    }
+
+    // 2) CaptionFallbackPipeline::setLocalOnly(true) never strands a queued chunk when Slot 0 retired first
+    {
+        RequestGate slot0Gate, slot1Gate; std::atomic<int> reqIdx{ 0 };
+        FallbackPipeHarness fb;
+        EXPECT_TRUE(fb.start([&](const RecordedHttpRequest&) -> MockHttpReply {
+            const int n = ++reqIdx;
+            if (n == 1) slot0Gate.enter();
+            if (n == 2) slot1Gate.enter();
+            return makeOaiSseReply({ "O: Fallback chunk survived localOnly toggle.\nT: [SAME]" });
+        }, CaptionDisplayMode::OriginalOnly));
+        fb.pipe.setIdleTimeoutMsForTests(60);
+        fb.pushChunk(800, false, true); EXPECT_TRUE(slot0Gate.waitEntered(1));
+        fb.pushChunk(800, false, true); EXPECT_TRUE(slot1Gate.waitEntered(1));
+        EXPECT_EQ(fb.pipe.liveWorkerCount(), static_cast<size_t>(2));
+        slot0Gate.release(); EXPECT_TRUE(fb.waitDone(1));
+        const uint64_t waitRetire = platform::monotonicMs() + 1500ULL;
+        while (platform::monotonicMs() < waitRetire && fb.pipe.liveWorkerCount() > 1u) platform::sleepMs(10);
+        EXPECT_EQ(fb.pipe.liveWorkerCount(), static_cast<size_t>(1));
+        fb.pipe.setIdleTimeoutMsForTests(5000);
+        slot1Gate.release(); EXPECT_TRUE(fb.waitDone(2));
+        fb.pushChunk(800, false, true);
+        fb.pipe.setLocalOnly(true);
+        EXPECT_TRUE(fb.waitDone(3));
+        fb.shutdown();
+    }
+}

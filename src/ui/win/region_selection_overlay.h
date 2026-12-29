@@ -54,9 +54,11 @@ private:
 
     void renderBoxNow(bool isRetry = false);
     void showHintPill(UiLang uiLang, bool dark);
+    bool ensureWindowsCreated();
     void hideBoxOnly();
     void stopSnipModeInternal();
 
+    HINSTANCE hInst_ = nullptr;
     HWND boxHwnd_ = nullptr;
     HWND veilHwnd_ = nullptr;
     HWND hintHwnd_ = nullptr;

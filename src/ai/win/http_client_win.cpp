@@ -1,14 +1,18 @@
 #include "ai/http_client.h"
+#include "common/cancel_signal.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
 #include "common/version_info.h"
 #include "platform/net.h"
+#include "platform/win/net_proxy_win.h"
 
 #include <winsock2.h>
 #include <mstcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -93,60 +97,7 @@ bool isLoopbackHost(const std::wstring& host) {
     return _wcsicmp(host.c_str(), L"localhost") == 0;
 }
 
-struct ProxySpec {
-    DWORD accessType = WINHTTP_ACCESS_TYPE_NO_PROXY;
-    std::wstring proxy;
-    std::wstring bypass;
-    std::wstring signature;
-};
-
-ProxySpec resolveRemoteProxySpec() {
-    ProxySpec spec;
-    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
-    if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
-        std::wstring proxy = ie.lpszProxy ? ie.lpszProxy : L"";
-        std::wstring bypass = ie.lpszProxyBypass ? ie.lpszProxyBypass : L"";
-        std::wstring pac = ie.lpszAutoConfigUrl ? ie.lpszAutoConfigUrl : L"";
-        if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
-        if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
-        if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
-
-        if (!proxy.empty()) {
-            spec.accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-            spec.proxy = std::move(proxy);
-            spec.bypass = std::move(bypass);
-            spec.signature = L"NAMED|" + spec.proxy + L"|" + spec.bypass;
-            return spec;
-        }
-        if (!pac.empty()) {
-            spec.accessType = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-            spec.signature = L"PAC|" + pac;
-            return spec;
-        }
-    }
-
-    // Fall back to machine-level WinHTTP static proxy if configured (never triggers WPAD stalls).
-    WINHTTP_PROXY_INFO defInfo{};
-    if (WinHttpGetDefaultProxyConfiguration(&defInfo)) {
-        std::wstring proxy = defInfo.lpszProxy ? defInfo.lpszProxy : L"";
-        std::wstring bypass = defInfo.lpszProxyBypass ? defInfo.lpszProxyBypass : L"";
-        if (defInfo.lpszProxy) GlobalFree(defInfo.lpszProxy);
-        if (defInfo.lpszProxyBypass) GlobalFree(defInfo.lpszProxyBypass);
-        if (defInfo.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !proxy.empty()) {
-            spec.accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-            spec.proxy = std::move(proxy);
-            spec.bypass = std::move(bypass);
-            spec.signature = L"DEF|" + spec.proxy + L"|" + spec.bypass;
-            return spec;
-        }
-    }
-
-    spec.accessType = WINHTTP_ACCESS_TYPE_NO_PROXY;
-    spec.signature = L"DIRECT";
-    return spec;
-}
-
-HINTERNET openWinHttpSession(bool isLocal, const ProxySpec& remoteProxy,
+HINTERNET openWinHttpSession(bool isLocal, const platform::win32::WinHttpProxySpec& remoteProxy,
                              bool enableHttp2, bool enableDecomp) {
     DWORD accessType = isLocal ? WINHTTP_ACCESS_TYPE_NO_PROXY : remoteProxy.accessType;
     LPCWSTR proxyName = (!isLocal && accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !remoteProxy.proxy.empty())
@@ -240,26 +191,11 @@ public:
 
     std::shared_ptr<PooledConnect> acquire(bool isLocal, const std::wstring& host,
                                            INTERNET_PORT port, std::string& outErr) {
-        ProxySpec remoteProxy;
-        bool needProxyRefresh = false;
-        const uint64_t nowTick = GetTickCount64();
-        if (!isLocal) {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (nowTick < cachedProxyExpiresTick_ && !cachedProxySpec_.signature.empty()) {
-                remoteProxy = cachedProxySpec_;
-            } else {
-                needProxyRefresh = true;
-            }
-        }
-        if (needProxyRefresh) {
-            remoteProxy = resolveRemoteProxySpec();
-        }
+        const platform::win32::WinHttpProxySpec remoteProxy = isLocal
+            ? platform::win32::WinHttpProxySpec{}
+            : platform::win32::getCachedWinHttpProxySpec();
 
         std::lock_guard<std::mutex> lock(mu_);
-        if (needProxyRefresh) {
-            cachedProxySpec_ = remoteProxy;
-            cachedProxyExpiresTick_ = GetTickCount64() + 8000ULL;
-        }
         std::shared_ptr<PooledSession> sess;
         if (isLocal) {
             if (!localSession_) {
@@ -302,8 +238,8 @@ public:
 
     void invalidate(bool isLocal, const std::wstring& host, INTERNET_PORT port) {
         if (isLocal) shouldRewriteLocalhostToV4(port, /*invalidateOnly=*/true);
+        else platform::win32::invalidateWinHttpProxyCache();
         std::lock_guard<std::mutex> lock(mu_);
-        if (!isLocal) cachedProxyExpiresTick_ = 0;
         auto& cache = isLocal ? localConns_ : remoteConns_;
         cache.erase(std::remove_if(cache.begin(), cache.end(), [&](const std::shared_ptr<PooledConnect>& c) {
             return c->port == port && c->host == host;
@@ -318,8 +254,6 @@ public:
         localSession_.reset();
         remoteSession_.reset();
         remoteProxySig_.clear();
-        cachedProxySpec_ = {};
-        cachedProxyExpiresTick_ = 0;
     }
 
 private:
@@ -328,19 +262,17 @@ private:
     std::shared_ptr<PooledSession> localSession_;
     std::shared_ptr<PooledSession> remoteSession_;
     std::wstring remoteProxySig_;
-    ProxySpec cachedProxySpec_;
-    uint64_t cachedProxyExpiresTick_ = 0;
     std::vector<std::shared_ptr<PooledConnect>> localConns_;
     std::vector<std::shared_ptr<PooledConnect>> remoteConns_;
 };
 
 std::string describeWinHttpError(DWORD err) {
     switch (err) {
-        case ERROR_WINHTTP_TIMEOUT:           return "timed out";
-        case ERROR_WINHTTP_NAME_NOT_RESOLVED: return "DNS lookup failed";
-        case ERROR_WINHTTP_CANNOT_CONNECT:    return "cannot connect";
-        case ERROR_WINHTTP_CONNECTION_ERROR:  return "connection reset";
-        case ERROR_WINHTTP_SECURE_FAILURE:    return "TLS/SSL error";
+        case ERROR_WINHTTP_TIMEOUT:             return "timed out";
+        case ERROR_WINHTTP_NAME_NOT_RESOLVED:   return "DNS lookup failed";
+        case ERROR_WINHTTP_CANNOT_CONNECT:      return "cannot connect";
+        case ERROR_WINHTTP_CONNECTION_ERROR:    return "connection reset";
+        case ERROR_WINHTTP_SECURE_FAILURE:      return "TLS/SSL error";
         case ERROR_WINHTTP_OPERATION_CANCELLED: return "Cancelled";
         default: return "error " + std::to_string(err);
     }
@@ -348,31 +280,47 @@ std::string describeWinHttpError(DWORD err) {
 
 struct AsyncHttpState {
     HANDLE stepEvent = nullptr;
-    HANDLE closedEvent = nullptr;
+    HANDLE cancelEvent = nullptr;
     std::atomic<DWORD> lastStatus{ 0 };
     std::atomic<DWORD> lastPhase{ 0 };
     std::atomic<DWORD> asyncError{ 0 };
     std::atomic<DWORD> bytesResult{ 0 };
     std::atomic<bool> requestSent{ false };
+    std::atomic<bool> cancelled{ false };
 
-    AsyncHttpState() {
+    // Heap-owned buffers & parent connection hold outliving WinHttpCloseHandle until HANDLE_CLOSING
+    std::wstring headersBuf;
+    std::vector<char> ioBuf;
+    std::shared_ptr<PooledConnect> connHold;
+
+    explicit AsyncHttpState(size_t initialBufBytes) : ioBuf(initialBufBytes) {
         stepEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        closedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        cancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
     ~AsyncHttpState() {
         if (stepEvent) CloseHandle(stepEvent);
-        if (closedEvent) CloseHandle(closedEvent);
+        if (cancelEvent) CloseHandle(cancelEvent);
+        connHold.reset();
     }
+};
+
+// Self-owning heap callback context released strictly inside WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+// eliminating 5,000ms close stalls on hung OS DNS/proxy filters and preventing stack use-after-return.
+struct HttpCallbackRef {
+    std::shared_ptr<AsyncHttpState> state;
 };
 
 void CALLBACK winHttpStatusCallback(HINTERNET, DWORD_PTR dwContext, DWORD dwStatus,
                                     LPVOID lpvInfo, DWORD dwInfoLen) {
-    auto* st = reinterpret_cast<AsyncHttpState*>(dwContext);
+    auto* ref = reinterpret_cast<HttpCallbackRef*>(dwContext);
+    if (!ref) return;
+    if (dwStatus == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+        delete ref;
+        return;
+    }
+    AsyncHttpState* st = ref->state.get();
     if (!st) return;
     switch (dwStatus) {
-        case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
-            if (st->closedEvent) SetEvent(st->closedEvent);
-            break;
         case WINHTTP_CALLBACK_STATUS_RESOLVING_NAME:
         case WINHTTP_CALLBACK_STATUS_NAME_RESOLVED:
         case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER:
@@ -415,52 +363,72 @@ void CALLBACK winHttpStatusCallback(HINTERNET, DWORD_PTR dwContext, DWORD dwStat
     }
 }
 
-// RAII wrapper for WINHTTP_FLAG_ASYNC requests with guaranteed HANDLE_CLOSING synchronization.
 class AsyncWinHttpRequest {
 public:
+    explicit AsyncWinHttpRequest(size_t initialBufBytes)
+        : state_(std::make_shared<AsyncHttpState>(initialBufBytes)) {}
     ~AsyncWinHttpRequest() { close(); }
+
+    void armCancelWatch(const std::atomic<bool>* cancelFlag) {
+        if (!cancelFlag || !state_) return;
+        auto st = state_;
+        cancelWatch_.watch(cancelFlag, [st]() {
+            st->cancelled.store(true, std::memory_order_release);
+            if (st->cancelEvent) SetEvent(st->cancelEvent);
+        });
+    }
 
     bool openPooled(const ParsedUrl& u, const wchar_t* verb, int resolveMs, int connectMs,
                     int sendMs, int recvMs, std::string& outErr) {
-        if (!state_.stepEvent || !state_.closedEvent) { outErr = "Event creation failed"; return false; }
+        if (!state_ || !state_->stepEvent || !state_->cancelEvent) {
+            outErr = "Event creation failed";
+            return false;
+        }
         conn_ = WinHttpPool::instance().acquire(isLoopbackHost(u.host), u.host, u.port, outErr);
         if (!conn_) return false;
+        state_->connHold = conn_;
         return openRequestOnConnect(conn_->hConnect, u, verb, resolveMs, connectMs, sendMs, recvMs, outErr);
     }
 
     bool openIsolated(const ParsedUrl& u, const wchar_t* verb, int resolveMs, int connectMs,
                       int sendMs, int recvMs, std::string& outErr, bool enableDecomp = false) {
-        if (!state_.stepEvent || !state_.closedEvent) { outErr = "Event creation failed"; return false; }
-        bool isLocal = isLoopbackHost(u.host);
-        ProxySpec remoteProxy = isLocal ? ProxySpec{} : resolveRemoteProxySpec();
+        if (!state_ || !state_->stepEvent || !state_->cancelEvent) {
+            outErr = "Event creation failed";
+            return false;
+        }
+        const bool isLocal = isLoopbackHost(u.host);
+        const platform::win32::WinHttpProxySpec remoteProxy = isLocal
+            ? platform::win32::WinHttpProxySpec{}
+            : platform::win32::getCachedWinHttpProxySpec();
         HINTERNET hSess = openWinHttpSession(isLocal, remoteProxy, !isLocal, enableDecomp);
         if (!hSess) { outErr = "WinHttpOpen failed"; return false; }
         auto sess = std::make_shared<PooledSession>(hSess);
         HINTERNET hConn = WinHttpConnect(hSess, u.host.c_str(), u.port, 0);
         if (!hConn) { outErr = "WinHttpConnect failed"; return false; }
         conn_ = std::make_shared<PooledConnect>(std::move(sess), hConn, u.host, u.port);
+        state_->connHold = conn_;
         return openRequestOnConnect(conn_->hConnect, u, verb, resolveMs, connectMs, sendMs, recvMs, outErr);
     }
 
     bool hasTransportFailure() const { return transportFailed_; }
 
-    bool waitForStep(DWORD expected, const char* stepName, uint64_t deadline, DWORD pollSliceMs,
+    bool waitForStep(DWORD expected, const char* stepName, uint64_t deadline,
                      const std::atomic<bool>* cancelFlag, bool& outCancelled, std::string& outErr,
                      const char* defaultPhase = nullptr, uint64_t postSendDeadline = 0) {
         const auto isRecvPhase = [](const char* ph) {
             return ph && (std::strcmp(ph, "server_ttfb") == 0 || std::strcmp(ph, "read") == 0);
         };
         while (true) {
-            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            if (isCancelled(cancelFlag)) {
                 outCancelled = true;
                 outErr = "Cancelled";
                 return false;
             }
-            const bool switchedToRecv = (postSendDeadline != 0 && state_.requestSent.load(std::memory_order_acquire));
+            const bool switchedToRecv = (postSendDeadline != 0 && state_->requestSent.load(std::memory_order_acquire));
             const uint64_t activeDeadline = switchedToRecv ? postSendDeadline : deadline;
             const char* activeStep  = switchedToRecv ? "Receive" : stepName;
             const char* activePhase = switchedToRecv ? "server_ttfb" : defaultPhase;
-            uint64_t now = GetTickCount64();
+            const uint64_t now = GetTickCount64();
             if (now >= activeDeadline) {
                 if (!isRecvPhase(activePhase)) transportFailed_ = true;
                 outErr = std::string(activeStep) + " timed out" + describePhaseTag(activePhase);
@@ -468,14 +436,21 @@ public:
             }
             const uint64_t remainingMs = activeDeadline - now;
             const uint64_t waitMs = cancelFlag
-                ? std::min<uint64_t>(remainingMs, std::min<uint64_t>(35ULL, std::max<uint64_t>(1ULL, pollSliceMs)))
+                ? std::min<uint64_t>(remainingMs, 100ULL)
                 : std::min<uint64_t>(remainingMs, 0x7FFFFFFFULL);
-            DWORD slice = static_cast<DWORD>(waitMs);
-            if (WaitForSingleObject(state_.stepEvent, slice) == WAIT_OBJECT_0) {
-                DWORD st = state_.lastStatus.load(std::memory_order_acquire);
+            HANDLE handles[2] = { state_->stepEvent, state_->cancelEvent };
+            const DWORD handleCount = cancelFlag ? 2u : 1u;
+            const DWORD waitRc = WaitForMultipleObjects(handleCount, handles, FALSE, static_cast<DWORD>(waitMs));
+            if (waitRc == WAIT_OBJECT_0 + 1 || isCancelled(cancelFlag)) {
+                outCancelled = true;
+                outErr = "Cancelled";
+                return false;
+            }
+            if (waitRc == WAIT_OBJECT_0) {
+                const DWORD st = state_->lastStatus.load(std::memory_order_acquire);
                 if (st == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
-                    DWORD err = state_.asyncError.load(std::memory_order_acquire);
-                    if (err == ERROR_WINHTTP_OPERATION_CANCELLED && cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                    const DWORD err = state_->asyncError.load(std::memory_order_acquire);
+                    if (err == ERROR_WINHTTP_OPERATION_CANCELLED && isCancelled(cancelFlag)) {
                         outCancelled = true;
                         outErr = "Cancelled";
                     } else {
@@ -497,39 +472,41 @@ public:
     }
 
     bool sendAndReceive(const std::wstring& headers, const std::string* body,
-                        uint64_t transportDeadline, uint64_t recvDeadline, DWORD pollSliceMs,
+                        uint64_t transportDeadline, uint64_t recvDeadline,
                         const std::atomic<bool>* cancelFlag, bool& outCancelled, std::string& outErr) {
-        headers_ = headers;
+        state_->headersBuf = headers;
         const DWORD totalBytes = (body && !body->empty()) ? static_cast<DWORD>(body->size()) : 0;
 
         transportFailed_ = false;
-        state_.requestSent.store(false, std::memory_order_release);
-        state_.lastPhase.store(0, std::memory_order_release);
+        state_->requestSent.store(false, std::memory_order_release);
+        state_->lastPhase.store(0, std::memory_order_release);
         resetStep();
-        DWORD_PTR ctxVal = reinterpret_cast<DWORD_PTR>(&state_);
-        // Stream non-empty bodies via WinHttpWriteData so WinHTTP completes Send/Write immediately
-        // after transport I/O; for bodyless requests (GET), switch to recvDeadline once REQUEST_SENT fires.
-        if (!WinHttpSendRequest(hRequest_, headers_.c_str(), static_cast<DWORD>(headers_.size()),
-                                WINHTTP_NO_REQUEST_DATA, 0, totalBytes, ctxVal)) {
+        // Stream non-empty bodies via WinHttpWriteData using heap-owned `state_->ioBuf` so WinHTTP completes
+        // Send/Write cleanly and never reads caller stack memory if cancelled mid-flight.
+        if (!WinHttpSendRequest(hRequest_, state_->headersBuf.c_str(),
+                                static_cast<DWORD>(state_->headersBuf.size()),
+                                WINHTTP_NO_REQUEST_DATA, 0, totalBytes, ctxVal_)) {
             transportFailed_ = true;
             outErr = "Send failed (" + describeWinHttpError(GetLastError()) + ")" + describePhaseTag("connect");
             return false;
         }
         if (!waitForStep(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, "Send", transportDeadline,
-                         pollSliceMs, cancelFlag, outCancelled, outErr, "connect",
+                         cancelFlag, outCancelled, outErr, "connect",
                          totalBytes == 0 ? recvDeadline : 0)) return false;
 
         for (size_t offset = 0; totalBytes > 0 && offset < body->size(); ) {
-            DWORD chunkLen = static_cast<DWORD>(std::min<size_t>(32768, body->size() - offset));
+            const DWORD chunkLen = static_cast<DWORD>(std::min<size_t>(32768, body->size() - offset));
+            if (state_->ioBuf.size() < chunkLen) state_->ioBuf.resize(chunkLen);
+            std::memcpy(state_->ioBuf.data(), body->data() + offset, chunkLen);
             resetStep();
-            if (!WinHttpWriteData(hRequest_, body->data() + offset, chunkLen, nullptr)) {
+            if (!WinHttpWriteData(hRequest_, state_->ioBuf.data(), chunkLen, nullptr)) {
                 transportFailed_ = true;
                 outErr = "Write failed (" + describeWinHttpError(GetLastError()) + ")" + describePhaseTag("upload");
                 return false;
             }
             if (!waitForStep(WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, "Write", transportDeadline,
-                             pollSliceMs, cancelFlag, outCancelled, outErr, "upload")) return false;
-            DWORD written = state_.bytesResult.load(std::memory_order_acquire);
+                             cancelFlag, outCancelled, outErr, "upload")) return false;
+            const DWORD written = state_->bytesResult.load(std::memory_order_acquire);
             if (written == 0) { transportFailed_ = true; outErr = "Write stalled (0 bytes written)"; return false; }
             offset += written;
         }
@@ -542,7 +519,7 @@ public:
             return false;
         }
         return waitForStep(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, "Receive", recvDeadline,
-                           pollSliceMs, cancelFlag, outCancelled, outErr, "server_ttfb");
+                           cancelFlag, outCancelled, outErr, "server_ttfb");
     }
 
     void expireConnection() {
@@ -570,11 +547,12 @@ public:
         return 0;
     }
 
-    // Returns: 1 = read `outBytes` (>0), 0 = EOF, -1 = error/cancelled
-    int readChunk(std::vector<char>& buf, DWORD maxRead, uint64_t deadline, DWORD pollSliceMs,
-                  const std::atomic<bool>* cancelFlag, DWORD& outBytes, bool& outCancelled, std::string& outErr) {
+    // Returns: 1 = read `outBytes` (>0) into `outData`, 0 = EOF, -1 = error/cancelled
+    int readChunk(DWORD maxRead, uint64_t deadline, const std::atomic<bool>* cancelFlag,
+                  const char*& outData, DWORD& outBytes, bool& outCancelled, std::string& outErr) {
+        outData = nullptr;
         outBytes = 0;
-        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+        if (isCancelled(cancelFlag)) {
             outCancelled = true; outErr = "Cancelled"; return -1;
         }
         resetStep();
@@ -585,38 +563,53 @@ public:
             return -1;
         }
         if (!waitForStep(WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, "QueryData", deadline,
-                         pollSliceMs, cancelFlag, outCancelled, outErr, "read")) return -1;
+                         cancelFlag, outCancelled, outErr, "read")) return -1;
 
-        DWORD avail = state_.bytesResult.load(std::memory_order_acquire);
+        const DWORD avail = state_->bytesResult.load(std::memory_order_acquire);
         if (avail == 0) return 0;
 
-        DWORD toRead = std::min<DWORD>(avail, maxRead);
-        if (toRead > buf.size()) buf.resize(toRead);
+        const DWORD toRead = std::min<DWORD>(avail, maxRead);
+        if (toRead > state_->ioBuf.size()) state_->ioBuf.resize(toRead);
         resetStep();
-        if (!WinHttpReadData(hRequest_, buf.data(), toRead, nullptr)) {
+        if (!WinHttpReadData(hRequest_, state_->ioBuf.data(), toRead, nullptr)) {
             const DWORD err = GetLastError();
             if (err != ERROR_WINHTTP_OPERATION_CANCELLED) transportFailed_ = true;
             outErr = "ReadData failed (" + std::to_string(err) + ")";
             return -1;
         }
         if (!waitForStep(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, "ReadData", deadline,
-                         pollSliceMs, cancelFlag, outCancelled, outErr, "read")) return -1;
+                         cancelFlag, outCancelled, outErr, "read")) return -1;
 
-        outBytes = state_.bytesResult.load(std::memory_order_acquire);
+        outBytes = state_->bytesResult.load(std::memory_order_acquire);
+        outData = state_->ioBuf.data();
         return outBytes > 0 ? 1 : 0;
     }
 
     void close() {
+        cancelWatch_.reset();
+        const bool hadCallbackRef = callbackRefArmed_;
+        callbackRefArmed_ = false;
+        ctxVal_ = 0;
         if (hRequest_) {
-            WinHttpCloseHandle(hRequest_);
+            HINTERNET h = hRequest_;
             hRequest_ = nullptr;
-            if (callbackInstalled_) WaitForSingleObject(state_.closedEvent, 5000);
-            callbackInstalled_ = false;
+            // Non-blocking handle close: `HttpCallbackRef` keeps `state_` + `ioBuf` + `headersBuf` + `connHold`
+            // alive until WinHTTP fires WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING in the background.
+            WinHttpCloseHandle(h);
+        }
+        if (!hadCallbackRef && state_) {
+            state_->connHold.reset();
         }
         conn_.reset();
+        state_.reset();
     }
 
 private:
+    bool isCancelled(const std::atomic<bool>* cancelFlag) const {
+        return (state_ && state_->cancelled.load(std::memory_order_acquire)) ||
+               (cancelFlag && cancelFlag->load(std::memory_order_acquire));
+    }
+
     bool openRequestOnConnect(HINTERNET hConn, const ParsedUrl& u, const wchar_t* verb,
                               int resolveMs, int connectMs, int sendMs, int recvMs, std::string& outErr) {
         isHttps_ = u.https;
@@ -625,14 +618,25 @@ private:
                                        u.https ? WINHTTP_FLAG_SECURE : 0);
         if (!hRequest_) { outErr = "WinHttpOpenRequest failed"; close(); return false; }
         WinHttpSetTimeouts(hRequest_, resolveMs, connectMs, sendMs, recvMs);
-        DWORD_PTR ctxVal = reinterpret_cast<DWORD_PTR>(&state_);
-        WinHttpSetOption(hRequest_, WINHTTP_OPTION_CONTEXT_VALUE, &ctxVal, sizeof(ctxVal));
         const DWORD cbFlags = WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES |
                               WINHTTP_CALLBACK_FLAG_RESOLVE_NAME | WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER |
                               WINHTTP_CALLBACK_FLAG_SEND_REQUEST | WINHTTP_CALLBACK_FLAG_SECURE_FAILURE;
-        callbackInstalled_ = (WinHttpSetStatusCallback(
-            hRequest_, winHttpStatusCallback, cbFlags, 0) != WINHTTP_INVALID_STATUS_CALLBACK);
-        if (!callbackInstalled_) { outErr = "WinHttpSetStatusCallback failed"; close(); return false; }
+        if (WinHttpSetStatusCallback(hRequest_, winHttpStatusCallback, cbFlags, 0) == WINHTTP_INVALID_STATUS_CALLBACK) {
+            outErr = "WinHttpSetStatusCallback failed";
+            close();
+            return false;
+        }
+        auto* cbRef = new HttpCallbackRef{ state_ };
+        ctxVal_ = reinterpret_cast<DWORD_PTR>(cbRef);
+        if (!WinHttpSetOption(hRequest_, WINHTTP_OPTION_CONTEXT_VALUE, &ctxVal_, sizeof(ctxVal_))) {
+            delete cbRef;
+            ctxVal_ = 0;
+            WinHttpSetStatusCallback(hRequest_, nullptr, 0, 0);
+            outErr = "WinHttpSetOption(CONTEXT_VALUE) failed";
+            close();
+            return false;
+        }
+        callbackRefArmed_ = true;
         return true;
     }
 
@@ -652,8 +656,8 @@ private:
                 else if (t[WinHttpNameResolutionStart] && !t[WinHttpNameResolutionEnd]) phase = "dns";
             }
 #endif
-            if (phase == defaultPhase) {
-                switch (state_.lastPhase.load(std::memory_order_acquire)) {
+            if (phase == defaultPhase && state_) {
+                switch (state_->lastPhase.load(std::memory_order_acquire)) {
                     case WINHTTP_CALLBACK_STATUS_RESOLVING_NAME: phase = "dns"; break;
                     case WINHTTP_CALLBACK_STATUS_NAME_RESOLVED:
                     case WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER: phase = "connect"; break;
@@ -668,17 +672,18 @@ private:
     }
 
     void resetStep() {
-        ResetEvent(state_.stepEvent);
-        state_.lastStatus.store(0, std::memory_order_release);
-        state_.asyncError.store(0, std::memory_order_release);
-        state_.bytesResult.store(0, std::memory_order_release);
+        ResetEvent(state_->stepEvent);
+        state_->lastStatus.store(0, std::memory_order_release);
+        state_->asyncError.store(0, std::memory_order_release);
+        state_->bytesResult.store(0, std::memory_order_release);
     }
 
-    std::wstring headers_; // Outlives HANDLE_CLOSING
-    AsyncHttpState state_;
+    ScopedCancelWatch cancelWatch_;
+    std::shared_ptr<AsyncHttpState> state_;
     std::shared_ptr<PooledConnect> conn_;
     HINTERNET hRequest_ = nullptr;
-    bool callbackInstalled_ = false;
+    DWORD_PTR ctxVal_ = 0;
+    bool callbackRefArmed_ = false;
     bool isHttps_ = false;
     bool transportFailed_ = false;
 };
@@ -690,7 +695,7 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
                             const std::string& extraHeadersUtf8 = "",
                             bool isolatedConnection = false) {
     HttpResponse resp;
-    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) { resp.error = "Cancelled"; return resp; }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) { resp.error = "Cancelled"; return resp; }
     ParsedUrl u = crackUrl(url);
     if (!u.valid) { resp.error = "Invalid URL: " + url; return resp; }
 
@@ -714,8 +719,9 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
     const int recvBudgetMs = streamMode ? std::max(effTimeout, 15000) : effTimeout;
     const uint64_t maxTotalStreamMs = static_cast<uint64_t>(std::max(effTimeout * 4, 90000));
 
-    std::vector<char> chunk(streamMode ? 4096u : 8192u); // Declared BEFORE req so it outlives HANDLE_CLOSING
-    AsyncWinHttpRequest req;
+    const size_t initialChunkBytes = streamMode ? 4096u : 8192u;
+    AsyncWinHttpRequest req(initialChunkBytes);
+    req.armCancelWatch(cancelFlag);
     const bool opened = isolatedConnection
         ? req.openIsolated(u, verb, std::min(effTimeout, 4000), std::min(effTimeout, 5000),
                            transportBudgetMs, recvBudgetMs, resp.error, /*enableDecomp=*/true)
@@ -730,27 +736,29 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
     const uint64_t hdrDeadline = now0 + static_cast<uint64_t>(effTimeout);
     const uint64_t hardDeadline = now0 + maxTotalStreamMs;
     auto evictConnection = [&]() {
+        if (!isLocal) platform::win32::invalidateWinHttpProxyCache();
         if (isolatedConnection) return;
         req.expireConnection();
         WinHttpPool::instance().invalidate(isLocal, u.host, u.port);
     };
     bool cancelled = false;
-    if (!req.sendAndReceive(headers, body, transportDeadline, hdrDeadline, 35, cancelFlag, cancelled, resp.error)) {
+    if (!req.sendAndReceive(headers, body, transportDeadline, hdrDeadline, cancelFlag, cancelled, resp.error)) {
         if (!cancelled && req.hasTransportFailure()) evictConnection();
         return resp;
     }
     resp.statusCode = static_cast<int>(req.queryStatusCode());
     const bool streamToCaller = streamMode && resp.ok() && static_cast<bool>(onChunk);
-    const DWORD maxReadBytes = streamMode ? static_cast<DWORD>(chunk.size()) : 65536u;
+    const DWORD maxReadBytes = streamMode ? static_cast<DWORD>(initialChunkBytes) : 65536u;
     const size_t maxBodyBytes = streamMode ? (1024u * 1024u) : (8u * 1024u * 1024u);
 
     while (true) {
         uint64_t stepDeadline = streamToCaller
             ? std::min(hardDeadline, GetTickCount64() + static_cast<uint64_t>(recvBudgetMs))
             : hdrDeadline;
+        const char* chunkPtr = nullptr;
         DWORD read = 0;
         std::string chunkErr;
-        int rc = req.readChunk(chunk, maxReadBytes, stepDeadline, 35, cancelFlag, read, cancelled, chunkErr);
+        int rc = req.readChunk(maxReadBytes, stepDeadline, cancelFlag, chunkPtr, read, cancelled, chunkErr);
         if (rc == 0) break;
         if (rc < 0) {
             resp.error = chunkErr;
@@ -759,15 +767,15 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
             break;
         }
         if (streamToCaller) {
-            if (!onChunk(chunk.data(), read)) {
-                if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            if (!onChunk(chunkPtr, read)) {
+                if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
                     resp.error = "Cancelled";
                     resp.statusCode = 0;
                 }
                 break;
             }
         } else {
-            resp.body.append(chunk.data(), read);
+            resp.body.append(chunkPtr, read);
             if (resp.body.size() > maxBodyBytes) break;
         }
     }
@@ -777,7 +785,9 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
 } // namespace
 
 void httpResetConnectionPool() {
+    platform::win32::invalidateWinHttpProxyCache();
     WinHttpPool::instance().reset();
+    platform::win32::resetPooledWebSocketSession();
 }
 
 HttpResponse httpPostJson(const std::string& url, const std::string& jsonBody,
@@ -808,11 +818,12 @@ HttpDownloadResult httpDownloadFile(const std::string& url, const std::wstring& 
                                     const std::string& bearerToken, HttpDownloadProgressFn onProgress,
                                     const std::atomic<bool>* cancelFlag, bool deletePartOnCancel) {
     HttpDownloadResult res;
-    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
         res.cancelled = true; res.error = "Cancelled"; return res;
     }
     ParsedUrl u = crackUrl(url);
     if (!u.valid) { res.error = "Invalid URL: " + url; return res; }
+    const bool isLocal = isLoopbackHost(u.host);
 
     size_t slash = destPath.find_last_of(L"\\/");
     if (slash != std::wstring::npos) ensureDirRecursiveW(destPath.substr(0, slash));
@@ -824,14 +835,18 @@ HttpDownloadResult httpDownloadFile(const std::string& url, const std::wstring& 
     if (!bearerToken.empty()) headers += L"Authorization: Bearer " + utf8ToWide(bearerToken) + L"\r\n";
     if (existingBytes > 0) headers += L"Range: bytes=" + std::to_wstring(existingBytes) + L"-\r\n";
 
-    std::vector<char> chunk(65536);
+    constexpr DWORD kDownloadChunkBytes = 65536u;
     {
-        AsyncWinHttpRequest req;
+        AsyncWinHttpRequest req(kDownloadChunkBytes);
+        req.armCancelWatch(cancelFlag);
         if (!req.openIsolated(u, L"GET", 10000, 15000, 30000, 60000, res.error)) return res;
 
-        uint64_t now0 = GetTickCount64();
-        if (!req.sendAndReceive(headers, nullptr, now0 + 30000, now0 + 45000, 35,
+        const uint64_t now0 = GetTickCount64();
+        if (!req.sendAndReceive(headers, nullptr, now0 + 30000, now0 + 45000,
                                 cancelFlag, res.cancelled, res.error)) {
+            if (!res.cancelled && req.hasTransportFailure() && !isLocal) {
+                platform::win32::invalidateWinHttpProxyCache();
+            }
             if (res.cancelled && deletePartOnCancel) DeleteFileW(partPath.c_str());
             return res;
         }
@@ -869,14 +884,20 @@ HttpDownloadResult httpDownloadFile(const std::string& url, const std::wstring& 
         if (onProgress) onProgress(downloaded, totalExpected, 0.0);
 
         while (true) {
+            const char* chunkPtr = nullptr;
             DWORD read = 0;
-            int rc = req.readChunk(chunk, static_cast<DWORD>(chunk.size()), GetTickCount64() + 60000,
-                                   35, cancelFlag, read, res.cancelled, res.error);
+            int rc = req.readChunk(kDownloadChunkBytes, GetTickCount64() + 60000,
+                                   cancelFlag, chunkPtr, read, res.cancelled, res.error);
             if (rc == 0) { res.ok = true; break; }
-            if (rc < 0) break;
+            if (rc < 0) {
+                if (!res.cancelled && req.hasTransportFailure() && !isLocal) {
+                    platform::win32::invalidateWinHttpProxyCache();
+                }
+                break;
+            }
 
             DWORD written = 0;
-            if (!WriteFile(hFile, chunk.data(), read, &written, nullptr) || written != read) {
+            if (!WriteFile(hFile, chunkPtr, read, &written, nullptr) || written != read) {
                 res.error = "Disk write failed (check free space)";
                 break;
             }

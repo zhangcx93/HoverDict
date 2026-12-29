@@ -79,8 +79,7 @@ void PopupWindow::destroy() {
     stopAnimTimer();
     vsyncPacer_.shutdown();
     vsyncReady_ = false;
-    clipLayer_.Reset();
-    surf_.releaseTargetOnly();
+    releaseCachedLayoutsAndSurface();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
 }
 
@@ -148,8 +147,12 @@ void PopupWindow::beginPresent(uint64_t requestId, const AppConfig& cfg, bool pa
     visionFallbackPending_ = false;
     replacingEmptyHint_ = false;
     aiRevealProgress_ = 1.0f;
+    lastSentenceAlignmentCount_ = 0;
     speaker_.reset();
     dark_ = ui::resolveDarkTheme(cfg.theme);
+    HIGHCONTRASTW hc{ sizeof(hc) };
+    highContrast_ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+                    ((hc.dwFlags & HCF_HIGHCONTRASTON) != 0);
 }
 
 void PopupWindow::commitPresent(float initialContentH, bool forceZeroScroll) {
@@ -630,6 +633,7 @@ void PopupWindow::toggleSentenceSpeak() {
 
 void PopupWindow::hide() {
     if (!visible_) return;
+    lastSentenceAlignmentCount_ = sentenceBlock_.alignRanges.size();
     visible_ = false;
     pinned_ = false;
     hoverPin_ = false;
@@ -643,6 +647,7 @@ void PopupWindow::hide() {
     speaker_.reset();
     stopAnimTimer();
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+    releaseCachedLayoutsAndSurface();
     notifyStateChanged();
 }
 
@@ -659,8 +664,7 @@ void PopupWindow::togglePin() {
 
 void PopupWindow::handleDisplayOrDpiChange() {
     hide();
-    clipLayer_.Reset();
-    surf_.releaseTargetOnly();
+    releaseCachedLayoutsAndSurface();
 }
 
 RectI PopupWindow::visibleCardScreenRect() const {
@@ -919,6 +923,22 @@ void PopupWindow::tickAnimation() {
 LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_WINDOWPOSCHANGED: {
+            const LRESULT res = DefWindowProcW(hwnd_, msg, wParam, lParam);
+            if (visible_ && vsyncReady_ && lParam) {
+                const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
+                if ((wp->flags & SWP_NOMOVE) == 0) vsyncPacer_.updateTargetMonitor(hwnd_);
+            }
+            return res;
+        }
+        case WM_SETTINGCHANGE:
+            if (wParam == SPI_SETHIGHCONTRAST) {
+                HIGHCONTRASTW hc{ sizeof(hc) };
+                highContrast_ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) &&
+                                ((hc.dwFlags & HCF_HIGHCONTRASTON) != 0);
+                if (visible_) requestVsyncRepaint();
+            }
+            break;
         case WM_APP_POPUP_VSYNC: {
             platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
             if (visible_) {

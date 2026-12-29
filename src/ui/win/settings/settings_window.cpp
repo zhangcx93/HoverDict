@@ -15,6 +15,7 @@ using namespace settings_ui;
 
 namespace {
 constexpr wchar_t kSettingsClass[] = L"HoverDict_SettingsWndV4";
+constexpr UINT WM_APP_SETTINGS_VSYNC = WM_APP + 53;
 } // namespace
 
 // =============================================================================
@@ -52,19 +53,83 @@ void SettingsWindow::closeAllChildDialogs() {
     }
 }
 
+void SettingsWindow::releaseIdleResources() {
+    stopAnimPacer();
+    vsyncPacer_.shutdown();
+    vsyncReady_ = false;
+    hoverPaintPending_ = false;
+    surface_.release();
+    appIcons_.reset();
+    editHost_.resetResources();
+    installedModels_.clear();
+    installedModels_.shrink_to_fit();
+    dicts_.clear();
+    dicts_.shrink_to_fit();
+    targets_.clear();
+    targets_.shrink_to_fit();
+    std::wstring{}.swap(aboutLay_.changelogText);
+}
+
 void SettingsWindow::close() {
     closeAllChildDialogs();
     detachAllObservers();
     if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
     asyncTasks_.reapFinished();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
-    surface_.releaseBackBuffer();
-    editHost_.resetResources();
+    releaseIdleResources();
+}
+
+void SettingsWindow::startAnimPacer() {
+    if (!hwnd_ || !vsyncReady_ || animRunning_ || IsIconic(hwnd_)) return;
+    lastAnimTick_ = std::chrono::steady_clock::now();
+    vsyncPacer_.setActive(true);
+    animRunning_ = true;
+}
+
+void SettingsWindow::stopAnimPacer() {
+    if (!animRunning_) return;
+    vsyncPacer_.setActive(false);
+    animRunning_ = false;
+}
+
+void SettingsWindow::requestHoverRepaint() {
+    if (!hwnd_) return;
+    if (vsyncReady_ && !animRunning_) {
+        hoverPaintPending_ = true;
+        vsyncPacer_.requestSingleFrame();
+    } else if (!vsyncReady_) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void SettingsWindow::tickAnimation() {
+    if (!hwnd_ || IsIconic(hwnd_)) { stopAnimPacer(); return; }
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = std::clamp(std::chrono::duration<float>(now - lastAnimTick_).count(), 0.0005f, 0.05f);
+    lastAnimTick_ = now;
+
+    const float eps = 0.35f / std::max(1.0f, dpiScale_);
+    const float blend = 1.0f - std::exp(-30.0f * dt);
+    targetScrollY_ = std::clamp(targetScrollY_, 0.0f, maxScrollY_);
+    bool keepRunning = false;
+    if (std::fabs(targetScrollY_ - scrollY_) > eps) {
+        scrollY_ += (targetScrollY_ - scrollY_) * blend;
+        if (std::fabs(targetScrollY_ - scrollY_) > eps) keepRunning = true;
+        else scrollY_ = targetScrollY_;
+    } else {
+        scrollY_ = targetScrollY_;
+    }
+    hoverPaintPending_ = false;
+    positionNativeEdits();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (!keepRunning) stopAnimPacer();
 }
 
 void SettingsWindow::relayoutAndRepaint() {
     if (!hwnd_) return;
     computeLayout();
+    targetScrollY_ = std::clamp(targetScrollY_, 0.0f, maxScrollY_);
+    if (!animRunning_) scrollY_ = targetScrollY_;
     positionNativeEdits();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -77,7 +142,8 @@ void SettingsWindow::selectTab(int tabIndex) {
     }
     activeTab_ = static_cast<Tab>(tabIndex);
     dropdown_.close();
-    scrollY_ = 0.0f;
+    stopAnimPacer();
+    scrollY_ = targetScrollY_ = 0.0f;
     if (activeTab_ == Tab::AiSetup) refreshInstalledModels();
     relayoutAndRepaint();
 }
@@ -184,7 +250,9 @@ void SettingsWindow::show(HINSTANCE hInst,
 
     activeTab_ = (initialTab >= 0 && initialTab <= 4) ? static_cast<Tab>(initialTab) : Tab::General;
     dropdown_.close();
-    scrollY_ = 0.0f;
+    scrollY_ = targetScrollY_ = 0.0f;
+    hoverPaintPending_ = false;
+    lastMouseClientPx_ = { -99999, -99999 };
     hoveredTargetIdx_ = -1;
     trackingMouseLeave_ = false;
     chrome_.clearCaptionHover(true);
@@ -239,6 +307,8 @@ void SettingsWindow::show(HINSTANCE hInst,
     hwnd_ = CreateWindowExW(0, kSettingsClass, wndTitle.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                             pos.x, pos.y, outer.cx, outer.cy, nullptr, nullptr, hInst, this);
     if (hwnd_) {
+        vsyncReady_ = vsyncPacer_.start(hwnd_, WM_APP_SETTINGS_VSYNC);
+        if (vsyncReady_) vsyncPacer_.updateTargetMonitor(hwnd_);
         if (mailbox_) mailbox_->attach(hwnd_);
         appIcons_.applyTo(hwnd_);
         chrome_.attach(hwnd_);
@@ -509,9 +579,10 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     {
         LRESULT chromeRes = 0;
         if (msg == WM_NCMOUSEMOVE && (hoveredTargetIdx_ >= 0 || dropdown_.hoverIdx() >= 0)) {
+            lastMouseClientPx_ = { -99999, -99999 };
             hoveredTargetIdx_ = -1;
             dropdown_.clearHover();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            requestHoverRepaint();
         }
         auto isTitleInteractive = [this](float xDip, float yDip) {
             return dropdown_.isOpen() && dropdown_.rect().contains(xDip, yDip);
@@ -562,8 +633,34 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_SIZE:
             closeDropdown();
+            if (wParam == SIZE_MINIMIZED) {
+                stopAnimPacer();
+                scrollY_ = targetScrollY_;
+                surface_.releaseBackBuffer();
+                return 0;
+            }
             relayoutAndRepaint();
             return 0;
+
+        case WM_WINDOWPOSCHANGED: {
+            const LRESULT res = DefWindowProcW(hwnd_, msg, wParam, lParam);
+            if (vsyncReady_ && lParam) {
+                const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
+                if ((wp->flags & SWP_NOMOVE) == 0) vsyncPacer_.updateTargetMonitor(hwnd_);
+            }
+            return res;
+        }
+
+        case WM_APP_SETTINGS_VSYNC: {
+            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
+            if (animRunning_) {
+                tickAnimation();
+            } else if (hoverPaintPending_) {
+                hoverPaintPending_ = false;
+                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
 
         case WM_DPICHANGED:
             closeDropdown();
@@ -577,16 +674,22 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (dropdown_.isOpen()) {
-                if (dropdown_.handleWheel(delta)) InvalidateRect(hwnd_, nullptr, FALSE);
+                if (dropdown_.handleWheel(delta)) requestHoverRepaint();
                 return 0;
             }
             const float bodyViewH = std::max(22.0f, clientH_ - kHeaderH - kFooterH);
             const float stepDip = platform::win32::querySystemWheelScrollDip(delta, 22.0f, bodyViewH);
-            float next = std::max(0.0f, std::min(maxScrollY_, scrollY_ - stepDip));
-            if (std::fabs(next - scrollY_) > 0.25f) {
-                scrollY_ = next;
-                positionNativeEdits();
-                InvalidateRect(hwnd_, nullptr, FALSE);
+            const float baseScroll = animRunning_ ? targetScrollY_ : scrollY_;
+            const float next = std::clamp(baseScroll - stepDip, 0.0f, maxScrollY_);
+            if (std::fabs(next - scrollY_) > 0.25f || std::fabs(next - targetScrollY_) > 0.25f) {
+                targetScrollY_ = next;
+                if (vsyncReady_) {
+                    startAnimPacer();
+                } else {
+                    scrollY_ = next;
+                    positionNativeEdits();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
             }
             return 0;
         }
@@ -605,8 +708,14 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
                 if (TrackMouseEvent(&tme)) trackingMouseLeave_ = true;
             }
-            float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
-            float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
+            const int mxPx = GET_X_LPARAM(lParam);
+            const int myPx = GET_Y_LPARAM(lParam);
+            if (!chromeDirty && mxPx == lastMouseClientPx_.x && myPx == lastMouseClientPx_.y) {
+                return 0;
+            }
+            lastMouseClientPx_ = { mxPx, myPx };
+            float x = static_cast<float>(mxPx) / dpiScale_;
+            float y = static_cast<float>(myPx) / dpiScale_;
             float ys = y + scrollY_;
 
             bool dropDirty = false;
@@ -627,16 +736,18 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (chromeDirty || dropDirty || nextTarget != hoveredTargetIdx_) {
                 hoveredTargetIdx_ = nextTarget;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (chromeDirty) InvalidateRect(hwnd_, nullptr, FALSE);
+                else requestHoverRepaint();
             }
             return 0;
         }
 
         case WM_MOUSELEAVE:
             trackingMouseLeave_ = false;
+            lastMouseClientPx_ = { -99999, -99999 };
             if (hoveredTargetIdx_ >= 0 || dropdown_.clearHover()) {
                 hoveredTargetIdx_ = -1;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                requestHoverRepaint();
             }
             return 0;
 
@@ -722,8 +833,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
             destroyEditControls();
             hwnd_ = nullptr;
-            surface_.releaseBackBuffer();
-            editHost_.resetResources();
+            releaseIdleResources();
             return 0;
 
         default:

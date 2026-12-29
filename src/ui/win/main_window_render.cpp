@@ -345,13 +345,15 @@ void MainWindow::rebuildContentLayouts() {
     }
 }
 
-void MainWindow::renderToDC(HDC targetDc) {
+void MainWindow::renderToDC(HDC targetDc, const RECT* clipPx) {
     if (!hwnd_ || !targetDc) return;
     if (!surf_.rt() && !initD2D()) return;
 
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     int wPx = rc.right - rc.left, hPx = rc.bottom - rc.top;
+    const bool hadFullBackBuffer = (surf_.backBuffer().width() == wPx && surf_.backBuffer().height() == hPx &&
+                                    surf_.rt() != nullptr);
     if (wPx <= 0 || hPx <= 0 || !surf_.beginDraw(wPx, hPx, dpiScale_, false, nullptr, true)) return;
 
     ID2D1RenderTarget* rt = surf_.rt();
@@ -364,9 +366,19 @@ void MainWindow::renderToDC(HDC targetDc) {
     const float contentW = std::max(280.0f, W - kPadX * 2.0f);
     if (copiedToast_ && GetTickCount64() > copiedToastEndTick_) copiedToast_ = false;
 
+    const float sc = std::max(1.0f, dpiScale_);
+    const bool usePartialClip = hadFullBackBuffer && clipPx != nullptr &&
+        clipPx->right > clipPx->left && clipPx->bottom > clipPx->top &&
+        (clipPx->left > 0 || clipPx->top > 0 || clipPx->right < wPx || clipPx->bottom < hPx);
+    if (usePartialClip) {
+        rt->PushAxisAlignedClip(
+            D2D1::RectF(static_cast<float>(clipPx->left) / sc, static_cast<float>(clipPx->top) / sc,
+                        static_cast<float>(clipPx->right) / sc, static_cast<float>(clipPx->bottom) / sc),
+            D2D1_ANTIALIAS_MODE_ALIASED);
+    }
+
     rt->Clear(pal.canvasBg);
-    ui::UiBrushes br;
-    br.init(rt, pal);
+    const ui::UiBrushes& br = surf_.brushes(pal, dark_);
 
     // ---- 1) INTEGRATED CUSTOM TITLE BAR (y = 0..40) ----
     {
@@ -508,6 +520,7 @@ void MainWindow::renderToDC(HDC targetDc) {
     // ---- 5) BOTTOM STATUS BAR ----
     drawStatusBar(rt, pal, br, uiLang, bodyBottom, W, H);
 
+    if (usePartialClip) rt->PopAxisAlignedClip();
     surf_.endDrawAndBlit(targetDc, wPx, hPx);
 }
 

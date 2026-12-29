@@ -4,10 +4,12 @@
 #include "common/log.h"
 #include "platform/display.h"
 #include "platform/platform.h"
+#include "platform/win/cursor_state_win.h"
 #include "platform/win/win32_window_utils.h"
 
 #include <windows.h>
 #include <atomic>
+#include <iterator>
 #include <mutex>
 #include <thread>
 
@@ -17,6 +19,17 @@ namespace {
 
 constexpr wchar_t kHookMsgClass[] = L"HoverDict_HookMsgOnlyWnd";
 constexpr ULONG_PTR kReplayMouseExtraInfo = 0x48445250ULL; // "HDRP"
+
+inline bool isModifierVkWin32(DWORD vk) {
+    return (vk >= VK_LSHIFT && vk <= VK_RMENU) ||
+           (vk >= VK_SHIFT && vk <= VK_MENU) ||
+           vk == VK_LWIN || vk == VK_RWIN;
+}
+
+inline bool isMouseButtonVkWin32(int vk) {
+    return vk == KeyCode::LButton || vk == KeyCode::RButton || vk == KeyCode::MButton ||
+           vk == KeyCode::XButton1 || vk == KeyCode::XButton2;
+}
 
 bool isCanonicalVkPhysicallyDownWin32(int vk) {
     struct ModFam { int canonical; int left; int right; bool hasGen; };
@@ -115,25 +128,41 @@ struct HotkeyMonitor::Impl {
     static std::atomic<Impl*> sInstance;
 
     EventCallback onEvent;
+    AppConfig lastConfig{};
+    bool hasLastConfig = false;
     const TestHooks* testHooks = nullptr;
     std::thread hookThread;
     std::atomic<DWORD> hookThreadId{ 0 };
     std::atomic<HWND> hookHwnd{ nullptr };
     std::atomic<bool> syncHooksPending{ false };
+    std::atomic<bool> wantAllKeys{ false };
     std::atomic<bool> wantMouseMove{ false };
-    std::atomic<bool> fullscreenGameActive{ false };
-    std::atomic<HWND> cachedFgHwnd{ nullptr };
+    std::atomic<bool> hasActiveHookState{ false };
+    std::atomic<bool> sawTouchpadActivity{ false };
     std::atomic<bool> snipActive{ false };
+
+    // Out-of-context WinEvent hooks hosted on the caller UI message loop (never on hookThread).
+    DWORD winEventThreadId = 0;
+    HWINEVENTHOOK fgEventHook = nullptr;
+    HWINEVENTHOOK moveSizeEventHook = nullptr;
+    HWINEVENTHOOK cursorEventHook = nullptr;
 
     std::mutex cfgMu;
     HookConfig pendingCfg{};
 
     PopupSnapshotStore popupStore;
 
+    // hookThread-exclusive state
     HHOOK kbHook = nullptr;
     HHOOK mouseHook = nullptr;
-    HWINEVENTHOOK fgEventHook = nullptr;
     HotkeyStateMachine state;
+    uint8_t configuredNonModVks[16]{};
+    uint8_t configuredNonModCount = 0;
+    uint8_t lastSkippedNonModVk = 0;
+    POINT lastMovePt{};
+    bool hasLastMovePt = false;
+    bool dismissEmittedInMove = false;
+
     WinPrecisionTouchpadInput touchpadInput;
     std::atomic<int> touchpadGestureMode{ static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce) };
     std::atomic<bool> hasTouchpadHardware{ false };
@@ -142,20 +171,103 @@ struct HotkeyMonitor::Impl {
     std::atomic<bool> swallowedF22Down{ false };
     std::atomic<bool> swallowedTouchpadMidDown{ false };
 
-    void refreshForegroundGameCache() {
-        HWND fg = GetForegroundWindow();
-        cachedFgHwnd.store(fg, std::memory_order_relaxed);
-        fullscreenGameActive.store(platform::win32::isGameOrFullscreenForeground(fg),
-                                   std::memory_order_relaxed);
+    static void CALLBACK sysWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
+                                         LONG idObject, LONG, DWORD, DWORD) {
+        if (idObject != OBJID_WINDOW) return;
+        if (event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MOVESIZEEND) return;
+        if (event == EVENT_SYSTEM_MOVESIZEEND && hwnd != nullptr && hwnd != GetForegroundWindow()) {
+            return;
+        }
+        if (platform::win32::cursorState().refreshForegroundAndRouting()) {
+            if (Impl* self = sInstance.load(std::memory_order_acquire)) {
+                self->requestSyncHooks();
+            }
+        }
     }
 
-    static void CALLBACK fgWinEventProc(HWINEVENTHOOK, DWORD event, HWND,
-                                        LONG idObject, LONG, DWORD, DWORD) {
-        if (event != EVENT_SYSTEM_FOREGROUND || idObject != OBJID_WINDOW) return;
-        if (Impl* self = sInstance.load(std::memory_order_acquire)) {
-            self->refreshForegroundGameCache();
-            self->syncHooksOnHookThread(false);
+    static void CALLBACK cursorWinEventProc(HWINEVENTHOOK, DWORD, HWND,
+                                            LONG idObject, LONG, DWORD, DWORD) {
+        if (idObject != OBJID_CURSOR) return;
+        if (platform::win32::cursorState().refreshCursorLock()) {
+            if (Impl* self = sInstance.load(std::memory_order_acquire)) {
+                self->requestSyncHooks();
+            }
         }
+    }
+
+    void installWinEventHooksOnCallerThread() {
+        uninstallWinEventHooksOnCallerThread();
+        winEventThreadId = GetCurrentThreadId();
+        constexpr DWORD kFlags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        fgEventHook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, sysWinEventProc, 0, 0, kFlags);
+        moveSizeEventHook = SetWinEventHook(
+            EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, sysWinEventProc, 0, 0, kFlags);
+        cursorEventHook = SetWinEventHook(
+            EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, cursorWinEventProc, 0, 0, kFlags);
+    }
+
+    void uninstallWinEventHooksOnCallerThread() {
+        if (winEventThreadId != 0 && GetCurrentThreadId() == winEventThreadId) {
+            if (cursorEventHook)   { UnhookWinEvent(cursorEventHook);   cursorEventHook = nullptr; }
+            if (moveSizeEventHook) { UnhookWinEvent(moveSizeEventHook); moveSizeEventHook = nullptr; }
+            if (fgEventHook)       { UnhookWinEvent(fgEventHook);       fgEventHook = nullptr; }
+            winEventThreadId = 0;
+        }
+    }
+
+    void rebuildConfiguredNonModVksOnHookThread(const HookConfig& hc) {
+        configuredNonModCount = 0;
+        lastSkippedNonModVk = 0;
+        auto addSlice = [&](const uint8_t* arr, uint8_t cnt) {
+            for (uint8_t i = 0; i < cnt; ++i) {
+                const uint8_t vk = arr[i];
+                if (vk == 0 || isModifierVkWin32(vk) || isMouseButtonVkWin32(vk)) continue;
+                bool dup = false;
+                for (uint8_t k = 0; k < configuredNonModCount; ++k) {
+                    if (configuredNonModVks[k] == vk) { dup = true; break; }
+                }
+                if (!dup && configuredNonModCount < static_cast<uint8_t>(std::size(configuredNonModVks))) {
+                    configuredNonModVks[configuredNonModCount++] = vk;
+                }
+            }
+        };
+        addSlice(hc.targetVks, hc.targetCount);
+        if (hc.paragraphEnabled) addSlice(hc.paraShortcutVks, hc.paraShortcutCount);
+        addSlice(hc.captionShortcutVks, hc.captionShortcutCount);
+    }
+
+    bool isLiveCursorVisible() const {
+        return !platform::win32::cursorState().mouselookCursorLocked.load(std::memory_order_acquire);
+    }
+
+    bool isSnipCurrentlyActive() {
+        if (snipActive.load(std::memory_order_acquire)) {
+            HWND veil = FindWindowW(L"HoverDict_SnipVeilWnd", nullptr);
+            if (veil && IsWindowVisible(veil)) return true;
+            snipActive.store(false, std::memory_order_release);
+        }
+        return false;
+    }
+
+    bool computeWantMouse(const PopupSnapshot& snap, const HotkeyOps& ops) const {
+        return platform::win32::cursorState().inactiveWheelRoutingEnabled.load(std::memory_order_relaxed)
+            ? state.needsMouseButtonTapMac(snap, &ops)
+            : state.needsMouseHook(snap, &ops);
+    }
+
+    void updateMoveTrackingOnHookThread(bool nextWantMove) {
+        const bool prev = wantMouseMove.exchange(nextWantMove, std::memory_order_acq_rel);
+        if (!nextWantMove || !prev) {
+            hasLastMovePt = false;
+        }
+    }
+
+    void syncPredicatesOnHookThread(const PopupSnapshot& snap) {
+        const bool snip = isSnipCurrentlyActive();
+        wantAllKeys.store(state.needsKeyDownUpTap(snap, snip), std::memory_order_release);
+        updateMoveTrackingOnHookThread(state.needsMouseMoveTracking(snap));
+        hasActiveHookState.store(state.hasActiveState(), std::memory_order_release);
     }
 
     bool isTouchpadLookupSuppressedInGame() const {
@@ -164,8 +276,9 @@ struct HotkeyMonitor::Impl {
             const bool curVis = !testHooks->isCursorVisible || testHooks->isCursorVisible(testHooks->ctx);
             return inGame && !curVis;
         }
-        return fullscreenGameActive.load(std::memory_order_relaxed) &&
-               !platform::win32::isHardwareCursorVisible();
+        const auto& cs = platform::win32::cursorState();
+        return cs.fullscreenGameActive.load(std::memory_order_relaxed) &&
+               cs.mouselookCursorLocked.load(std::memory_order_relaxed);
     }
 
     void tryEmitTouchpadLookup(int sourceId, PointI pt, uint64_t cooldownMs) {
@@ -215,6 +328,7 @@ struct HotkeyMonitor::Impl {
             },
             [](void* ctx, const HookEvent& ev) {
                 auto* s = static_cast<Impl*>(ctx);
+                if (ev.kind == HookEventKind::Dismiss) s->dismissEmittedInMove = true;
                 if (s->testHooks && s->testHooks->postEvent) { s->testHooks->postEvent(s->testHooks->ctx, ev); return; }
                 if (s->onEvent) s->onEvent(ev);
             },
@@ -260,29 +374,22 @@ struct HotkeyMonitor::Impl {
             [](void* ctx) -> bool {
                 auto* s = static_cast<Impl*>(ctx);
                 if (s->testHooks && s->testHooks->isCursorVisible) return s->testHooks->isCursorVisible(s->testHooks->ctx);
-                return platform::win32::isHardwareCursorVisible();
+                return s->isLiveCursorVisible();
             },
             [](void* ctx) -> bool {
                 auto* s = static_cast<Impl*>(ctx);
                 if (s->testHooks && s->testHooks->isFullscreenGameActive) return s->testHooks->isFullscreenGameActive(s->testHooks->ctx);
-                return s->fullscreenGameActive.load(std::memory_order_relaxed);
+                return platform::win32::cursorState().fullscreenGameActive.load(std::memory_order_relaxed);
             },
             [](void* ctx, PointI pt) -> bool {
                 auto* s = static_cast<Impl*>(ctx);
                 if (s->testHooks && s->testHooks->isCursorCenterWarp) return s->testHooks->isCursorCenterWarp(s->testHooks->ctx, pt);
-                if (!s->fullscreenGameActive.load(std::memory_order_relaxed)) return false;
-                HWND fg = s->cachedFgHwnd.load(std::memory_order_relaxed);
-                return platform::win32::isCursorPinnedNearWindowCenter(fg, POINT{ pt.x, pt.y }, 24);
+                return platform::win32::cursorState().isPointNearForegroundGameCenter(pt.x, pt.y, 24);
             },
             [](void* ctx) -> bool {
                 auto* s = static_cast<Impl*>(ctx);
                 if (s->testHooks && s->testHooks->isSnipActive) return s->testHooks->isSnipActive(s->testHooks->ctx);
-                if (s->snipActive.load(std::memory_order_acquire)) {
-                    HWND veil = FindWindowW(L"HoverDict_SnipVeilWnd", nullptr);
-                    if (veil && IsWindowVisible(veil)) return true;
-                    s->snipActive.store(false, std::memory_order_release);
-                }
-                return false;
+                return s->isSnipCurrentlyActive();
             }
         };
     }
@@ -292,9 +399,9 @@ struct HotkeyMonitor::Impl {
         const bool wantKb = state.isEnabled();
         PopupSnapshot snap{};
         popupStore.readLockFree(snap);
-        wantMouseMove.store(state.needsMouseMoveTracking(snap), std::memory_order_release);
+        syncPredicatesOnHookThread(snap);
         const HotkeyOps ops = makeOps();
-        const bool wantMouse = state.needsMouseHook(snap, &ops);
+        const bool wantMouse = computeWantMouse(snap, ops);
 
         bool ok = true;
         HINSTANCE hInst = GetModuleHandleW(nullptr);
@@ -322,13 +429,16 @@ struct HotkeyMonitor::Impl {
             (touchpadGestureMode.load(std::memory_order_acquire) == static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce));
         if (HWND hw = hookHwnd.load(std::memory_order_acquire)) {
             touchpadInput.setEnabled(hw, wantTouchpad);
+            if (!wantTouchpad) sawTouchpadActivity.store(false, std::memory_order_release);
         }
         return ok;
     }
 
     void uninstallHooks() {
-        wantMouseMove.store(false, std::memory_order_release);
+        wantAllKeys.store(false, std::memory_order_release);
+        updateMoveTrackingOnHookThread(false);
         touchpadInput.setEnabled(hookHwnd.load(std::memory_order_acquire), false);
+        sawTouchpadActivity.store(false, std::memory_order_release);
         if (kbHook) { UnhookWindowsHookEx(kbHook); kbHook = nullptr; }
         if (mouseHook) { UnhookWindowsHookEx(mouseHook); mouseHook = nullptr; }
     }
@@ -349,15 +459,13 @@ struct HotkeyMonitor::Impl {
         if (!hw) { *outOk = false; SetEvent(readyEvent); return; }
 
         hookHwnd.store(hw, std::memory_order_release);
-        refreshForegroundGameCache();
+        rebuildConfiguredNonModVksOnHookThread(initialCfg);
+        hasLastMovePt = false;
         state.reset(initialCfg, true);
         sInstance.store(this, std::memory_order_release);
-        fgEventHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
-                                      fgWinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
         if (!syncHooksOnHookThread(true)) {
             logErr("Failed to install global keyboard/mouse hooks on hook thread");
-            if (fgEventHook) { UnhookWinEvent(fgEventHook); fgEventHook = nullptr; }
             uninstallHooks();
             sInstance.store(nullptr, std::memory_order_release);
             DestroyWindow(hw);
@@ -379,7 +487,6 @@ struct HotkeyMonitor::Impl {
         state.cancelActiveRegionDrag(makeOps());
         state.cancelPendingHold(makeOps());
         state.cancelDeferredAutoLeave(makeOps());
-        if (fgEventHook) { UnhookWinEvent(fgEventHook); fgEventHook = nullptr; }
         uninstallHooks();
         Impl* expected = this;
         sInstance.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
@@ -399,6 +506,7 @@ struct HotkeyMonitor::Impl {
             if (msg == WM_INPUT) {
                 if (self->state.isEnabled() &&
                     self->touchpadGestureMode.load(std::memory_order_acquire) == static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce)) {
+                    self->sawTouchpadActivity.store(true, std::memory_order_relaxed);
                     const uint64_t now = GetTickCount64();
                     if (self->touchpadInput.handleRawInput(reinterpret_cast<HRAWINPUT>(lParam), now) ==
                         TouchpadGestureEvent::ThreeFingerTap) {
@@ -426,11 +534,13 @@ struct HotkeyMonitor::Impl {
                 return 0;
             }
             if (msg == WM_TIMER && wParam == kHoldTimerId) {
+                KillTimer(hwnd, wParam);
                 self->state.onHoldTimer(self->makeOps());
                 self->syncHooksOnHookThread(false);
                 return 0;
             }
             if (msg == WM_TIMER && wParam == kDismissTimerId) {
+                KillTimer(hwnd, wParam);
                 self->state.onDismissTimer(self->makeOps());
                 self->syncHooksOnHookThread(false);
                 return 0;
@@ -441,6 +551,7 @@ struct HotkeyMonitor::Impl {
                 self->state.cancelActiveRegionDrag(self->makeOps());
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.cancelDeferredAutoLeave(self->makeOps());
+                self->rebuildConfiguredNonModVksOnHookThread(next);
                 self->state.reset(next, false);
                 self->syncHooksOnHookThread(false);
                 return 0;
@@ -449,7 +560,9 @@ struct HotkeyMonitor::Impl {
                 self->state.cancelActiveRegionDrag(self->makeOps());
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.resetKeys();
+                self->lastSkippedNonModVk = 0;
                 self->touchpadInput.reset();
+                self->sawTouchpadActivity.store(false, std::memory_order_release);
                 self->swallowedF22Down.store(false, std::memory_order_release);
                 self->swallowedTouchpadMidDown.store(false, std::memory_order_release);
                 self->syncHooksOnHookThread(false);
@@ -459,7 +572,9 @@ struct HotkeyMonitor::Impl {
                 self->state.cancelActiveRegionDrag(self->makeOps());
                 self->state.cancelPendingHold(self->makeOps());
                 self->state.resetKeys();
+                self->lastSkippedNonModVk = 0;
                 self->touchpadInput.reset();
+                self->sawTouchpadActivity.store(false, std::memory_order_release);
                 self->swallowedF22Down.store(false, std::memory_order_release);
                 self->swallowedTouchpadMidDown.store(false, std::memory_order_release);
                 if (!self->syncHooksOnHookThread(true)) logWarn("Hook reinstall partially failed after resume/unlock");
@@ -467,7 +582,7 @@ struct HotkeyMonitor::Impl {
             }
             if (msg == WM_HOOK_SYNC_HOOKS) {
                 self->syncHooksPending.store(false, std::memory_order_release);
-                self->refreshForegroundGameCache();
+                self->hasLastMovePt = false;
                 self->state.onPopupStateChanged(self->makeOps());
                 self->syncHooksOnHookThread(false);
                 return 0;
@@ -496,38 +611,77 @@ struct HotkeyMonitor::Impl {
                     const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
                     const bool isUp   = (wParam == WM_KEYUP   || wParam == WM_SYSKEYUP);
                     if (isDown || isUp) {
+                        if (isDown) {
+                            platform::win32::cursorState().notifyHighlightInputActivity();
+                        }
+                        const DWORD vk = kb->vkCode;
+
                         // Intercept Windows Precision / legacy touchpad synthetic 3-finger tap (Ctrl+Shift+Win+F22)
                         // so HoverDict triggers cleanly and suppresses the default Windows Search popover.
-                        if (kb->vkCode == VK_F22 && self->state.isEnabled() &&
-                            !self->isTouchpadLookupSuppressedInGame() &&
-                            self->touchpadGestureMode.load(std::memory_order_acquire) == static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce)) {
-                            const uint64_t now = GetTickCount64();
-                            const uint64_t hidTap = self->lastHidTapMs.load(std::memory_order_acquire);
-                            const bool recentHidTap = (hidTap != 0 && now >= hidTap && (now - hidTap) <= 160ULL);
-                            const bool winTapChord =
-                                isCanonicalVkPhysicallyDownWin32(KeyCode::Super) &&
-                                isCanonicalVkPhysicallyDownWin32(KeyCode::Control) &&
-                                isCanonicalVkPhysicallyDownWin32(KeyCode::Shift);
-                            if (isDown && (recentHidTap || (winTapChord && self->hasTouchpadHardware.load(std::memory_order_acquire)))) {
-                                self->swallowedF22Down.store(true, std::memory_order_release);
-                                POINT pt{};
-                                GetCursorPos(&pt);
-                                self->state.cancelPendingHold(self->makeOps());
-                                self->tryEmitTouchpadLookup(1, { pt.x, pt.y }, 260ULL);
-                                return 1;
-                            }
+                        if (vk == VK_F22) {
                             if (isUp && self->swallowedF22Down.exchange(false, std::memory_order_acq_rel)) {
                                 return 1;
                             }
+                            if (isDown && self->state.isEnabled() &&
+                                !self->isTouchpadLookupSuppressedInGame() &&
+                                self->touchpadGestureMode.load(std::memory_order_acquire) ==
+                                    static_cast<int>(TouchpadLookupMode::ThreeFingerOrForce)) {
+                                const uint64_t now = GetTickCount64();
+                                const uint64_t hidTap = self->lastHidTapMs.load(std::memory_order_acquire);
+                                const bool recentHidTap = (hidTap != 0 && now >= hidTap && (now - hidTap) <= 160ULL);
+                                const bool winTapChord =
+                                    isCanonicalVkPhysicallyDownWin32(KeyCode::Super) &&
+                                    isCanonicalVkPhysicallyDownWin32(KeyCode::Control) &&
+                                    isCanonicalVkPhysicallyDownWin32(KeyCode::Shift);
+                                if (recentHidTap || (winTapChord && self->hasTouchpadHardware.load(std::memory_order_acquire))) {
+                                    self->swallowedF22Down.store(true, std::memory_order_release);
+                                    POINT pt{};
+                                    GetCursorPos(&pt);
+                                    self->state.cancelPendingHold(self->makeOps());
+                                    self->tryEmitTouchpadLookup(1, { pt.x, pt.y }, 260ULL);
+                                    return 1;
+                                }
+                            }
                         }
 
-                        KeyEvent kev{ static_cast<int>(kb->vkCode), isDown };
+                        const bool wantAll = self->wantAllKeys.load(std::memory_order_relaxed);
+                        if (!wantAll && !isModifierVkWin32(vk)) {
+                            if (isDown) {
+                                if (vk > 0 && vk < 256 && vk != KeyCode::Escape) {
+                                    self->lastSkippedNonModVk = static_cast<uint8_t>(vk);
+                                }
+                            } else if (vk == self->lastSkippedNonModVk) {
+                                self->lastSkippedNonModVk = 0;
+                            }
+                            return CallNextHookEx(nullptr, code, wParam, lParam);
+                        }
+
                         const HotkeyOps ops = self->makeOps();
+                        if (isDown && !wantAll) {
+                            for (uint8_t i = 0; i < self->configuredNonModCount; ++i) {
+                                const uint8_t pvk = self->configuredNonModVks[i];
+                                if ((GetAsyncKeyState(pvk) & 0x8000) != 0) {
+                                    self->state.handleKey({ static_cast<int>(pvk), true }, ops);
+                                }
+                            }
+                            const uint8_t extraVk = self->lastSkippedNonModVk;
+                            if (extraVk != 0) {
+                                bool dup = false;
+                                for (uint8_t i = 0; i < self->configuredNonModCount; ++i) {
+                                    if (self->configuredNonModVks[i] == extraVk) { dup = true; break; }
+                                }
+                                if (!dup && (GetAsyncKeyState(extraVk) & 0x8000) != 0) {
+                                    self->state.handleKey({ static_cast<int>(extraVk), true }, ops);
+                                }
+                            }
+                        }
+
+                        KeyEvent kev{ static_cast<int>(vk), isDown };
                         const bool swallow = self->state.handleKey(kev, ops);
                         PopupSnapshot snap{};
                         self->popupStore.readLockFree(snap);
-                        self->wantMouseMove.store(self->state.needsMouseMoveTracking(snap), std::memory_order_release);
-                        const bool wantMouse = self->state.needsMouseHook(snap, &ops);
+                        self->syncPredicatesOnHookThread(snap);
+                        const bool wantMouse = self->computeWantMouse(snap, ops);
                         if (wantMouse && !self->mouseHook) {
                             // Install synchronously on hookThread so modifier+mouse triggers
                             // (e.g. Alt+LeftDrag) catch the very next click without queue race.
@@ -546,14 +700,46 @@ struct HotkeyMonitor::Impl {
     static LRESULT CALLBACK mouseProc(int code, WPARAM wParam, LPARAM lParam) {
         if (code == HC_ACTION) {
             if (Impl* self = sInstance.load(std::memory_order_relaxed)) {
-                // Single-instruction standby exit for high-frequency WM_MOUSEMOVE events when no
-                // hold/drag/auto-dismiss tracking is active: zero seqlock or struct overhead.
-                if (wParam == WM_MOUSEMOVE && !self->wantMouseMove.load(std::memory_order_relaxed)) {
+                if (wParam == WM_MOUSEMOVE) {
+                    // Single-instruction standby exit when no hold/drag/auto-dismiss tracking is active.
+                    if (!self->wantMouseMove.load(std::memory_order_relaxed)) {
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    if (auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)) {
+                        if (ms->dwExtraInfo == kReplayMouseExtraInfo) {
+                            return CallNextHookEx(nullptr, code, wParam, lParam);
+                        }
+                        // Sub-pixel high-Hz (4-8 kHz) deduplication on identical integer screen pixels.
+                        if (self->hasLastMovePt &&
+                            ms->pt.x == self->lastMovePt.x &&
+                            ms->pt.y == self->lastMovePt.y) {
+                            return CallNextHookEx(nullptr, code, wParam, lParam);
+                        }
+                        self->lastMovePt = ms->pt;
+                        self->hasLastMovePt = true;
+
+                        MouseEvent mev{};
+                        mev.kind = MouseEventKind::Move;
+                        mev.point = { ms->pt.x, ms->pt.y };
+                        self->dismissEmittedInMove = false;
+                        self->state.handleMouse(mev, self->makeOps());
+                        if (self->dismissEmittedInMove &&
+                            !self->state.isHoldPending() &&
+                            !self->state.isRegionDragActive()) {
+                            self->updateMoveTrackingOnHookThread(false);
+                        }
+                    }
                     return CallNextHookEx(nullptr, code, wParam, lParam);
                 }
+
                 if (auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)) {
                     if (ms->dwExtraInfo == kReplayMouseExtraInfo) {
                         return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    if (wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL ||
+                        wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN ||
+                        wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN) {
+                        platform::win32::cursorState().notifyHighlightInputActivity();
                     }
                     if (wParam == WM_MBUTTONDOWN) {
                         // Suppress synthetic Windows middle-click injected right after a HID 3-finger tap
@@ -574,9 +760,8 @@ struct HotkeyMonitor::Impl {
                         const bool swallow = self->state.handleMouse(mev, ops);
                         PopupSnapshot snap{};
                         self->popupStore.readLockFree(snap);
-                        self->wantMouseMove.store(self->state.needsMouseMoveTracking(snap), std::memory_order_release);
-                        if (wParam != WM_MOUSEMOVE &&
-                            self->state.needsMouseHook(snap, &ops) != (self->mouseHook != nullptr)) {
+                        self->syncPredicatesOnHookThread(snap);
+                        if (self->computeWantMouse(snap, ops) != (self->mouseHook != nullptr)) {
                             self->requestSyncHooks();
                         }
                         if (swallow) return 1;
@@ -596,10 +781,13 @@ HotkeyMonitor::~HotkeyMonitor() { stop(); }
 bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
     stop();
     impl_->onEvent = std::move(onEvent);
+    impl_->lastConfig = cfg;
+    impl_->hasLastConfig = true;
     impl_->testHooks = nullptr;
     impl_->hasTouchpadHardware.store(platform::detectTouchpadCapabilities().hasTouchpad, std::memory_order_release);
     impl_->touchpadGestureMode.store(static_cast<int>(parseTouchpadLookupMode(cfg.trackpadLookupGesture)),
                                      std::memory_order_release);
+    platform::win32::cursorState().refreshForegroundAndRouting();
     HookConfig initialCfg = HotkeyStateMachine::buildHookConfig(cfg);
 
     HANDLE readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -612,11 +800,15 @@ bool HotkeyMonitor::start(EventCallback onEvent, const AppConfig& cfg) {
     WaitForSingleObject(readyEvent, 5000);
     CloseHandle(readyEvent);
     if (!ok) { stop(); return false; }
+
+    impl_->installWinEventHooksOnCallerThread();
     return true;
 }
 
 void HotkeyMonitor::stop() {
     if (!impl_) return;
+    impl_->hasLastConfig = false;
+    impl_->uninstallWinEventHooksOnCallerThread();
     HWND hw = impl_->hookHwnd.load(std::memory_order_acquire);
     DWORD tid = impl_->hookThreadId.load(std::memory_order_acquire);
     if (hw) PostMessageW(hw, Impl::WM_HOOK_SHUTDOWN, 0, 0);
@@ -625,10 +817,33 @@ void HotkeyMonitor::stop() {
     impl_->hookHwnd.store(nullptr, std::memory_order_release);
     impl_->hookThreadId.store(0, std::memory_order_release);
     impl_->syncHooksPending.store(false, std::memory_order_release);
+    impl_->wantAllKeys.store(false, std::memory_order_release);
+    impl_->wantMouseMove.store(false, std::memory_order_release);
+    impl_->hasActiveHookState.store(false, std::memory_order_release);
+    impl_->sawTouchpadActivity.store(false, std::memory_order_release);
+    impl_->swallowedF22Down.store(false, std::memory_order_release);
+    impl_->swallowedTouchpadMidDown.store(false, std::memory_order_release);
     impl_->onEvent = nullptr;
 }
 
 void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
+    if (impl_->hasLastConfig) {
+        const auto& prev = impl_->lastConfig;
+        const bool same =
+            (prev.enabled == cfg.enabled) &&
+            (prev.shortcutVks == cfg.shortcutVks) &&
+            (prev.holdMs == cfg.holdMs) &&
+            (prev.autoDismissOnLeave == cfg.autoDismissOnLeave) &&
+            (prev.paragraphTranslateEnabled == cfg.paragraphTranslateEnabled) &&
+            (prev.paragraphDragVks == cfg.paragraphDragVks) &&
+            (prev.paragraphShortcutVks == cfg.paragraphShortcutVks) &&
+            (prev.captionShortcutVks == cfg.captionShortcutVks) &&
+            (prev.trackpadLookupGesture == cfg.trackpadLookupGesture) &&
+            (prev.prefetchMode == cfg.prefetchMode);
+        if (same) return;
+    }
+    impl_->lastConfig = cfg;
+    impl_->hasLastConfig = true;
     impl_->touchpadGestureMode.store(static_cast<int>(parseTouchpadLookupMode(cfg.trackpadLookupGesture)),
                                      std::memory_order_release);
     {
@@ -641,12 +856,21 @@ void HotkeyMonitor::updateConfig(const AppConfig& cfg) {
 }
 
 void HotkeyMonitor::resetKeyState() {
+    if (!impl_) return;
+    if (!impl_->hasActiveHookState.load(std::memory_order_acquire) &&
+        !impl_->sawTouchpadActivity.load(std::memory_order_acquire) &&
+        !impl_->swallowedF22Down.load(std::memory_order_acquire) &&
+        !impl_->swallowedTouchpadMidDown.load(std::memory_order_acquire)) {
+        return;
+    }
     if (HWND hw = impl_->hookHwnd.load(std::memory_order_acquire)) {
         PostMessageW(hw, Impl::WM_HOOK_RESET_KEYS, 0, 0);
     }
 }
 
 void HotkeyMonitor::resetAndReinstall() {
+    if (!impl_) return;
+    platform::win32::cursorState().refreshForegroundAndRouting();
     if (HWND hw = impl_->hookHwnd.load(std::memory_order_acquire)) {
         PostMessageW(hw, Impl::WM_HOOK_RESET_AND_REINSTALL, 0, 0);
     }
@@ -671,7 +895,13 @@ void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const 
 }
 
 void HotkeyMonitor::setSnipActive(bool active) {
-    if (impl_) impl_->snipActive.store(active, std::memory_order_release);
+    if (!impl_) return;
+    impl_->snipActive.store(active, std::memory_order_release);
+    if (active) {
+        impl_->wantAllKeys.store(true, std::memory_order_release);
+    } else if (!impl_->testHooks) {
+        impl_->requestSyncHooks();
+    }
 }
 
 void HotkeyMonitor::notifyWorkspaceChanged(int64_t /*frontPid*/, const std::string& /*bundleIdUtf8*/) {}

@@ -6,6 +6,11 @@
 
 namespace hoverdict {
 
+// Returns true when the current thread belongs to an isolated hidden `--qa-test` desktop
+// (`HoverDict_QA_*`), where physical-monitor GPU capture (WGC / DXGI Output Duplication) must
+// remain disabled so it never leaks pixels from the interactive user desktop.
+bool isRunningOnHiddenQaDesktop();
+
 // Returns true on Windows 11+ (Build >= 22000) visible desktops where borderless
 // `Windows.Graphics.Capture` (`IsBorderRequired(false)`) is natively supported.
 bool isBorderlessWgcSupportedWin11();

@@ -30,49 +30,54 @@ RegionSelectionOverlay::RegionSelectionOverlay() = default;
 RegionSelectionOverlay::~RegionSelectionOverlay() { destroy(); }
 
 bool RegionSelectionOverlay::create(HINSTANCE hInst) {
-    if (!boxSurf_.initMinimal(false)) {
-        logErr("RegionSelectionOverlay: failed to init box Direct2D surface");
-        return false;
-    }
-    if (!hintSurf_.init(UiLang::En)) {
-        logErr("RegionSelectionOverlay: failed to init hint Direct2D surface");
-        return false;
-    }
-    veilBrush_ = CreateSolidBrush(RGB(10, 14, 22));
+    hInst_ = hInst;
+    return true;
+}
+
+bool RegionSelectionOverlay::ensureWindowsCreated() {
+    if (boxHwnd_ && veilHwnd_ && hintHwnd_) return true;
+    if (!hInst_) hInst_ = GetModuleHandleW(nullptr);
+    if (!veilBrush_) veilBrush_ = CreateSolidBrush(RGB(10, 14, 22));
 
     WNDCLASSEXW wcBox{
         sizeof(wcBox), 0,
         ui::windowThunk<RegionSelectionOverlay, &RegionSelectionOverlay::boxHwnd_, &RegionSelectionOverlay::handleBoxMessage>,
-        0, 0, hInst, nullptr, nullptr, nullptr, nullptr, kBoxClassName, nullptr
+        0, 0, hInst_, nullptr, nullptr, nullptr, nullptr, kBoxClassName, nullptr
     };
     RegisterClassExW(&wcBox);
 
     WNDCLASSEXW wcVeil{
         sizeof(wcVeil), 0,
         ui::windowThunk<RegionSelectionOverlay, &RegionSelectionOverlay::veilHwnd_, &RegionSelectionOverlay::handleVeilMessage>,
-        0, 0, hInst, nullptr, LoadCursorW(nullptr, IDC_CROSS), nullptr, nullptr, kVeilClassName, nullptr
+        0, 0, hInst_, nullptr, LoadCursorW(nullptr, IDC_CROSS), nullptr, nullptr, kVeilClassName, nullptr
     };
     RegisterClassExW(&wcVeil);
 
     WNDCLASSEXW wcHint{
         sizeof(wcHint), 0,
         ui::windowThunk<RegionSelectionOverlay, &RegionSelectionOverlay::hintHwnd_, &RegionSelectionOverlay::handleHintMessage>,
-        0, 0, hInst, nullptr, nullptr, nullptr, nullptr, kHintClassName, nullptr
+        0, 0, hInst_, nullptr, nullptr, nullptr, nullptr, kHintClassName, nullptr
     };
     RegisterClassExW(&wcHint);
 
-    boxHwnd_ = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        kBoxClassName, L"HoverDictRegionBox", WS_POPUP,
-        0, 0, 1, 1, nullptr, nullptr, hInst, this);
-    veilHwnd_ = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        kVeilClassName, L"HoverDictSnipVeil", WS_POPUP,
-        0, 0, 1, 1, nullptr, nullptr, hInst, this);
-    hintHwnd_ = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-        kHintClassName, L"HoverDictSnipHint", WS_POPUP,
-        0, 0, 1, 1, nullptr, nullptr, hInst, this);
+    if (!boxHwnd_) {
+        boxHwnd_ = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            kBoxClassName, L"HoverDictRegionBox", WS_POPUP,
+            0, 0, 1, 1, nullptr, nullptr, hInst_, this);
+    }
+    if (!veilHwnd_) {
+        veilHwnd_ = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            kVeilClassName, L"HoverDictSnipVeil", WS_POPUP,
+            0, 0, 1, 1, nullptr, nullptr, hInst_, this);
+    }
+    if (!hintHwnd_) {
+        hintHwnd_ = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            kHintClassName, L"HoverDictSnipHint", WS_POPUP,
+            0, 0, 1, 1, nullptr, nullptr, hInst_, this);
+    }
 
     if (!boxHwnd_ || !veilHwnd_ || !hintHwnd_) {
         destroy();
@@ -83,7 +88,7 @@ bool RegionSelectionOverlay::create(HINSTANCE hInst) {
     SetWindowDisplayAffinity(boxHwnd_,  kWdaExcludeFromCapture);
     SetWindowDisplayAffinity(veilHwnd_, kWdaExcludeFromCapture);
     SetWindowDisplayAffinity(hintHwnd_, kWdaExcludeFromCapture);
-    vsyncReady_ = vsyncPacer_.start(boxHwnd_, WM_APP_REGION_VSYNC);
+    if (!vsyncReady_) vsyncReady_ = vsyncPacer_.start(boxHwnd_, WM_APP_REGION_VSYNC);
     return true;
 }
 
@@ -114,6 +119,9 @@ void RegionSelectionOverlay::hideBoxOnly() {
     boxVisible_ = false;
     pendingRect_ = {};
     if (boxHwnd_) ShowWindow(boxHwnd_, SW_HIDE);
+    boxBrush_.Reset();
+    cachedBoxRt_ = nullptr;
+    boxSurf_.releaseTargetOnly();
 }
 
 void RegionSelectionOverlay::stopSnipModeInternal() {
@@ -123,6 +131,7 @@ void RegionSelectionOverlay::stopSnipModeInternal() {
     if (veilHwnd_ && GetCapture() == veilHwnd_) ReleaseCapture();
     if (hintHwnd_) ShowWindow(hintHwnd_, SW_HIDE);
     if (veilHwnd_) ShowWindow(veilHwnd_, SW_HIDE);
+    hintSurf_.releaseTargetOnly();
     if (onSnipHidden_) onSnipHidden_();
 }
 
@@ -144,7 +153,7 @@ bool RegionSelectionOverlay::saveBoxSnapshotPng(const std::wstring& path, uint32
 }
 
 void RegionSelectionOverlay::updateDragRect(const RectI& screenRect, bool dark) {
-    if (!boxHwnd_ || screenRect.empty()) return;
+    if (screenRect.empty() || !ensureWindowsCreated()) return;
     dark_ = dark;
     pendingRect_ = screenRect;
     hasPendingRender_ = true;
@@ -322,7 +331,7 @@ void RegionSelectionOverlay::showHintPill(UiLang uiLang, bool dark) {
 }
 
 void RegionSelectionOverlay::startSnipMode(UiLang uiLang, bool dark) {
-    if (!veilHwnd_ || !boxHwnd_) return;
+    if (!ensureWindowsCreated()) return;
     hideImmediate();
 
     dark_ = dark;

@@ -232,8 +232,11 @@ private:
 
     struct WorkerNode {
         std::thread thread;
+        std::condition_variable cv;
     };
 
+    void wakeIdleWorkersLocked(size_t count = 1);
+    void wakeAllIdleWorkersLocked();
     void resetQueueAndCachesLocked();
     int findBestRunnablePendingLocked() const;
     size_t countRunnablePendingLocked() const;
@@ -249,8 +252,8 @@ private:
 
     mutable std::mutex mu_;
     std::mutex cbEmitMu_; // Lock order: cbEmitMu_ -> stateMu_ -> mu_ (serializes monotonic callbacks)
-    std::condition_variable cv_;
     std::condition_variable retiredCv_;
+    std::vector<WorkerNode*> idleWorkers_; // LIFO (MRU) idle stack so single-job traffic reuses 1 hot worker and lets excess burst threads retire
 
     AppConfig cfgSnap_;
     CaptionTranslateCallbacks cbs_;

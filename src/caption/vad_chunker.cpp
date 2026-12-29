@@ -224,11 +224,6 @@ void VadClauseChunker::processSingleFrame(const int16_t* frame, const ChunkEmitF
     float rms = 0.0f;
     const bool voice = classifyFrameVoice(frame, cfg_.frameSamples, rms);
 
-    FrameMeta meta;
-    meta.samples.assign(frame, frame + cfg_.frameSamples);
-    meta.rms = rms;
-    meta.isVoice = voice;
-
     if (!inSpeech_) {
         if (!voice) {
             ++idleSilenceFrames_;
@@ -238,9 +233,22 @@ void VadClauseChunker::processSingleFrame(const int16_t* frame, const ChunkEmitF
                 nextLeadingOverlapSamples_ = 0;
             }
         }
-        preRoll_.push_back(std::move(meta));
-        while (preRoll_.size() > cfg_.preRollFrames + cfg_.onsetSpeechFrames) {
+        const size_t maxPreRoll = cfg_.preRollFrames + cfg_.onsetSpeechFrames;
+        if (preRoll_.size() >= maxPreRoll && maxPreRoll > 0) {
+            FrameMeta recycled = std::move(preRoll_.front());
             preRoll_.pop_front();
+            while (preRoll_.size() >= maxPreRoll) preRoll_.pop_front();
+            recycled.samples.assign(frame, frame + cfg_.frameSamples);
+            recycled.rms = rms;
+            recycled.isVoice = voice;
+            recycled.emittedInPrevChunk = false;
+            preRoll_.push_back(std::move(recycled));
+        } else if (maxPreRoll > 0) {
+            FrameMeta meta;
+            meta.samples.assign(frame, frame + cfg_.frameSamples);
+            meta.rms = rms;
+            meta.isVoice = voice;
+            preRoll_.push_back(std::move(meta));
         }
         if (voice) {
             ++consecutiveVoice_;
@@ -266,6 +274,10 @@ void VadClauseChunker::processSingleFrame(const int16_t* frame, const ChunkEmitF
     }
 
     // Active speech state
+    FrameMeta meta;
+    meta.samples.assign(frame, frame + cfg_.frameSamples);
+    meta.rms = rms;
+    meta.isVoice = voice;
     if (voice) {
         ++activeVoiceCount_;
         consecutiveSilence_ = 0;

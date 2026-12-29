@@ -1,4 +1,5 @@
 #include "caption/realtime_caption_session.h"
+#include "common/cancel_signal.h"
 #include "caption/caption_reconciler.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
@@ -97,6 +98,37 @@ std::string RealtimeCaptionSession::activeModelName() const {
     return activeModelName_;
 }
 
+void RealtimeCaptionSession::notifyLoopWake() {
+    {
+        std::lock_guard<std::mutex> qlk(queueMu_);
+        innerWake_ = true;
+    }
+    queueCv_.notify_all();
+}
+
+uint64_t RealtimeCaptionSession::nextProtocolFlushDeadlineMs(GeminiLiveWireMode wireMode) {
+    std::lock_guard<std::mutex> plk(parseMu_);
+    if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) {
+        if (!openaiCompleted_.empty() && activeOpenAiItemRxMs_ > 0) {
+            return activeOpenAiItemRxMs_ + 2500ULL;
+        }
+        return 0ULL;
+    }
+    if (wireMode == GeminiLiveWireMode::LiveTranslate) {
+        if (!liveTransInAccum_.empty() && !hearingSpeech_.load(std::memory_order_acquire) &&
+            liveTransLastUpdateMs_ > 0) {
+            const bool sameLang = !liveTransLastInLang_.empty() &&
+                                  bcp47MatchesTargetLanguage(liveTransLastInLang_, cfg_.targetLanguageCode);
+            const uint64_t idleLimitMs = (liveTransInputFinished_ && (!liveTransOutAccum_.empty() || sameLang))
+                ? 1200ULL : 2500ULL;
+            const uint64_t anchorMs = std::max(liveTransLastUpdateMs_,
+                                               lastServerRxMs_.load(std::memory_order_acquire));
+            return anchorMs + idleLimitMs;
+        }
+    }
+    return 0ULL;
+}
+
 void RealtimeCaptionSession::resetPerConnectionParserState() {
     sawServerVadEvent_.store(false, std::memory_order_release);
     serverInActivity_.store(false, std::memory_order_release);
@@ -175,6 +207,7 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
         std::lock_guard<std::mutex> alk(audioMu_);
         chunkAccum_.clear();
         chunkAccum_.reserve(kChunkSamples100Ms * 2);
+        sparePreRollChunk_.clear();
         preRoll_.clear();
         streamAwake_ = false;
         silentChunksSinceVoice_ = activeChunksSinceCommit_ = bgmDipChunks_ = 0;
@@ -186,6 +219,7 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
         std::lock_guard<std::mutex> qlk(queueMu_);
         sendQueue_.clear();
         wakeRequested_ = true;
+        innerWake_ = false;
     }
     resetPerConnectionParserState();
     {
@@ -201,7 +235,7 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
 
 void RealtimeCaptionSession::stop() {
     stopRequested_.store(true, std::memory_order_release);
-    connectCancel_.store(true, std::memory_order_release);
+    signalCancel(connectCancel_);
     running_.store(false, std::memory_order_release);
     connected_.store(false, std::memory_order_release);
     manualVadActive_.store(false, std::memory_order_release);
@@ -214,9 +248,17 @@ void RealtimeCaptionSession::stop() {
         ac = activeConn_;
         sc = standbyConn_;
     }
-    if (ac) { ac->routingActive.store(false, std::memory_order_release); ac->wakeLoop.store(true, std::memory_order_release); ac->cv.notify_all(); }
-    if (sc) { sc->routingActive.store(false, std::memory_order_release); sc->wakeLoop.store(true, std::memory_order_release); sc->cv.notify_all(); }
-    queueCv_.notify_all();
+    if (ac) {
+        ac->routingActive.store(false, std::memory_order_release);
+        { std::lock_guard<std::mutex> wlk(ac->mu); ac->wakeLoop.store(true, std::memory_order_release); }
+        ac->cv.notify_all();
+    }
+    if (sc) {
+        sc->routingActive.store(false, std::memory_order_release);
+        { std::lock_guard<std::mutex> wlk(sc->mu); sc->wakeLoop.store(true, std::memory_order_release); }
+        sc->cv.notify_all();
+    }
+    notifyLoopWake();
     if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
         worker_.join();
     }
@@ -243,7 +285,8 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
 
         size_t consumed = 0;
         while (chunkAccum_.size() - consumed >= kChunkSamples100Ms) {
-            std::vector<int16_t> chunk(
+            std::vector<int16_t> chunk = std::move(sparePreRollChunk_);
+            chunk.assign(
                 chunkAccum_.begin() + static_cast<std::ptrdiff_t>(consumed),
                 chunkAccum_.begin() + static_cast<std::ptrdiff_t>(consumed + kChunkSamples100Ms));
             consumed += kChunkSamples100Ms;
@@ -397,8 +440,11 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
                     }
                 }
             } else {
+                if (preRoll_.size() >= kPreRollChunks) {
+                    sparePreRollChunk_ = std::move(preRoll_.front());
+                    preRoll_.pop_front();
+                }
                 preRoll_.push_back(std::move(chunk));
-                while (preRoll_.size() > kPreRollChunks) preRoll_.pop_front();
             }
         }
         if (consumed > 0) {
@@ -410,10 +456,10 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
         curSilentChunks = streamAwake_ ? effQuietChunks : 99u;
     }
 
-    hearingSpeech_.store(nowHearing, std::memory_order_release);
+    const bool prevHearing = hearingSpeech_.exchange(nowHearing, std::memory_order_acq_rel);
     silentAudioChunks_.store(curSilentChunks, std::memory_order_release);
 
-    if (!toPush.empty()) {
+    if (!toPush.empty() || prevHearing != nowHearing) {
         std::lock_guard<std::mutex> qlk(queueMu_);
         for (auto& item : toPush) {
             while (sendQueue_.size() >= kMaxQueuedChunks) {
@@ -426,9 +472,10 @@ void RealtimeCaptionSession::pushPcm16(const int16_t* samples, size_t count) {
             }
             sendQueue_.push_back(std::move(item));
         }
-        wakeRequested_ = true;
+        if (!toPush.empty()) wakeRequested_ = true;
+        innerWake_ = true;
     }
-    if (!toPush.empty()) queueCv_.notify_one();
+    if (!toPush.empty() || prevHearing != nowHearing) queueCv_.notify_one();
 }
 
 void RealtimeCaptionSession::updatePromptHint(const std::string& promptHint) {
@@ -472,7 +519,7 @@ void RealtimeCaptionSession::updateSessionContext(const std::string& promptHint,
         }
         queueCv_.notify_one();
     } else if (isGeminiRealtimeKind(cfg_.kind) && connected_.load(std::memory_order_acquire)) {
-        queueCv_.notify_one();
+        notifyLoopWake();
     }
 }
 
@@ -615,7 +662,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             }
             if (ev.isSetupComplete) connState->cv.notify_all();
             if (ev.isGoAway) {
-                queueCv_.notify_all();
+                notifyLoopWake();
                 logInfo("RealtimeCaption: Gemini GoAway received (timeLeft=" + ev.goAwayTimeLeft + "); scheduling rollover");
             }
         }
@@ -703,6 +750,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
                     if (upd.isFinal) { serverTrueFinalSeq_.fetch_add(1, std::memory_order_acq_rel); serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel); }
                     emitTurnUpdateLocked(upd);
                 }
+                notifyLoopWake();
             }
             return;
         }
@@ -754,7 +802,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
                     awaitingCommitVadEndOffset_.store(false, std::memory_order_release);
                 }
                 serverVadEndSeq_.fetch_add(1, std::memory_order_acq_rel);
-                queueCv_.notify_all();
+                notifyLoopWake();
             }
             noteServerRx(platform::monotonicMs());
         }
@@ -846,7 +894,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             noteServerRx(nowMs);
             serverTrueFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
             serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
-            queueCv_.notify_all();
+            notifyLoopWake();
             if (!clean.empty()) {
                 emitTurnUpdateLocked(CaptionTurnUpdate{
                     turnId, clean, clean, /*isFinal=*/true, false, {}, /*atomicTurnRow=*/true, lang
@@ -881,7 +929,7 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
             }
             if (emptyManualTurn) {
                 manualEmptyTurnStreak_.fetch_add(1, std::memory_order_acq_rel);
-                queueCv_.notify_all();
+                notifyLoopWake();
             }
             if (emitPauseHint) emitTurnUpdateLocked(pauseUpd);
         }
@@ -891,6 +939,12 @@ void RealtimeCaptionSession::handleIncomingJson(const std::shared_ptr<WsConnStat
     // 3. OpenAI Realtime Transcription (`gpt-live-transcribe`, `gpt-4o-mini-transcribe`)
     if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) {
         handleOpenAiIncomingJson(connState, jsonText);
+        bool hasBufferedCompleted = false;
+        {
+            std::lock_guard<std::mutex> plk(parseMu_);
+            hasBufferedCompleted = !openaiCompleted_.empty() && activeOpenAiItemRxMs_ > 0;
+        }
+        if (hasBufferedCompleted) notifyLoopWake();
     }
 }
 

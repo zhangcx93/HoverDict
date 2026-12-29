@@ -142,6 +142,7 @@ private:
                                         UINT_PTR uid, DWORD_PTR refData);
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
+    bool ensureWindowCreated();
     bool initD2D();
     void rebuildTextFormats();
     void updateThemeAndTitlebar();
@@ -164,6 +165,9 @@ private:
     float currentBodyTopY() const;
     bool isPointInHistoryRail(float x, float y) const;
     void hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& outPillDel, int& outEncSpkIdx) const;
+    RectF hoveredRegionDip(int ctrl, int pillIdx, int encIdx, int encSpkIdx,
+                           const ui::SentenceWordHover& sentHov) const;
+    void invalidateDipRect(const RectF& rDip);
     void refreshHoverAtCursor(bool forceRepaint = false);
     void startAnimPacer();
     void stopAnimPacer();
@@ -191,7 +195,7 @@ private:
                                  bool ellipsisTrim = false);
     static void drawRoundedBox(ID2D1RenderTarget* rt, const RectF& r, float rad,
                                ID2D1Brush* fill, ID2D1Brush* border = nullptr, float sw = 1.0f);
-    void renderToDC(HDC targetDc);
+    void renderToDC(HDC targetDc, const RECT* clipPx = nullptr);
     void drawHistoryRail(ID2D1RenderTarget* rt, const ui::UiPalette& pal, const ui::UiBrushes& br,
                          UiLang uiLang, float topY, float W);
     float drawWelcomeView(ID2D1RenderTarget* rt, const ui::UiPalette& pal, const ui::UiBrushes& br,
@@ -270,6 +274,7 @@ private:
     float railDragStartScrollX_ = 0.0f;
     float lastMouseX_ = -1.0f;
     float lastMouseY_ = -1.0f;
+    POINT lastMouseClientPx_{ -99999, -99999 };
 
     RectF searchBoxRect_{}, clearBtnRect_{}, translateBtnRect_{};
     RectF hoverPillRect_{}, snipBtnRect_{}, captionBtnRect_{}, settingsBtnRect_{};

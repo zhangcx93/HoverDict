@@ -516,27 +516,16 @@ void CaptionWindow::renderFrame(bool isRetry) {
             const float cardSlotAlpha = (bm > 0.01f)
                 ? std::clamp((fillAlpha - transMix) / std::max(0.01f, bm), 0.0f, 1.0f)
                 : 1.0f;
+            const bool primaryTone = (primaryToneMix >= 0.5f);
             const D2D1_COLOR_F cardCol = lerpColorF(cardSec, cardPri, primaryToneMix);
             const bool pureTrans = (transMix >= 0.99f);
-            const bool pureCard = (bm >= 0.99f) && (primaryToneMix <= 0.01f || primaryToneMix >= 0.99f);
+            const bool pureCard = (bm >= 0.99f);
             bool drawnViaBitmap = false;
 
-            if (!fastResizing && (pureTrans || pureCard) && rl.layoutVersion != 0) {
-                const uint64_t lineKey = (rl.segmentId << 1u) | (rl.isTranslation ? 1u : 0u);
-                const D2D1_COLOR_F bakedFg = pureTrans ? transCol : cardCol;
-                uint32_t styleKey = (pureTrans ? 1u : 0u) | (dark_ ? 2u : 0u);
-                if (pureTrans) {
-                    if (transStyle_.drawOutline) styleKey |= 4u;
-                    if (transStyle_.drawShadow) styleKey |= 8u;
-                    if (transStyle_.lineStripAlpha > 0.01f) styleKey |= 32u;
-                    styleKey |= (static_cast<uint32_t>(std::lround(transStyle_.textColor.r * 255.0f)) << 8u) |
-                                (static_cast<uint32_t>(std::lround(transStyle_.textColor.g * 255.0f)) << 16u) |
-                                (static_cast<uint32_t>(std::lround(transStyle_.textColor.b * 255.0f)) << 24u);
-                } else if (primaryToneMix >= 0.5f) {
-                    styleKey |= 16u;
-                }
-
-                auto blitCachedBitmap = [&](ID2D1Bitmap* bmp, float wB, float hB, float padB, bool hasSubRect) {
+            if (!fastResizing && rl.layoutVersion != 0) {
+                auto blitCachedBitmap = [&](ID2D1Bitmap* bmp, float wB, float hB, float padB,
+                                            bool hasSubRect, float opacity) {
+                    if (opacity <= 0.004f) return;
                     const float drawX = lx - padB;
                     const float drawY = ly - padB;
                     const bool pixelAligned = !scrollMoving && !hasGlide &&
@@ -544,47 +533,42 @@ void CaptionWindow::renderFrame(bool isRetry) {
                         std::fabs(drawY * sc - std::round(drawY * sc)) < 0.06f;
                     const D2D1_RECT_F dstR = D2D1::RectF(drawX, drawY, drawX + wB, drawY + hB);
                     const D2D1_RECT_F srcR = D2D1::RectF(0.0f, 0.0f, wB, hB);
-                    rt->DrawBitmap(bmp, dstR, fillAlpha,
+                    rt->DrawBitmap(bmp, dstR, opacity,
                                    pixelAligned ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
                                                 : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                                    hasSubRect ? &srcR : nullptr);
-                    drawnViaBitmap = true;
                 };
 
-                // Fast path 1: 4-slot LRU ActiveLineSurface pool for actively typing lines (prevents
-                // offscreen RT thrashing when 2 rows animate simultaneously on the same track).
-                ActiveLineSurface* hitSlot = nullptr;
-                for (auto& slot : activeLineSurfs_) {
-                    if (slot.bitmap && slot.parentRt == rt &&
-                        slot.key == lineKey && slot.layoutVersion == rl.layoutVersion &&
-                        slot.styleKey == styleKey && std::fabs(slot.dpiScale - sc) <= 1e-3f) {
-                        hitSlot = &slot;
-                        break;
+                auto resolveModeBitmap = [&](bool wantTrans, ID2D1Bitmap*& outBmp,
+                                             float& outW, float& outH, float& outPad, bool& outSubRect) -> bool {
+                    outBmp = nullptr;
+                    const uint64_t lineKey = (((rl.segmentId << 1u) | (rl.isTranslation ? 1u : 0u)) << 1u) |
+                                             (wantTrans ? 1u : 0u);
+                    const D2D1_COLOR_F bakedFg = wantTrans ? transCol : (primaryTone ? cardPri : cardSec);
+                    uint32_t styleKey = (wantTrans ? 1u : 0u) | (dark_ ? 2u : 0u);
+                    if (wantTrans) {
+                        if (transStyle_.drawOutline) styleKey |= 4u;
+                        if (transStyle_.drawShadow) styleKey |= 8u;
+                        if (transStyle_.lineStripAlpha > 0.01f) styleKey |= 32u;
+                        styleKey |= (static_cast<uint32_t>(std::lround(transStyle_.textColor.r * 255.0f)) << 8u) |
+                                    (static_cast<uint32_t>(std::lround(transStyle_.textColor.g * 255.0f)) << 16u) |
+                                    (static_cast<uint32_t>(std::lround(transStyle_.textColor.b * 255.0f)) << 24u);
+                    } else if (primaryTone) {
+                        styleKey |= 16u;
                     }
-                }
-                if (hitSlot) {
-                    hitSlot->lastUsedGen = ++activeSurfUseSeq_;
-                    blitCachedBitmap(hitSlot->bitmap.Get(), hitSlot->widthDip, hitSlot->heightDip,
-                                     hitSlot->padDip, /*hasSubRect=*/true);
-                } else if (state_.textAnim.isLineAnimating(rl.segmentId, rl.isTranslation)) {
-                    ActiveLineSurface* targetSlot = nullptr;
+
                     for (auto& slot : activeLineSurfs_) {
-                        if (slot.key == lineKey) { targetSlot = &slot; break; }
-                    }
-                    if (!targetSlot) {
-                        for (auto& slot : activeLineSurfs_) {
-                            if (!slot.rt || slot.key == 0) { targetSlot = &slot; break; }
+                        if (slot.bitmap && slot.parentRt == rt &&
+                            slot.key == lineKey && slot.layoutVersion == rl.layoutVersion &&
+                            slot.styleKey == styleKey && std::fabs(slot.dpiScale - sc) <= 1e-3f) {
+                            slot.lastUsedGen = ++activeSurfUseSeq_;
+                            outBmp = slot.bitmap.Get();
+                            outW = slot.widthDip; outH = slot.heightDip; outPad = slot.padDip;
+                            outSubRect = true;
+                            return true;
                         }
                     }
-                    if (!targetSlot) {
-                        targetSlot = &activeLineSurfs_[0];
-                        for (size_t si = 1; si < activeLineSurfs_.size(); ++si) {
-                            if (activeLineSurfs_[si].lastUsedGen < targetSlot->lastUsedGen) {
-                                targetSlot = &activeLineSurfs_[si];
-                            }
-                        }
-                    }
-                    auto& activeSlot = *targetSlot;
+
                     const float padDip = std::ceil(5.0f * sc) / sc;
                     const float rawW = std::max(16.0f, std::min(rl.rectDip.width(), rl.contentWidthDip) + 4.0f) + padDip * 2.0f;
                     const float rawH = std::max(14.0f, lh) + padDip * 2.0f;
@@ -593,65 +577,71 @@ void CaptionWindow::renderFrame(bool isRetry) {
                     const float exactDipW = static_cast<float>(pxW) / sc;
                     const float exactDipH = static_cast<float>(pxH) / sc;
 
-                    if (activeSlot.parentRt != rt || !activeSlot.rt || !activeSlot.fgBr || !activeSlot.shBr ||
-                        std::fabs(activeSlot.dpiScale - sc) > 1e-3f ||
-                        activeSlot.capWPx < pxW || activeSlot.capHPx < pxH) {
-                        const UINT prevW = (activeSlot.parentRt == rt && std::fabs(activeSlot.dpiScale - sc) <= 1e-3f) ? activeSlot.capWPx : 0u;
-                        const UINT prevH = (activeSlot.parentRt == rt && std::fabs(activeSlot.dpiScale - sc) <= 1e-3f) ? activeSlot.capHPx : 0u;
-                        activeSlot.reset();
-                        const UINT allocW = std::min<UINT>(4096u, std::max<UINT>(prevW, ((pxW + 127u) / 128u) * 128u));
-                        const UINT allocH = std::min<UINT>(4096u, std::max<UINT>(prevH, ((pxH + 63u) / 64u) * 64u));
-                        const D2D1_SIZE_F aDipSz = D2D1::SizeF(static_cast<float>(allocW) / sc, static_cast<float>(allocH) / sc);
-                        const D2D1_SIZE_U aPxSz = D2D1::SizeU(allocW, allocH);
-                        if (SUCCEEDED(rt->CreateCompatibleRenderTarget(
-                                &aDipSz, &aPxSz, &premulPf, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &activeSlot.rt)) &&
-                            activeSlot.rt &&
-                            SUCCEEDED(activeSlot.rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &activeSlot.fgBr)) &&
-                            SUCCEEDED(activeSlot.rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &activeSlot.shBr)) &&
-                            activeSlot.fgBr && activeSlot.shBr) {
-                            activeSlot.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                            activeSlot.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                            if (textRenderParams_) activeSlot.rt->SetTextRenderingParams(textRenderParams_.Get());
-                            activeSlot.parentRt = rt;
-                            activeSlot.capWPx = allocW;
-                            activeSlot.capHPx = allocH;
-                            activeSlot.dpiScale = sc;
-                        } else {
-                            activeSlot.reset();
+                    if (state_.textAnim.isLineAnimating(rl.segmentId, rl.isTranslation) && (pureTrans || pureCard)) {
+                        ActiveLineSurface* targetSlot = nullptr;
+                        for (auto& slot : activeLineSurfs_) if (slot.key == lineKey) { targetSlot = &slot; break; }
+                        if (!targetSlot) for (auto& slot : activeLineSurfs_) if (!slot.rt || slot.key == 0) { targetSlot = &slot; break; }
+                        if (!targetSlot) {
+                            targetSlot = &activeLineSurfs_[0];
+                            for (size_t si = 1; si < activeLineSurfs_.size(); ++si) {
+                                if (activeLineSurfs_[si].lastUsedGen < targetSlot->lastUsedGen) targetSlot = &activeLineSurfs_[si];
+                            }
                         }
+                        auto& activeSlot = *targetSlot;
+                        if (activeSlot.parentRt != rt || !activeSlot.rt || !activeSlot.fgBr || !activeSlot.shBr ||
+                            std::fabs(activeSlot.dpiScale - sc) > 1e-3f ||
+                            activeSlot.capWPx < pxW || activeSlot.capHPx < pxH) {
+                            const UINT prevW = (activeSlot.parentRt == rt && std::fabs(activeSlot.dpiScale - sc) <= 1e-3f) ? activeSlot.capWPx : 0u;
+                            const UINT prevH = (activeSlot.parentRt == rt && std::fabs(activeSlot.dpiScale - sc) <= 1e-3f) ? activeSlot.capHPx : 0u;
+                            activeSlot.reset();
+                            const UINT allocW = std::min<UINT>(4096u, std::max<UINT>(prevW, ((pxW + 127u) / 128u) * 128u));
+                            const UINT allocH = std::min<UINT>(4096u, std::max<UINT>(prevH, ((pxH + 63u) / 64u) * 64u));
+                            const D2D1_SIZE_F aDipSz = D2D1::SizeF(static_cast<float>(allocW) / sc, static_cast<float>(allocH) / sc);
+                            const D2D1_SIZE_U aPxSz = D2D1::SizeU(allocW, allocH);
+                            if (SUCCEEDED(rt->CreateCompatibleRenderTarget(
+                                    &aDipSz, &aPxSz, &premulPf, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &activeSlot.rt)) &&
+                                activeSlot.rt &&
+                                SUCCEEDED(activeSlot.rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &activeSlot.fgBr)) &&
+                                SUCCEEDED(activeSlot.rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &activeSlot.shBr)) &&
+                                activeSlot.fgBr && activeSlot.shBr) {
+                                activeSlot.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                                activeSlot.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                                if (textRenderParams_) activeSlot.rt->SetTextRenderingParams(textRenderParams_.Get());
+                                activeSlot.parentRt = rt;
+                                activeSlot.capWPx = allocW;
+                                activeSlot.capHPx = allocH;
+                                activeSlot.dpiScale = sc;
+                            } else {
+                                activeSlot.reset();
+                            }
+                        }
+                        if (activeSlot.rt && activeSlot.fgBr && activeSlot.shBr) {
+                            activeSlot.fgBr->SetColor(bakedFg);
+                            if (bakeLineIntoTarget(activeSlot.rt.Get(), activeSlot.fgBr.Get(), activeSlot.shBr.Get(),
+                                                   rl, wantTrans, padDip, pxW, pxH, exactDipW, exactDipH) &&
+                                SUCCEEDED(activeSlot.rt->GetBitmap(&activeSlot.bitmap)) && activeSlot.bitmap) {
+                                activeSlot.key = lineKey;
+                                activeSlot.layoutVersion = rl.layoutVersion;
+                                activeSlot.lastUsedGen = ++activeSurfUseSeq_;
+                                activeSlot.styleKey = styleKey;
+                                activeSlot.widthDip = exactDipW;
+                                activeSlot.heightDip = exactDipH;
+                                activeSlot.padDip = padDip;
+                                outBmp = activeSlot.bitmap.Get();
+                                outW = exactDipW; outH = exactDipH; outPad = padDip;
+                                outSubRect = true;
+                                return true;
+                            }
+                        }
+                        return false;
                     }
 
-                    if (activeSlot.rt && activeSlot.fgBr && activeSlot.shBr) {
-                        activeSlot.fgBr->SetColor(bakedFg);
-                        if (bakeLineIntoTarget(activeSlot.rt.Get(), activeSlot.fgBr.Get(), activeSlot.shBr.Get(),
-                                               rl, pureTrans, padDip, pxW, pxH, exactDipW, exactDipH) &&
-                            SUCCEEDED(activeSlot.rt->GetBitmap(&activeSlot.bitmap)) && activeSlot.bitmap) {
-                            activeSlot.key = lineKey;
-                            activeSlot.layoutVersion = rl.layoutVersion;
-                            activeSlot.lastUsedGen = ++activeSurfUseSeq_;
-                            activeSlot.styleKey = styleKey;
-                            activeSlot.widthDip = exactDipW;
-                            activeSlot.heightDip = exactDipH;
-                            activeSlot.padDip = padDip;
-                            blitCachedBitmap(activeSlot.bitmap.Get(), exactDipW, exactDipH, padDip, /*hasSubRect=*/true);
-                        }
-                    }
-                } else {
-                    // Fast path 2: settled historical lines bake once into tight per-line ID2D1Bitmaps.
                     auto& cached = lineBitmapCache_[lineKey];
                     if (!cached.bitmap || cached.rt != rt || cached.layoutVersion != rl.layoutVersion ||
                         std::fabs(cached.dpiScale - sc) > 1e-3f || cached.styleKey != styleKey) {
                         cached = CachedLineBitmap{};
-                        const float padDip = std::ceil(5.0f * sc) / sc;
-                        const float rawW = std::max(16.0f, std::min(rl.rectDip.width(), rl.contentWidthDip) + 4.0f) + padDip * 2.0f;
-                        const float rawH = std::max(14.0f, lh) + padDip * 2.0f;
-                        const UINT pxW = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::ceil(rawW * sc)), 1, 4096));
-                        const UINT pxH = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::ceil(rawH * sc)), 1, 4096));
-                        const float exactDipW = static_cast<float>(pxW) / sc;
-                        const float exactDipH = static_cast<float>(pxH) / sc;
                         const D2D1_SIZE_F dipSz = D2D1::SizeF(exactDipW, exactDipH);
                         const D2D1_SIZE_U pxSz = D2D1::SizeU(pxW, pxH);
-
                         Microsoft::WRL::ComPtr<ID2D1BitmapRenderTarget> compRt;
                         if (SUCCEEDED(rt->CreateCompatibleRenderTarget(
                                 &dipSz, &pxSz, &premulPf, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, &compRt)) &&
@@ -664,7 +654,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                             compRt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &shBr);
                             if (fgBr &&
                                 bakeLineIntoTarget(compRt.Get(), fgBr.Get(), shBr.Get(),
-                                                   rl, pureTrans, padDip, pxW, pxH, exactDipW, exactDipH) &&
+                                                   rl, wantTrans, padDip, pxW, pxH, exactDipW, exactDipH) &&
                                 SUCCEEDED(compRt->GetBitmap(&cached.bitmap)) && cached.bitmap) {
                                 cached.rt = rt;
                                 cached.layoutVersion = rl.layoutVersion;
@@ -676,11 +666,33 @@ void CaptionWindow::renderFrame(bool isRetry) {
                             }
                         }
                     }
-
                     if (cached.bitmap) {
                         cached.usedRenderGen = curBitmapGen;
-                        blitCachedBitmap(cached.bitmap.Get(), cached.widthDip, cached.heightDip,
-                                         cached.padDip, /*hasSubRect=*/false);
+                        outBmp = cached.bitmap.Get();
+                        outW = cached.widthDip; outH = cached.heightDip; outPad = cached.padDip;
+                        outSubRect = false;
+                        return true;
+                    }
+                    return false;
+                };
+
+                ID2D1Bitmap* bmpA = nullptr;
+                float wA = 0.0f, hA = 0.0f, padA = 0.0f;
+                bool subA = false;
+                if (pureTrans || pureCard) {
+                    if (resolveModeBitmap(pureTrans, bmpA, wA, hA, padA, subA)) {
+                        blitCachedBitmap(bmpA, wA, hA, padA, subA, fillAlpha);
+                        drawnViaBitmap = true;
+                    }
+                } else {
+                    ID2D1Bitmap* bmpT = nullptr;
+                    float wT = 0.0f, hT = 0.0f, padT = 0.0f;
+                    bool subT = false;
+                    if (resolveModeBitmap(false, bmpA, wA, hA, padA, subA) &&
+                        resolveModeBitmap(true, bmpT, wT, hT, padT, subT)) {
+                        blitCachedBitmap(bmpA, wA, hA, padA, subA, cardSlotAlpha * bm);
+                        blitCachedBitmap(bmpT, wT, hT, padT, subT, transMix);
+                        drawnViaBitmap = true;
                     }
                 }
             }
@@ -844,7 +856,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                         telemetry_.hasTransCaret, telemetry_.transCaretX, telemetry_.transCaretY,
                         telemetry_.transCaretAlpha, telemetry_.transCorrectPulse, telemetry_.transSegId);
 
-        if (lineBitmapCache_.size() > 24) {
+        if (lineBitmapCache_.size() > 48) {
             for (auto it = lineBitmapCache_.begin(); it != lineBitmapCache_.end(); ) {
                 if (it->second.usedRenderGen != curBitmapGen) it = lineBitmapCache_.erase(it);
                 else ++it;

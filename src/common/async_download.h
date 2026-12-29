@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/cancel_signal.h"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -119,11 +121,11 @@ public:
     }
 
     void requestCancel() {
-        cancelFlag_.store(true, std::memory_order_release);
+        signalCancel(cancelFlag_);
     }
 
     void cancelAndJoin() {
-        cancelFlag_.store(true, std::memory_order_release);
+        signalCancel(cancelFlag_);
         std::thread t;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -134,6 +136,7 @@ public:
                 t = std::move(worker_);
             }
         }
+        signalCancel(cancelFlag_);
         if (t.joinable()) t.join();
         {
             std::lock_guard<std::mutex> lk(mu_);

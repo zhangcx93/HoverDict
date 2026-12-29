@@ -297,83 +297,124 @@ std::vector<std::string> detectSystemNpuDevices() {
     return names;
 }
 
-bool hasPrecisionTouchpadRawInput() {
-    static std::once_flag sOnce;
-    static bool sHasPtp = false;
-    std::call_once(sOnce, []() {
-        UINT numDevices = 0;
-        if (GetRawInputDeviceList(nullptr, &numDevices, sizeof(RAWINPUTDEVICELIST)) == 0 && numDevices > 0) {
-            std::vector<RAWINPUTDEVICELIST> list(numDevices);
-            if (GetRawInputDeviceList(list.data(), &numDevices, sizeof(RAWINPUTDEVICELIST)) != static_cast<UINT>(-1)) {
-                for (UINT i = 0; i < numDevices; ++i) {
-                    if (list[i].dwType != RIM_TYPEHID) continue;
-                    RID_DEVICE_INFO info{};
-                    info.cbSize = sizeof(info);
-                    UINT cb = sizeof(info);
-                    if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICEINFO, &info, &cb) != static_cast<UINT>(-1) &&
-                        info.dwType == RIM_TYPEHID &&
-                        info.hid.usUsagePage == 0x0D && info.hid.usUsage == 0x05) {
-                        sHasPtp = true;
-                        return;
-                    }
-                }
-            }
+bool queryPrecisionTouchpadRawInputUncached() {
+    UINT numDevices = 0;
+    if (GetRawInputDeviceList(nullptr, &numDevices, sizeof(RAWINPUTDEVICELIST)) != 0 || numDevices == 0) {
+        return false;
+    }
+    std::vector<RAWINPUTDEVICELIST> list(numDevices);
+    const UINT got = GetRawInputDeviceList(list.data(), &numDevices, sizeof(RAWINPUTDEVICELIST));
+    if (got == static_cast<UINT>(-1)) return false;
+    for (UINT i = 0; i < got; ++i) {
+        if (list[i].dwType != RIM_TYPEHID) continue;
+        RID_DEVICE_INFO info{};
+        info.cbSize = sizeof(info);
+        UINT cb = sizeof(info);
+        if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICEINFO, &info, &cb) != static_cast<UINT>(-1) &&
+            info.dwType == RIM_TYPEHID &&
+            info.hid.usUsagePage == 0x0D && info.hid.usUsage == 0x05) {
+            return true;
         }
-    });
-    return sHasPtp;
+    }
+    return false;
 }
 
-bool hasLegacyTouchpadCached() {
-    static std::once_flag sOnce;
-    static bool sHasLegacy = false;
-    std::call_once(sOnce, []() {
-        HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kGuidDevClassMouse, nullptr, nullptr, DIGCF_PRESENT);
-        if (hDevInfo == INVALID_HANDLE_VALUE) return;
-        SP_DEVINFO_DATA devData{};
-        devData.cbSize = sizeof(devData);
-        for (DWORD i = 0; SetupDiEnumDeviceInfo(hDevInfo, i, &devData); ++i) {
-            wchar_t buf[256]{};
-            DWORD regType = 0;
-            auto checkProp = [&](DWORD prop) {
-                if (SetupDiGetDeviceRegistryPropertyW(hDevInfo, &devData, prop, &regType,
-                        reinterpret_cast<PBYTE>(buf), sizeof(buf), nullptr) == FALSE || buf[0] == 0) {
-                    return false;
-                }
-                std::string low = toLowerAscii(wideToUtf8(buf));
-                return low.find("touchpad") != std::string::npos ||
-                       low.find("trackpad") != std::string::npos ||
-                       low.find("clickpad") != std::string::npos ||
-                       low.find("synaptics") != std::string::npos ||
-                       low.find("elan") != std::string::npos;
-            };
-            if (checkProp(SPDRP_FRIENDLYNAME) || checkProp(SPDRP_DEVICEDESC)) {
-                sHasLegacy = true;
-                break;
+bool queryLegacyTouchpadUncached() {
+    HDEVINFO hDevInfo = SetupDiGetClassDevsW(&kGuidDevClassMouse, nullptr, nullptr, DIGCF_PRESENT);
+    if (hDevInfo == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    SP_DEVINFO_DATA devData{};
+    devData.cbSize = sizeof(devData);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(hDevInfo, i, &devData); ++i) {
+        wchar_t buf[256]{};
+        DWORD regType = 0;
+        auto checkProp = [&](DWORD prop) {
+            if (SetupDiGetDeviceRegistryPropertyW(hDevInfo, &devData, prop, &regType,
+                    reinterpret_cast<PBYTE>(buf), sizeof(buf), nullptr) == FALSE || buf[0] == 0) {
+                return false;
             }
+            std::string low = toLowerAscii(wideToUtf8(buf));
+            return low.find("touchpad") != std::string::npos ||
+                   low.find("trackpad") != std::string::npos ||
+                   low.find("clickpad") != std::string::npos ||
+                   low.find("synaptics") != std::string::npos ||
+                   low.find("elan") != std::string::npos;
+        };
+        if (checkProp(SPDRP_FRIENDLYNAME) || checkProp(SPDRP_DEVICEDESC)) {
+            found = true;
+            break;
         }
-        SetupDiDestroyDeviceInfoList(hDevInfo);
-    });
-    return sHasLegacy;
+    }
+    SetupDiDestroyDeviceInfoList(hDevInfo);
+    return found;
 }
 
 TouchpadCapabilities detectTouchpadCapabilities() {
-    TouchpadCapabilities caps{};
-    if (hasPrecisionTouchpadRawInput() || hasLegacyTouchpadCached()) {
-        caps.hasTouchpad = true;
-        caps.supportsThreeFingerTap = true;
+    static std::mutex sMu;
+    static TouchpadCapabilities sCached{};
+    static uint64_t sLastFalseCheckMs = 0;
+    static bool sInitialized = false;
+
+    const uint64_t now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(sMu);
+        if (sInitialized) {
+            if (sCached.hasTouchpad) return sCached;
+            if (now >= sLastFalseCheckMs && (now - sLastFalseCheckMs) < 60000ULL) {
+                return sCached;
+            }
+        }
     }
-    return caps;
+
+    TouchpadCapabilities fresh{};
+    if (queryPrecisionTouchpadRawInputUncached() || queryLegacyTouchpadUncached()) {
+        fresh.hasTouchpad = true;
+        fresh.supportsThreeFingerTap = true;
+    }
+
+    std::lock_guard<std::mutex> lk(sMu);
+    if (!sCached.hasTouchpad) {
+        sCached = fresh;
+        sLastFalseCheckMs = GetTickCount64();
+        sInitialized = true;
+    }
+    return sCached;
 }
 
 uint32_t toSimplifiedChineseCodepoint(uint32_t cp) {
-    if (cp >= 0x3400 && cp <= 0x9FFF) {
-        wchar_t inCh = static_cast<wchar_t>(cp);
-        wchar_t outCh = inCh;
-        if (LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE, &inCh, 1, &outCh, 1, nullptr, nullptr, 0) == 1) {
-            return static_cast<uint32_t>(outCh);
+    static constexpr uint32_t kBase = 0x3400u;
+    static constexpr uint32_t kEnd  = 0x9FFFu;
+    static constexpr uint32_t kCount = kEnd - kBase + 1u; // 27,648 BMP CJK codepoints (55 KB)
+    if (cp < kBase || cp > kEnd) return cp;
+
+    static uint16_t sTable[kCount];
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+        std::vector<wchar_t> inBuf(kCount);
+        for (uint32_t i = 0; i < kCount; ++i) {
+            const wchar_t ch = static_cast<wchar_t>(kBase + i);
+            inBuf[i] = ch;
+            sTable[i] = static_cast<uint16_t>(ch);
         }
-    }
-    return cp;
+        std::vector<wchar_t> outBuf(kCount);
+        if (LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE,
+                          inBuf.data(), static_cast<int>(kCount),
+                          outBuf.data(), static_cast<int>(kCount),
+                          nullptr, nullptr, 0) == static_cast<int>(kCount)) {
+            for (uint32_t i = 0; i < kCount; ++i) {
+                sTable[i] = static_cast<uint16_t>(outBuf[i]);
+            }
+        } else {
+            for (uint32_t i = 0; i < kCount; ++i) {
+                wchar_t outCh = inBuf[i];
+                if (LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE,
+                                  &inBuf[i], 1, &outCh, 1, nullptr, nullptr, 0) == 1) {
+                    sTable[i] = static_cast<uint16_t>(outCh);
+                }
+            }
+        }
+    });
+    return static_cast<uint32_t>(sTable[cp - kBase]);
 }
 
 void setCurrentThreadLowPriority() {

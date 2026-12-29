@@ -4,6 +4,7 @@
 #include "common/utf8.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -167,6 +168,171 @@ inline double pointToRectDistSq(int px, int py, const RectI& r) {
     int dx = (px < r.left) ? (r.left - px) : (px > r.right ? (px - r.right) : 0);
     int dy = (py < r.top) ? (r.top - py) : (py > r.bottom ? (py - r.bottom) : 0);
     return static_cast<double>(dx) * dx + static_cast<double>(dy) * dy;
+}
+
+inline uint8_t bgrLumU8(uint8_t b, uint8_t g, uint8_t r) {
+    return static_cast<uint8_t>((static_cast<uint32_t>(r) * 77u +
+                                 static_cast<uint32_t>(g) * 150u +
+                                 static_cast<uint32_t>(b) * 29u) >> 8);
+}
+
+inline uint8_t medianOfU8(std::vector<uint8_t>& v) {
+    if (v.empty()) return 128;
+    const size_t mid = v.size() / 2;
+    std::nth_element(v.begin(), v.begin() + static_cast<ptrdiff_t>(mid), v.end());
+    return v[mid];
+}
+
+// Fast (<0.02ms) check for any plausible glyph contrast near the cursor (scaling DIP radii by
+// (dpi / 96) * max(1, pixelScale)) so modifier taps or hovers over blank dark/light margins and
+// solid UI chrome exit immediately without running multi-pass neural pixel OCR.
+inline bool hasPlausibleGlyphContrastNearCursor(const CapturedImage& img) {
+    if (!img.valid()) return false;
+    const float pxScale = std::max(1.0f, img.pixelScale);
+    const float dipToPx = (static_cast<float>(img.dpi > 0 ? img.dpi : 96u) / 96.0f) * pxScale;
+    const int cx = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
+    const int cy = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
+    const int rx = std::max(16, static_cast<int>(std::lround(38.0f * dipToPx)));
+    const int ry = std::max(12, static_cast<int>(std::lround(20.0f * dipToPx)));
+    const int x0 = std::clamp(cx - rx, 0, img.width - 1);
+    const int x1 = std::clamp(cx + rx, x0 + 1, img.width);
+    const int y0 = std::clamp(cy - ry, 0, img.height - 1);
+    const int y1 = std::clamp(cy + ry, y0 + 1, img.height);
+    if (x1 - x0 < 6 || y1 - y0 < 4) return false;
+
+    int minL = 255, maxL = 0;
+    int edgeSteps = 0;
+    const int step = std::max(1, static_cast<int>(std::lround(pxScale)));
+    for (int y = y0; y < y1; y += step) {
+        const uint8_t* row = img.bgra.data() + static_cast<size_t>(y) * img.width * 4;
+        const uint8_t* aboveRow = (y >= y0 + step)
+            ? (img.bgra.data() + static_cast<size_t>(y - step) * img.width * 4)
+            : nullptr;
+        int prevB = row[x0 * 4 + 0], prevG = row[x0 * 4 + 1], prevR = row[x0 * 4 + 2];
+        int prevL = bgrLumU8(static_cast<uint8_t>(prevB), static_cast<uint8_t>(prevG), static_cast<uint8_t>(prevR));
+        minL = std::min(minL, prevL);
+        maxL = std::max(maxL, prevL);
+        for (int x = x0 + step; x < x1; x += step) {
+            const int b = row[x * 4 + 0], g = row[x * 4 + 1], r = row[x * 4 + 2];
+            const int l = bgrLumU8(static_cast<uint8_t>(b), static_cast<uint8_t>(g), static_cast<uint8_t>(r));
+            minL = std::min(minL, l);
+            maxL = std::max(maxL, l);
+            int chDiff = std::max({ std::abs(r - prevR), std::abs(g - prevG), std::abs(b - prevB) });
+            int lumDiff = std::abs(l - prevL);
+            if (aboveRow) {
+                const int ab = aboveRow[x * 4 + 0], ag = aboveRow[x * 4 + 1], ar = aboveRow[x * 4 + 2];
+                const int al = bgrLumU8(static_cast<uint8_t>(ab), static_cast<uint8_t>(ag), static_cast<uint8_t>(ar));
+                lumDiff = std::max(lumDiff, std::abs(l - al));
+                chDiff = std::max({ chDiff, std::abs(r - ar), std::abs(g - ag), std::abs(b - ab) });
+            }
+            if (lumDiff >= 12 || chDiff >= 18) {
+                if (++edgeSteps >= 4 && (maxL - minL >= 12 || chDiff >= 18)) {
+                    return true;
+                }
+            }
+            prevB = b; prevG = g; prevR = r; prevL = l;
+        }
+    }
+    return (maxL - minL) >= 14 && edgeSteps >= 3;
+}
+
+// Tightens an OCR or Accessibility/UIA word bounding box to the actual rendered glyph ink
+// in the captured BGRA buffer (<0.1ms), trimming vertical line-height ascent/descent padding.
+inline RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRect, int cursorX, int cursorY) {
+    if (!img.valid() || wordRect.empty()) return wordRect;
+    const double pxScale = std::max(1.0, static_cast<double>(img.pixelScale));
+    const double dpiScale = std::max(1.0, static_cast<double>(img.dpi > 0 ? img.dpi : 96u) / 96.0);
+
+    const int x0 = std::clamp(static_cast<int>(std::floor((wordRect.left - img.screenX) * pxScale)), 0, img.width - 1);
+    const int y0 = std::clamp(static_cast<int>(std::floor((wordRect.top - img.screenY) * pxScale)), 0, img.height - 1);
+    const int x1 = std::clamp(static_cast<int>(std::ceil((wordRect.right - img.screenX) * pxScale)), x0 + 1, img.width);
+    const int y1 = std::clamp(static_cast<int>(std::ceil((wordRect.bottom - img.screenY) * pxScale)), y0 + 1, img.height);
+
+    const int bw = x1 - x0;
+    const int bh = y1 - y0;
+    const int maxW = static_cast<int>(std::lround(1400.0 * dpiScale * pxScale));
+    const int maxH = static_cast<int>(std::lround(260.0 * dpiScale * pxScale));
+    if (bw < 6 || bh < 8 || bw > maxW || bh > maxH) return wordRect;
+
+    const int rx0 = std::max(0, x0 - 1);
+    const int ry0 = std::max(0, y0 - 1);
+    const int rx1 = std::min(img.width - 1, x1);
+    const int ry1 = std::min(img.height - 1, y1);
+
+    std::vector<uint8_t> bgRs, bgGs, bgBs, bgLums;
+    bgRs.reserve(96); bgGs.reserve(96); bgBs.reserve(96); bgLums.reserve(96);
+    auto sampleBg = [&](int px, int py) {
+        const size_t idx = (static_cast<size_t>(py) * img.width + px) * 4;
+        uint8_t b = img.bgra[idx + 0], g = img.bgra[idx + 1], r = img.bgra[idx + 2];
+        bgBs.push_back(b); bgGs.push_back(g); bgRs.push_back(r);
+        bgLums.push_back(bgrLumU8(b, g, r));
+    };
+    const int sx = std::max(1, (rx1 - rx0) / 24);
+    const int sy = std::max(1, (ry1 - ry0) / 10);
+    for (int x = rx0; x <= rx1; x += sx) { sampleBg(x, ry0); sampleBg(x, ry1); }
+    for (int y = ry0 + sy; y < ry1; y += sy) { sampleBg(rx0, y); sampleBg(rx1, y); }
+    if (bgLums.empty()) return wordRect;
+
+    const int bgR = medianOfU8(bgRs);
+    const int bgG = medianOfU8(bgGs);
+    const int bgB = medianOfU8(bgBs);
+    const int bgL = medianOfU8(bgLums);
+
+    int borderVarAcc = 0;
+    for (uint8_t l : bgLums) borderVarAcc += std::abs(static_cast<int>(l) - bgL);
+    if (borderVarAcc / static_cast<int>(bgLums.size()) > 24) return wordRect;
+
+    auto isInk = [&](int px, int py) -> bool {
+        const size_t idx = (static_cast<size_t>(py) * img.width + px) * 4;
+        int b = img.bgra[idx + 0], g = img.bgra[idx + 1], r = img.bgra[idx + 2];
+        int l = bgrLumU8(static_cast<uint8_t>(b), static_cast<uint8_t>(g), static_cast<uint8_t>(r));
+        int maxCh = std::max({ std::abs(r - bgR), std::abs(g - bgG), std::abs(b - bgB) });
+        return std::abs(l - bgL) >= 24 || maxCh >= 32;
+    };
+
+    std::vector<int> rowCounts(static_cast<size_t>(bh), 0);
+    std::vector<int> colCounts(static_cast<size_t>(bw), 0);
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            if (isInk(x, y)) {
+                ++rowCounts[static_cast<size_t>(y - y0)];
+                ++colCounts[static_cast<size_t>(x - x0)];
+            }
+        }
+    }
+
+    const int minRowInk = (bw >= 12) ? 2 : 1;
+    const int minColInk = (bh >= 12) ? 2 : 1;
+    int topPx = -1, botPx = -1, leftPx = -1, rightPx = -1;
+    for (int r = 0; r < bh; ++r) {
+        if (rowCounts[static_cast<size_t>(r)] >= minRowInk) {
+            if (topPx < 0) topPx = y0 + r;
+            botPx = y0 + r + 1;
+        }
+    }
+    for (int c = 0; c < bw; ++c) {
+        if (colCounts[static_cast<size_t>(c)] >= minColInk) {
+            if (leftPx < 0) leftPx = x0 + c;
+            rightPx = x0 + c + 1;
+        }
+    }
+    if (topPx < 0 || leftPx < 0) return wordRect;
+
+    const int inkW = rightPx - leftPx;
+    const int inkH = botPx - topPx;
+    if (inkW < std::max(4, bw / 4) || inkH < std::max(6, bh / 4)) return wordRect;
+
+    int newL = std::max(wordRect.left,   img.screenX + static_cast<int>(std::floor(leftPx  / pxScale)) - 1);
+    int newT = std::max(wordRect.top,    img.screenY + static_cast<int>(std::floor(topPx   / pxScale)) - 1);
+    int newR = std::min(wordRect.right,  img.screenX + static_cast<int>(std::ceil(rightPx  / pxScale)) + 1);
+    int newB = std::min(wordRect.bottom, img.screenY + static_cast<int>(std::ceil(botPx    / pxScale)) + 1);
+    if (newR <= newL + 3 || newB <= newT + 5) return wordRect;
+
+    const int padX = static_cast<int>(std::lround(10.0 * dpiScale));
+    const int padY = static_cast<int>(std::lround(8.0 * dpiScale));
+    RectI tightened{ newL, newT, newR, newB };
+    if (!tightened.contains(cursorX, cursorY, padX, padY)) return wordRect;
+    return tightened;
 }
 
 // Strict-weak-ordered two-stage reading-order sort (top-to-bottom rows, left-to-right within each row).

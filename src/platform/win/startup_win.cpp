@@ -13,6 +13,8 @@ namespace {
 constexpr wchar_t kElevatedStartupTaskName[] = L"HoverDict_AutoStart";
 constexpr wchar_t kTaskCacheTreeSubkey[] =
     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\TaskCache\\Tree\\HoverDict_AutoStart";
+constexpr wchar_t kHoverDictRegSubkey[] = L"Software\\HoverDict";
+constexpr wchar_t kAdminTaskStampValueName[] = L"HoverDictAdminTaskPath";
 
 std::wstring escapeXmlW(const std::wstring& raw) {
     std::wstring out;
@@ -82,6 +84,20 @@ bool scheduledTaskExistsInRegistry() {
         return true;
     }
     return false;
+}
+
+bool writeRegSzValue(const wchar_t* subkey, const wchar_t* valueName, const std::wstring& val) {
+    if (!subkey || !*subkey || !valueName || !*valueName) return false;
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    const DWORD byteLen = static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t));
+    const LONG rc = RegSetValueExW(hKey, valueName, 0, REG_SZ,
+                                   reinterpret_cast<const BYTE*>(val.c_str()), byteLen);
+    RegCloseKey(hKey);
+    return rc == ERROR_SUCCESS;
 }
 
 bool runSchtasksHidden(const std::wstring& args) {
@@ -256,6 +272,19 @@ bool syncStartupRegistrationPlatform(bool enable,
                                      bool runAsAdmin) {
     const std::wstring exePath = enable ? getCurrentExePathW() : std::wstring{};
     if (enable && runAsAdmin && win32::isCurrentProcessElevated() && !exePath.empty()) {
+        // Boot-time fast path: when the ONLOGON Scheduled Task already exists in TaskCache and our
+        // HKCU path stamp matches `exePath`, skip writing `%TEMP%` XML and spawning `schtasks.exe`.
+        if (!clearDisabledApproval && scheduledTaskExistsInRegistry()) {
+            std::wstring stampedPath;
+            if (readStartupCommandFromReg(kHoverDictRegSubkey, kAdminTaskStampValueName, stampedPath) &&
+                stampedPath == exePath) {
+                syncStartupRegistrationInReg(
+                    kWindowsRunRegSubkey, kWindowsStartupApprovedSubkey, kStartupValueName,
+                    std::wstring{}, /*enable=*/false, false, nullptr);
+                return true;
+            }
+        }
+
         bool taskCreated = false;
         wchar_t tmpDir[MAX_PATH]{};
         DWORD tmpLen = GetTempPathW(MAX_PATH, tmpDir);
@@ -288,6 +317,7 @@ bool syncStartupRegistrationPlatform(bool enable,
             taskCreated = runSchtasksHidden(createArgs);
         }
         if (taskCreated) {
+            writeRegSzValue(kHoverDictRegSubkey, kAdminTaskStampValueName, exePath);
             syncStartupRegistrationInReg(
                 kWindowsRunRegSubkey, kWindowsStartupApprovedSubkey, kStartupValueName,
                 std::wstring{}, /*enable=*/false, clearDisabledApproval, nullptr);
@@ -297,6 +327,9 @@ bool syncStartupRegistrationPlatform(bool enable,
 
     if (scheduledTaskExistsInRegistry()) {
         runSchtasksHidden(L"/Delete /F /TN \"" + std::wstring(kElevatedStartupTaskName) + L"\"");
+    }
+    if (!scheduledTaskExistsInRegistry()) {
+        deleteRegValueIfPresent(kHoverDictRegSubkey, kAdminTaskStampValueName);
     }
 
     return syncStartupRegistrationInReg(

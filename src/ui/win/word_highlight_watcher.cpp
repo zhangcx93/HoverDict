@@ -63,13 +63,13 @@ bool checkStructuralAnchorIntact(const WordHighlightAnchor& anchor, const RectI&
     POINT center{ (wordRect.left + wordRect.right) / 2, (wordRect.top + wordRect.bottom) / 2 };
     for (HWND walk = GetTopWindow(nullptr); walk && walk != root; walk = GetWindow(walk, GW_HWNDNEXT)) {
         if (!IsWindowVisible(walk) || IsIconic(walk)) continue;
-        // Cheap user-mode tagWND bounds prefilter (~20ns) skips DwmGetWindowAttribute IPC for 95%+ of windows.
+        // Cheap user-mode tagWND bounds, click-through, and own-overlay prefilters skip
+        // cross-process DwmGetWindowAttribute(DWMWA_CLOAKED) IPC for HoverDict overlays & HUDs.
         RECT roughWr{};
         if (!GetWindowRect(walk, &roughWr) || !PtInRect(&roughWr, center)) continue;
-        if (platform::win32::isWindowCloaked(walk) ||
-            platform::win32::isHoverDictOverlayWindow(walk)) continue;
-        LONG_PTR ex = GetWindowLongPtrW(walk, GWL_EXSTYLE);
-        if ((ex & WS_EX_TRANSPARENT) && (ex & WS_EX_LAYERED)) continue;
+        const LONG_PTR ex = GetWindowLongPtrW(walk, GWL_EXSTYLE);
+        if ((ex & (WS_EX_TRANSPARENT | WS_EX_LAYERED)) == (WS_EX_TRANSPARENT | WS_EX_LAYERED)) continue;
+        if (platform::win32::isHoverDictOverlayWindow(walk)) continue;
         if (ex & WS_EX_LAYERED) {
             BYTE bAlpha = 255;
             DWORD dwFlags = 0;
@@ -77,6 +77,7 @@ bool checkStructuralAnchorIntact(const WordHighlightAnchor& anchor, const RectI&
                 continue;
             }
         }
+        if (platform::win32::isWindowCloaked(walk)) continue;
         RECT wr{};
         if (platform::win32::queryExtendedWindowRect(walk, wr) && PtInRect(&wr, center)) return false;
     }
@@ -147,6 +148,7 @@ void WordContentWatcher::startThread(HWND notifyHwnd, ScreenCapture* capture,
     shutdown_.store(false, std::memory_order_release);
     started_ = true;
     workerActive_ = false;
+    activityGen_ = 0;
 }
 
 void WordContentWatcher::shutdown() {
@@ -171,6 +173,8 @@ void WordContentWatcher::startSession(uint64_t sessionId, const WordContentSigna
         if (!started_ || shutdown_.load(std::memory_order_acquire)) return;
         job_ = { true, sessionId, sig, reinterpret_cast<HWND>(anchor.targetRootHandle),
                  anchor.isFullscreenApp, anchor.preferDxgiWatch };
+        activeUntil_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(kActiveWindowMs);
+        ++activityGen_;
         if (!workerActive_) {
             retired = std::move(thread_);
             thread_ = std::thread([this]() { workerLoop(); });
@@ -179,6 +183,16 @@ void WordContentWatcher::startSession(uint64_t sessionId, const WordContentSigna
     }
     cv_.notify_one();
     if (retired.joinable()) retired.join();
+}
+
+void WordContentWatcher::notifyActivity() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!started_ || shutdown_.load(std::memory_order_acquire) || !job_.active) return;
+        activeUntil_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(kActiveWindowMs);
+        ++activityGen_;
+    }
+    cv_.notify_one();
 }
 
 void WordContentWatcher::stopSession() {
@@ -195,59 +209,78 @@ void WordContentWatcher::workerLoop() {
     uint64_t lastSessionId = 0;
     int consecutiveMisses = 0;
     bool useDxgi = false;
+    std::chrono::steady_clock::time_point lastSampleAt{};
 
     while (true) {
         WatchJob job;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            if (!job_.active) {
-                scratch.release();
-                printScratch.release();
-                if (!cv_.wait_for(lk, std::chrono::milliseconds(3000), [this]() {
-                        return shutdown_.load(std::memory_order_acquire) || job_.active;
-                    })) {
-                    if (!shutdown_.load(std::memory_order_acquire) && !job_.active) {
-                        workerActive_ = false;
-                        lk.unlock();
-                        return;
+            while (true) {
+                if (shutdown_.load(std::memory_order_acquire)) {
+                    workerActive_ = false;
+                    lk.unlock();
+                    scratch.release();
+                    printScratch.release();
+                    return;
+                }
+                if (!job_.active) {
+                    scratch.release();
+                    printScratch.release();
+                    if (!cv_.wait_for(lk, std::chrono::milliseconds(3000), [this]() {
+                            return shutdown_.load(std::memory_order_acquire) || job_.active;
+                        })) {
+                        if (!shutdown_.load(std::memory_order_acquire) && !job_.active) {
+                            workerActive_ = false;
+                            lk.unlock();
+                            return;
+                        }
+                    }
+                    continue;
+                }
+
+                const auto now = std::chrono::steady_clock::now();
+                if (job_.sessionId != lastSessionId) {
+                    lastSessionId = job_.sessionId;
+                    consecutiveMisses = 0;
+                    useDxgi = job_.preferDxgi;
+                    lastSampleAt = now;
+                }
+
+                // Once stationary & verified intact across the 1,200ms active window, release
+                // scratch DIBs and park cleanly at 0.0 Hz until input/window activity wakes us.
+                if (now >= activeUntil_ && consecutiveMisses == 0) {
+                    scratch.release();
+                    printScratch.release();
+                    const uint64_t parkedId = job_.sessionId;
+                    const uint64_t parkedAct = activityGen_;
+                    cv_.wait(lk, [this, parkedId, parkedAct]() {
+                        return shutdown_.load(std::memory_order_acquire) ||
+                               !job_.active ||
+                               job_.sessionId != parkedId ||
+                               activityGen_ != parkedAct;
+                    });
+                    continue;
+                }
+
+                const auto nextDue = lastSampleAt + std::chrono::milliseconds(kActiveSampleIntervalMs);
+                if (now < nextDue) {
+                    const uint64_t waitId = job_.sessionId;
+                    cv_.wait_until(lk, nextDue, [this, waitId]() {
+                        return shutdown_.load(std::memory_order_acquire) ||
+                               !job_.active ||
+                               job_.sessionId != waitId;
+                    });
+                    if (shutdown_.load(std::memory_order_acquire) || !job_.active || job_.sessionId != waitId) {
+                        continue;
                     }
                 }
-                if (shutdown_.load(std::memory_order_acquire)) {
-                    workerActive_ = false;
-                    lk.unlock();
-                    return;
-                }
-                if (!job_.active) continue;
-            } else {
-                const uint64_t prevId = lastSessionId;
-                cv_.wait_for(lk, std::chrono::milliseconds(95), [this, prevId]() {
-                    return shutdown_.load(std::memory_order_acquire) || !job_.active || job_.sessionId != prevId;
-                });
-                if (shutdown_.load(std::memory_order_acquire)) {
-                    workerActive_ = false;
-                    lk.unlock();
-                    return;
-                }
-                if (!job_.active) continue;
+
+                lastSampleAt = std::chrono::steady_clock::now();
+                job = job_;
+                break;
             }
-            job = job_;
         }
 
-        if (job.sessionId != lastSessionId) {
-            lastSessionId = job.sessionId;
-            consecutiveMisses = 0;
-            useDxgi = job.preferDxgi;
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait_for(lk, std::chrono::milliseconds(75), [this, job]() {
-                return shutdown_.load(std::memory_order_acquire) || !job_.active || job_.sessionId != job.sessionId;
-            });
-            if (shutdown_.load(std::memory_order_acquire)) {
-                workerActive_ = false;
-                lk.unlock();
-                return;
-            }
-            if (!job_.active || job_.sessionId != job.sessionId) continue;
-        }
         if (!job.refSig.valid || job.refSig.sampleRect.empty()) continue;
 
         WordContentSignature curSig;
@@ -316,8 +349,6 @@ void WordContentWatcher::workerLoop() {
             }
         }
     }
-    scratch.release();
-    printScratch.release();
 }
 
 } // namespace hoverdict

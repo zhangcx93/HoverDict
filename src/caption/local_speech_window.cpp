@@ -597,15 +597,22 @@ void LocalSpeechAudioWindow::processSingleFrame(const int16_t* frame) {
     float rms = 0.0f;
     const bool voice = detector_.classifyFrame(frame, cfg_.frameSamples, inUtterance_, rms);
 
-    Frame meta;
-    meta.samples.assign(frame, frame + cfg_.frameSamples);
-    meta.rms = rms;
-    meta.isVoice = voice;
-
     if (!inUtterance_) {
-        preRoll_.push_back(std::move(meta));
-        while (preRoll_.size() > cfg_.preRollFrames + cfg_.onsetSpeechFrames) {
+        const size_t maxPreRoll = cfg_.preRollFrames + cfg_.onsetSpeechFrames;
+        if (preRoll_.size() >= maxPreRoll && maxPreRoll > 0) {
+            Frame recycled = std::move(preRoll_.front());
             preRoll_.pop_front();
+            while (preRoll_.size() >= maxPreRoll) preRoll_.pop_front();
+            recycled.samples.assign(frame, frame + cfg_.frameSamples);
+            recycled.rms = rms;
+            recycled.isVoice = voice;
+            preRoll_.push_back(std::move(recycled));
+        } else if (maxPreRoll > 0) {
+            Frame meta;
+            meta.samples.assign(frame, frame + cfg_.frameSamples);
+            meta.rms = rms;
+            meta.isVoice = voice;
+            preRoll_.push_back(std::move(meta));
         }
         if (voice) {
             ++consecutiveVoice_;
@@ -637,6 +644,10 @@ void LocalSpeechAudioWindow::processSingleFrame(const int16_t* frame) {
         return;
     }
 
+    Frame meta;
+    meta.samples.assign(frame, frame + cfg_.frameSamples);
+    meta.rms = rms;
+    meta.isVoice = voice;
     ++totalFramesInUtt_;
     size_t pauseJustEndedFrames = 0;
     if (voice) {

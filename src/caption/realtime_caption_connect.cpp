@@ -1,4 +1,5 @@
 #include "caption/realtime_caption_session.h"
+#include "common/cancel_signal.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
@@ -101,7 +102,7 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
             connState->wakeLoop.store(true, std::memory_order_release);
         }
         connState->cv.notify_all();
-        queueCv_.notify_all();
+        notifyLoopWake();
     };
     wsCbs.onClosed = [notifyPeerClosed](uint16_t code, const std::string& reason) { notifyPeerClosed(code, reason, {}); };
     wsCbs.onError = [notifyPeerClosed](const std::string& err) { notifyPeerClosed(0, {}, err); };
@@ -115,17 +116,21 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
     if (!ws.sendText(setupJson, outError)) { ws.close(); return false; }
     if (cbs_.onWireTrace) cbs_.onWireTrace("TX_SETUP", setupJson);
 
-    const uint64_t deadline = platform::monotonicMs() + 5500ULL;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5500);
     {
         std::unique_lock<std::mutex> wlk(connState->mu);
-        while (!connState->setupComplete && !connState->peerClosed &&
-               !stopRequested_.load(std::memory_order_acquire) &&
-               !paused_.load(std::memory_order_acquire)) {
-            const uint64_t now = platform::monotonicMs();
-            if (now >= deadline) { outError = "Timed out waiting for live session handshake"; break; }
-            connState->cv.wait_for(wlk, std::chrono::milliseconds(std::min<uint64_t>(40, deadline - now)));
-        }
+        connState->cv.wait_until(wlk, deadline, [&]() {
+            return connState->setupComplete || connState->peerClosed ||
+                   connState->wakeLoop.load(std::memory_order_acquire) ||
+                   stopRequested_.load(std::memory_order_acquire) ||
+                   paused_.load(std::memory_order_acquire);
+        });
         if (connState->setupComplete) return true;
+        if (!connState->peerClosed &&
+            !stopRequested_.load(std::memory_order_acquire) &&
+            !paused_.load(std::memory_order_acquire)) {
+            outError = "Timed out waiting for live session handshake";
+        }
         if (connState->peerClosed) {
             if (connState->peerCloseCode == 1007 || connState->peerCloseCode == 1008 || !connState->peerError.empty()) {
                 outPermanentModelReject = true;
@@ -144,7 +149,7 @@ void RealtimeCaptionSession::setPaused(bool paused) {
     const bool prev = paused_.exchange(paused, std::memory_order_acq_rel);
     if (prev == paused) return;
     if (paused) {
-        connectCancel_.store(true, std::memory_order_release);
+        signalCancel(connectCancel_);
         manualVadActive_.store(false, std::memory_order_release);
         hearingSpeech_.store(false, std::memory_order_release);
         silentAudioChunks_.store(99u, std::memory_order_release);
@@ -170,8 +175,16 @@ void RealtimeCaptionSession::setPaused(bool paused) {
             ac = activeConn_;
             sc = standbyConn_;
         }
-        if (ac) { ac->routingActive.store(false, std::memory_order_release); ac->wakeLoop.store(true, std::memory_order_release); ac->cv.notify_all(); }
-        if (sc) { sc->routingActive.store(false, std::memory_order_release); sc->wakeLoop.store(true, std::memory_order_release); sc->cv.notify_all(); }
+        if (ac) {
+            ac->routingActive.store(false, std::memory_order_release);
+            { std::lock_guard<std::mutex> wlk(ac->mu); ac->wakeLoop.store(true, std::memory_order_release); }
+            ac->cv.notify_all();
+        }
+        if (sc) {
+            sc->routingActive.store(false, std::memory_order_release);
+            { std::lock_guard<std::mutex> wlk(sc->mu); sc->wakeLoop.store(true, std::memory_order_release); }
+            sc->cv.notify_all();
+        }
         if (!ac) {
             discardOpenTurn();
             if (cbs_.onSessionBoundary && !stopRequested_.load(std::memory_order_acquire)) {
@@ -179,11 +192,12 @@ void RealtimeCaptionSession::setPaused(bool paused) {
                 cbs_.onSessionBoundary();
             }
         }
-        queueCv_.notify_all();
+        notifyLoopWake();
     } else {
         {
             std::lock_guard<std::mutex> qlk(queueMu_);
             wakeRequested_ = true;
+            innerWake_ = true;
         }
         queueCv_.notify_all();
     }

@@ -97,7 +97,7 @@ inline bool isHardwareCursorVisible() {
 }
 
 inline bool isCursorPinnedNearWindowCenter(HWND hwnd, POINT pt, int tolPx = 14) {
-    if (!hwnd || isHardwareCursorVisible()) return false;
+    if (!hwnd) return false;
     RECT wr{};
     if (!GetWindowRect(hwnd, &wr)) return false;
     const int w = wr.right - wr.left, h = wr.bottom - wr.top;

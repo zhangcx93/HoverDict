@@ -1,4 +1,5 @@
 #include "ui/win/word_highlight_overlay.h"
+#include "platform/win/cursor_state_win.h"
 #include "ui/win/d2d_surface.h"
 #include "ui/popup_layout.h"
 #include "common/log.h"
@@ -11,6 +12,8 @@ namespace {
 
 constexpr wchar_t kWordHighlightClassName[] = L"HoverDict_WordHighlightWnd";
 constexpr DWORD kWdaExcludeFromCapture = 0x00000011u;
+
+WordHighlightOverlay* gActiveWatchHighlightWnd = nullptr;
 
 inline float easeOutQuad(float t) {
     if (t <= 0.0f) return 0.0f;
@@ -56,9 +59,10 @@ bool WordHighlightOverlay::create(HINSTANCE hInst, ScreenCapture* capture) {
 
 void WordHighlightOverlay::destroy() {
     stopAnimTimer();
+    stopPostDismissHoldTimer();
+    uninstallWatchHooks();
     vsyncPacer_.shutdown();
     vsyncReady_ = false;
-    stopWatchTimer();
     watcher_.shutdown();
     renderer_.releaseAll();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
@@ -74,6 +78,7 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
     NaturalStrokeSpec nextSpec = buildNaturalStrokeSpec(wordRect, monitorRect, dpi);
     if (!nextSpec.valid) { hideImmediate(); return; }
 
+    stopPostDismissHoldTimer();
     const bool sameRequestUpdate = (requestId != 0 && activeReqId_ == requestId &&
                                     phase_ != AnimPhase::Hidden && phase_ != AnimPhase::FadingOut);
 
@@ -110,15 +115,14 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
     if (phase_ == AnimPhase::FadingIn) startAnimTimer();
 
     if (anchor_.enableContentWatch) {
-        startWatchTimer();
+        installWatchHooks();
         if (!anchor_.disablePixelWatch && excludedFromCapture_ && signature.valid) {
             watcher_.startSession(sessionId, signature, anchor_);
         } else {
             watcher_.stopSession();
         }
     } else {
-        stopWatchTimer();
-        watcher_.stopSession();
+        stopContentWatch();
     }
 }
 
@@ -126,15 +130,18 @@ bool WordHighlightOverlay::promoteOrAcknowledgeArmed(uint64_t requestId) {
     if (requestId == 0 || activeReqId_ != requestId) return false;
     armed_ = true;
     if (contentLost_ || phase_ == AnimPhase::Hidden || phase_ == AnimPhase::FadingOut) return true;
-    if (phase_ == AnimPhase::PostDismissHold) phase_ = AnimPhase::Steady;
+    if (phase_ == AnimPhase::PostDismissHold) {
+        stopPostDismissHoldTimer();
+        phase_ = AnimPhase::Steady;
+    }
     return true;
 }
 
 void WordHighlightOverlay::cancelUnarmed(uint64_t requestId) {
     if (phase_ == AnimPhase::Hidden || armed_ || (requestId != 0 && activeReqId_ != requestId)) return;
     ++watchSessionId_;
-    watcher_.stopSession();
-    stopWatchTimer();
+    stopPostDismissHoldTimer();
+    stopContentWatch();
     startFadeOut(100.0f);
 }
 
@@ -142,8 +149,8 @@ void WordHighlightOverlay::onPopupDismissed(bool quickFade) {
     if (phase_ == AnimPhase::Hidden || phase_ == AnimPhase::FadingOut) return;
     if (quickFade) {
         ++watchSessionId_;
-        watcher_.stopSession();
-        stopWatchTimer();
+        stopPostDismissHoldTimer();
+        stopContentWatch();
         startFadeOut(110.0f);
         return;
     }
@@ -152,25 +159,25 @@ void WordHighlightOverlay::onPopupDismissed(bool quickFade) {
     postDismissHoldMs_ = 650.0f;
     if (alpha_ < 0.85f) { alpha_ = sweepProgress_ = 1.0f; renderFrame(); }
     stopAnimTimer();
-    startWatchTimer();
+    armPostDismissHoldTimer();
 }
 
 void WordHighlightOverlay::hideImmediate() {
     const bool wasVisible = (phase_ != AnimPhase::Hidden);
     ++watchSessionId_;
     stopAnimTimer();
-    stopWatchTimer();
-    watcher_.stopSession();
+    stopPostDismissHoldTimer();
+    stopContentWatch();
     phase_ = AnimPhase::Hidden;
     armed_ = false;
     alpha_ = sweepProgress_ = 0.0f;
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+    renderer_.resetDeviceResources();
     if (wasVisible && onHidden_) onHidden_();
 }
 
 void WordHighlightOverlay::handleDisplayOrDpiChange() {
     hideImmediate();
-    renderer_.resetDeviceResources();
 }
 
 void WordHighlightOverlay::finishAnimationsNow() {
@@ -203,6 +210,7 @@ void WordHighlightOverlay::startAnimTimer() {
         animTimerRunning_ = true;
     }
 }
+
 void WordHighlightOverlay::stopAnimTimer() {
     if (animTimerRunning_ && hwnd_) {
         if (vsyncReady_) {
@@ -213,15 +221,112 @@ void WordHighlightOverlay::stopAnimTimer() {
         animTimerRunning_ = false;
     }
 }
-void WordHighlightOverlay::startWatchTimer() {
-    if (!watchTimerRunning_ && hwnd_) { SetTimer(hwnd_, kWatchTimerId, 75, nullptr); watchTimerRunning_ = true; }
+
+void WordHighlightOverlay::armPostDismissHoldTimer() {
+    if (!hwnd_) return;
+    SetTimer(hwnd_, kPostDismissHoldTimerId, 650, nullptr);
+    postDismissTimerRunning_ = true;
 }
-void WordHighlightOverlay::stopWatchTimer() {
-    if (watchTimerRunning_ && hwnd_) { KillTimer(hwnd_, kWatchTimerId); watchTimerRunning_ = false; }
+
+void WordHighlightOverlay::stopPostDismissHoldTimer() {
+    if (postDismissTimerRunning_ && hwnd_) {
+        KillTimer(hwnd_, kPostDismissHoldTimerId);
+    }
+    postDismissTimerRunning_ = false;
+}
+
+void CALLBACK WordHighlightOverlay::winEventHookProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
+                                                     LONG idObject, LONG, DWORD, DWORD) {
+    if (idObject == OBJID_CURSOR || idObject == OBJID_CARET) return;
+    if (gActiveWatchHighlightWnd) {
+        gActiveWatchHighlightWnd->onWatchWinEvent(event, hwnd, idObject);
+    }
+}
+
+void WordHighlightOverlay::installWatchHooks() {
+    gActiveWatchHighlightWnd = this;
+    if (!sysEventHook_) {
+        sysEventHook_ = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+            &WordHighlightOverlay::winEventHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    }
+    if (!objEventHook_) {
+        objEventHook_ = SetWinEventHook(
+            EVENT_OBJECT_DESTROY, EVENT_OBJECT_VALUECHANGE, nullptr,
+            &WordHighlightOverlay::winEventHookProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    }
+    auto& cs = platform::win32::cursorState();
+    cs.highlightActivityQueued.store(false, std::memory_order_release);
+    cs.highlightNotifyMsg.store(WM_APP_HIGHLIGHT_ACTIVITY, std::memory_order_release);
+    cs.highlightNotifyHwnd.store(hwnd_, std::memory_order_release);
+}
+
+void WordHighlightOverlay::uninstallWatchHooks() {
+    auto& cs = platform::win32::cursorState();
+    if (cs.highlightNotifyHwnd.load(std::memory_order_relaxed) == hwnd_) {
+        cs.highlightNotifyHwnd.store(nullptr, std::memory_order_release);
+        cs.highlightActivityQueued.store(false, std::memory_order_release);
+    }
+    if (objEventHook_) { UnhookWinEvent(objEventHook_); objEventHook_ = nullptr; }
+    if (sysEventHook_) { UnhookWinEvent(sysEventHook_); sysEventHook_ = nullptr; }
+    if (gActiveWatchHighlightWnd == this) gActiveWatchHighlightWnd = nullptr;
+}
+
+void WordHighlightOverlay::stopContentWatch() {
+    uninstallWatchHooks();
+    watcher_.stopSession();
+}
+
+void WordHighlightOverlay::onWatchWinEvent(DWORD event, HWND hwnd, LONG idObject) {
+    if (phase_ == AnimPhase::Hidden || phase_ == AnimPhase::FadingOut || !anchor_.enableContentWatch) {
+        return;
+    }
+    if (hwnd == hwnd_) return;
+
+    bool relevant = false;
+    if (event == EVENT_SYSTEM_FOREGROUND ||
+        event == EVENT_SYSTEM_MOVESIZESTART ||
+        event == EVENT_SYSTEM_MOVESIZEEND ||
+        event == EVENT_SYSTEM_MINIMIZESTART ||
+        event == EVENT_SYSTEM_MINIMIZEEND ||
+        event == EVENT_SYSTEM_SCROLLINGSTART ||
+        event == EVENT_SYSTEM_SCROLLINGEND) {
+        relevant = true;
+    } else if (event == EVENT_OBJECT_DESTROY ||
+               event == EVENT_OBJECT_SHOW ||
+               event == EVENT_OBJECT_HIDE ||
+               event == EVENT_OBJECT_REORDER ||
+               event == EVENT_OBJECT_LOCATIONCHANGE) {
+        relevant = (idObject == OBJID_WINDOW);
+    } else if (event == EVENT_OBJECT_VALUECHANGE) {
+        relevant = (idObject == OBJID_VSCROLL || idObject == OBJID_HSCROLL);
+    }
+    if (!relevant) return;
+    if (hwnd && platform::win32::isHoverDictOverlayWindow(hwnd)) return;
+
+    if (!checkStructuralAnchorIntact(anchor_, wordRect_)) {
+        onContentLost(watchSessionId_);
+        return;
+    }
+    watcher_.notifyActivity();
+}
+
+void WordHighlightOverlay::onInputActivityNotification() {
+    platform::win32::cursorState().highlightActivityQueued.store(false, std::memory_order_release);
+    if (phase_ == AnimPhase::Hidden || phase_ == AnimPhase::FadingOut || !anchor_.enableContentWatch) {
+        return;
+    }
+    if (!checkStructuralAnchorIntact(anchor_, wordRect_)) {
+        onContentLost(watchSessionId_);
+        return;
+    }
+    watcher_.notifyActivity();
 }
 
 void WordHighlightOverlay::startFadeOut(float durationMs) {
     if (phase_ == AnimPhase::Hidden) return;
+    stopPostDismissHoldTimer();
+    stopContentWatch();
     if (alpha_ <= 0.01f) { hideImmediate(); return; }
     phase_ = AnimPhase::FadingOut;
     phaseStart_ = std::chrono::steady_clock::now();
@@ -234,8 +339,8 @@ void WordHighlightOverlay::onContentLost(uint64_t sessionId) {
     if (sessionId != watchSessionId_ || phase_ == AnimPhase::Hidden) return;
     contentLost_ = true;
     ++watchSessionId_;
-    watcher_.stopSession();
-    stopWatchTimer();
+    stopPostDismissHoldTimer();
+    stopContentWatch();
     startFadeOut(120.0f);
 }
 
@@ -255,18 +360,6 @@ void WordHighlightOverlay::sampleSameProcessFallbackOnUiThread(uint64_t sessionI
     else if (match.verdict == ContentMatchVerdict::Uncertain) ++localFallbackMisses_;
     else localFallbackMisses_ = 2;
     if (localFallbackMisses_ >= 2) onContentLost(sessionId);
-}
-
-void WordHighlightOverlay::tickStructuralWatch() {
-    if (phase_ == AnimPhase::Hidden) { stopWatchTimer(); return; }
-    if (anchor_.enableContentWatch && !checkStructuralAnchorIntact(anchor_, wordRect_)) {
-        onContentLost(watchSessionId_);
-        return;
-    }
-    if (phase_ == AnimPhase::PostDismissHold) {
-        float elapsedMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - phaseStart_).count();
-        if (elapsedMs >= postDismissHoldMs_) startFadeOut(420.0f);
-    }
 }
 
 void WordHighlightOverlay::tickAnimation() {
@@ -305,14 +398,22 @@ LRESULT WordHighlightOverlay::handleMessage(UINT msg, WPARAM wParam, LPARAM lPar
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_NCHITTEST:     return HTTRANSPARENT;
         case WM_TIMER:
-            if (wParam == kAnimTimerId)  { tickAnimation(); return 0; }
-            if (wParam == kWatchTimerId) { tickStructuralWatch(); return 0; }
+            if (wParam == kAnimTimerId) { tickAnimation(); return 0; }
+            if (wParam == kPostDismissHoldTimerId) {
+                KillTimer(hwnd_, wParam);
+                postDismissTimerRunning_ = false;
+                if (phase_ == AnimPhase::PostDismissHold) {
+                    startFadeOut(420.0f);
+                }
+                return 0;
+            }
             break;
         case WM_APP_HIGHLIGHT_VSYNC: {
             platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
             tickAnimation();
             return 0;
         }
+        case WM_APP_HIGHLIGHT_ACTIVITY:     onInputActivityNotification(); return 0;
         case WM_APP_HIGHLIGHT_CONTENT_LOST: onContentLost(static_cast<uint64_t>(wParam)); return 0;
         case WM_APP_HIGHLIGHT_SAMPLE_LOCAL: sampleSameProcessFallbackOnUiThread(static_cast<uint64_t>(wParam)); return 0;
         default: break;

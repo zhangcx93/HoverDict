@@ -20,12 +20,19 @@ struct GlyphRasterizer::Impl {
     HDC hdc = nullptr;
     HBITMAP hbmp = nullptr;
     HGDIOBJ oldBmp = nullptr;
+    HGDIOBJ origFont = nullptr;
+    int selectedFontIdx = -1;
     const uint8_t* pixels = nullptr;
     std::vector<HFONT> fonts;
 
     ~Impl() { cleanup(); }
 
     void cleanup() {
+        if (hdc && origFont) {
+            SelectObject(hdc, origFont);
+            origFont = nullptr;
+        }
+        selectedFontIdx = -1;
         for (HFONT hf : fonts) {
             if (hf) DeleteObject(hf);
         }
@@ -79,7 +86,7 @@ bool GlyphRasterizer::init(int canvasSize, const std::vector<GlyphFontSpec>& fon
     for (const auto& f : fonts) {
         std::wstring faceW = utf8ToWide(f.familyUtf8);
         HFONT hf = CreateFontW(-32, 0, 0, 0, f.bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
-                               GB2312_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, faceW.c_str());
         impl_->fonts.push_back(hf);
     }
@@ -104,11 +111,14 @@ bool GlyphRasterizer::rasterizeCodepoint(int fontIdx,
     if (!hasFont(fontIdx) || !impl_->hdc || !impl_->pixels || codepoint > 0xFFFF) return false;
     const int C = impl_->canvas;
     const wchar_t wch = static_cast<wchar_t>(codepoint);
-    HGDIOBJ oldFont = SelectObject(impl_->hdc, impl_->fonts[fontIdx]);
+    if (impl_->selectedFontIdx != fontIdx) {
+        HGDIOBJ prev = SelectObject(impl_->hdc, impl_->fonts[fontIdx]);
+        if (!impl_->origFont) impl_->origFont = prev;
+        impl_->selectedFontIdx = fontIdx;
+    }
 
     WORD gid = 0;
     if (GetGlyphIndicesW(impl_->hdc, &wch, 1, &gid, GGI_MARK_NONEXISTING_GLYPHS) != 1 || gid == 0xFFFF) {
-        SelectObject(impl_->hdc, oldFont);
         return false;
     }
 
@@ -118,7 +128,6 @@ bool GlyphRasterizer::rasterizeCodepoint(int fontIdx,
     const int drawY = (C - static_cast<int>(ext.cy)) / 2;
     const RECT fullRect{ 0, 0, C, C };
     ExtTextOutW(impl_->hdc, drawX, drawY, ETO_OPAQUE, &fullRect, &wch, 1, nullptr);
-    SelectObject(impl_->hdc, oldFont);
 
     outInkMask.resize(static_cast<size_t>(C) * static_cast<size_t>(C));
     int minX = C, maxX = -1, minY = C, maxY = -1;

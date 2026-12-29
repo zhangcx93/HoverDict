@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -33,11 +34,29 @@ public:
     void releaseIdleDuplicator(uint64_t idleMs);
     bool hasActiveDuplicator() const;
 
+    // Event-driven notification fired (outside `mu_`) whenever `duplication_` transitions from nullptr to non-null.
+    void setDuplicatorActivatedCallback(std::function<void()> cb);
+
     // Non-blocking DXGI Desktop Duplication check for a tiny screen patch (used by
     // WordHighlightOverlay content-loss watch on HDR monitors & fullscreen exclusive games).
     bool tryCaptureFreshPatchDxgi(const RectI& patchRect, CapturedImage& outPatch, bool& outUnchanged);
 
 private:
+    struct DibBuffer {
+        HDC memDc = nullptr;
+        HBITMAP bmp = nullptr;
+        HGDIOBJ oldObj = nullptr;
+        uint8_t* bits = nullptr;
+        int capW = 0;
+        int capH = 0;
+
+        ~DibBuffer() { release(); }
+        bool ensure(int w, int h);
+        void release();
+        bool valid() const { return memDc != nullptr && bmp != nullptr && bits != nullptr; }
+    };
+
+    void fireDuplicatorActivated();
     bool isMonitorHdr(const std::wstring& deviceName);
     float queryMonitorSdrWhiteScale(const std::wstring& deviceName);
     bool ensureDeviceForMonitor(const std::wstring& deviceName, RectI& outDesktopRect);
@@ -51,7 +70,7 @@ private:
                        bool isHdr, float sdrWhiteScale, HWND cacheOwnerHwnd, CapturedImage& outImg);
     bool tryCaptureDxgi(const RectI& roi, float sdrWhiteScale, HWND cacheOwnerHwnd, CapturedImage& outImg);
     bool tryCopyRecentCachedFullscreenFrame(const RectI& roi, float sdrWhiteScale, HWND expectedHwnd, CapturedImage& outImg);
-    bool captureBitBlt(const RectI& roi, CapturedImage& outImg, bool allowCaptureBlt = true);
+    bool captureBitBlt(const RectI& roi, CapturedImage& outImg, bool allowCaptureBlt, bool& outNonBlack);
     bool captureWindowFallback(int cursorX, int cursorY, const RectI& roi, CapturedImage& outImg);
     bool captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
                            const RectI* explicitRegion, CapturedImage& outImg,
@@ -60,6 +79,8 @@ private:
                            bool releaseTransientDuplicator = false);
 
     mutable std::mutex mu_;
+    mutable std::mutex cbMu_;
+    std::function<void()> onDuplicatorActivated_;
     std::atomic<uint64_t> invalidGen_{ 0 };
     uint64_t appliedGen_ = 0;
     std::map<std::wstring, bool> monitorHdrCache_;
@@ -69,6 +90,7 @@ private:
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> cachedFrame_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingTex_;
+    DibBuffer bitBltDib_;
     UINT stagingW_ = 0;
     UINT stagingH_ = 0;
     DXGI_FORMAT stagingFmt_ = DXGI_FORMAT_UNKNOWN;
@@ -80,6 +102,9 @@ private:
     int outputHeight_ = 0;
     bool hasCachedFrame_ = false;
     uint64_t cachedFrameTick_ = 0;
+    uint64_t lastDuplicatorUseTick_ = 0;
+    uint64_t lastDeviceUseTick_ = 0;
+    uint64_t lastBitBltUseTick_ = 0;
     HWND cachedFullscreenHwnd_ = nullptr;
 };
 

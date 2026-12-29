@@ -1,7 +1,9 @@
 #include "platform/websocket.h"
+#include "common/cancel_signal.h"
 #include "common/utf8.h"
 #include "common/version_info.h"
 #include "platform/net.h"
+#include "platform/win/net_proxy_win.h"
 
 #include <winsock2.h>
 #include <mstcpip.h>
@@ -91,78 +93,123 @@ bool isLoopbackHostW(const std::wstring& host) {
 
 std::string describeWinHttpWsError(DWORD err) {
     switch (err) {
-        case ERROR_WINHTTP_TIMEOUT:             return "timed out";
-        case ERROR_WINHTTP_NAME_NOT_RESOLVED:   return "DNS lookup failed";
-        case ERROR_WINHTTP_CANNOT_CONNECT:      return "cannot connect";
-        case ERROR_WINHTTP_CONNECTION_ERROR:    return "connection reset";
-        case ERROR_WINHTTP_SECURE_FAILURE:      return "TLS/SSL error";
-        case ERROR_WINHTTP_OPERATION_CANCELLED: return "Cancelled";
+        case ERROR_WINHTTP_TIMEOUT:                 return "timed out";
+        case ERROR_WINHTTP_NAME_NOT_RESOLVED:       return "DNS lookup failed";
+        case ERROR_WINHTTP_CANNOT_CONNECT:          return "cannot connect";
+        case ERROR_WINHTTP_CONNECTION_ERROR:        return "connection reset";
+        case ERROR_WINHTTP_SECURE_FAILURE:          return "TLS/SSL error";
+        case ERROR_WINHTTP_OPERATION_CANCELLED:     return "Cancelled";
         case ERROR_WINHTTP_INVALID_SERVER_RESPONSE: return "invalid server response";
         default: return "error " + std::to_string(err);
     }
 }
 
-struct WsProxySpec {
-    DWORD accessType = WINHTTP_ACCESS_TYPE_NO_PROXY;
-    std::wstring proxy;
-    std::wstring bypass;
+struct PooledWsSession {
+    HINTERNET hSession = nullptr;
+    explicit PooledWsSession(HINTERNET h) : hSession(h) {}
+    ~PooledWsSession() {
+        if (hSession) WinHttpCloseHandle(hSession);
+    }
 };
 
-WsProxySpec resolveWsProxySpec(bool isLocal) {
-    WsProxySpec spec;
-    if (isLocal) return spec;
-
-    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
-    if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
-        std::wstring proxy = ie.lpszProxy ? ie.lpszProxy : L"";
-        std::wstring bypass = ie.lpszProxyBypass ? ie.lpszProxyBypass : L"";
-        std::wstring pac = ie.lpszAutoConfigUrl ? ie.lpszAutoConfigUrl : L"";
-        if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
-        if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
-        if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
-
-        if (!proxy.empty()) {
-            spec.accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-            spec.proxy = std::move(proxy);
-            spec.bypass = std::move(bypass);
-            return spec;
-        }
-        if (!pac.empty()) {
-            spec.accessType = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-            return spec;
-        }
+// Lazy shared WinHTTP session pool for WebSocket connections (separate local vs remote proxy signature):
+// preserves Schannel TLS session tickets and WinHTTP's async worker pool across ~140s Gemini Live rollovers.
+class WsSessionPool {
+public:
+    static WsSessionPool& instance() {
+        static auto* s = new WsSessionPool();
+        return *s;
     }
 
-    WINHTTP_PROXY_INFO defInfo{};
-    if (WinHttpGetDefaultProxyConfiguration(&defInfo)) {
-        std::wstring proxy = defInfo.lpszProxy ? defInfo.lpszProxy : L"";
-        std::wstring bypass = defInfo.lpszProxyBypass ? defInfo.lpszProxyBypass : L"";
-        if (defInfo.lpszProxy) GlobalFree(defInfo.lpszProxy);
-        if (defInfo.lpszProxyBypass) GlobalFree(defInfo.lpszProxyBypass);
-        if (defInfo.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !proxy.empty()) {
-            spec.accessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
-            spec.proxy = std::move(proxy);
-            spec.bypass = std::move(bypass);
-            return spec;
+    std::shared_ptr<PooledWsSession> acquire(bool isLocal, std::string& outError) {
+        const win32::WinHttpProxySpec proxy = isLocal
+            ? win32::WinHttpProxySpec{}
+            : win32::getCachedWinHttpProxySpec();
+
+        std::lock_guard<std::mutex> lk(mu_);
+        if (isLocal) {
+            if (!localSession_) {
+                HINTERNET h = openSession(true, proxy);
+                if (!h) {
+                    outError = "WinHttpOpen failed (" + std::to_string(GetLastError()) + ")";
+                    return nullptr;
+                }
+                localSession_ = std::make_shared<PooledWsSession>(h);
+            }
+            return localSession_;
         }
+
+        if (!remoteSession_ || remoteProxySig_ != proxy.signature) {
+            remoteSession_.reset();
+            HINTERNET h = openSession(false, proxy);
+            if (!h) {
+                outError = "WinHttpOpen failed (" + std::to_string(GetLastError()) + ")";
+                return nullptr;
+            }
+            remoteSession_ = std::make_shared<PooledWsSession>(h);
+            remoteProxySig_ = proxy.signature;
+        }
+        return remoteSession_;
     }
-    return spec;
-}
+
+    void reset() {
+        std::lock_guard<std::mutex> lk(mu_);
+        localSession_.reset();
+        remoteSession_.reset();
+        remoteProxySig_.clear();
+    }
+
+private:
+    static HINTERNET openSession(bool isLocal, const win32::WinHttpProxySpec& proxy) {
+        const DWORD accessType = isLocal ? WINHTTP_ACCESS_TYPE_NO_PROXY : proxy.accessType;
+        LPCWSTR proxyName = (!isLocal && accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !proxy.proxy.empty())
+            ? proxy.proxy.c_str() : WINHTTP_NO_PROXY_NAME;
+        LPCWSTR proxyBypass = (!isLocal && accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !proxy.bypass.empty())
+            ? proxy.bypass.c_str() : WINHTTP_NO_PROXY_BYPASS;
+
+        static const std::wstring kUa = L"HoverDict/" + utf8ToWide(HOVERDICT_VERSION_STR);
+        HINTERNET sess = WinHttpOpen(kUa.c_str(), accessType, proxyName, proxyBypass, WINHTTP_FLAG_ASYNC);
+        if (!sess) return nullptr;
+        if (!isLocal) {
+#ifdef WINHTTP_OPTION_TCP_KEEPALIVE
+            tcp_keepalive ka{};
+            ka.onoff = 1;
+            ka.keepalivetime = 15000;
+            ka.keepaliveinterval = 3000;
+            WinHttpSetOption(sess, WINHTTP_OPTION_TCP_KEEPALIVE, &ka, sizeof(ka));
+#endif
+        }
+        return sess;
+    }
+
+    std::mutex mu_;
+    std::shared_ptr<PooledWsSession> localSession_;
+    std::shared_ptr<PooledWsSession> remoteSession_;
+    std::wstring remoteProxySig_;
+};
 
 struct HandshakeAsyncState {
     HANDLE stepEvent = nullptr;
+    HANDLE cancelEvent = nullptr;
     HANDLE closedEvent = nullptr;
     std::atomic<DWORD> lastStatus{ 0 };
     std::atomic<DWORD> asyncError{ 0 };
     std::atomic<DWORD> bytesResult{ 0 };
+    std::atomic<bool> cancelled{ false };
+    std::wstring headersBuf;
+    std::vector<char> errReadBuf;
+    std::shared_ptr<PooledWsSession> sessionHold;
 
-    HandshakeAsyncState() {
+    HandshakeAsyncState() : errReadBuf(4096) {
         stepEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        cancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         closedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
     ~HandshakeAsyncState() {
         if (stepEvent) CloseHandle(stepEvent);
+        if (cancelEvent) CloseHandle(cancelEvent);
         if (closedEvent) CloseHandle(closedEvent);
+        sessionHold.reset();
     }
 };
 
@@ -177,9 +224,10 @@ struct WsDuplexState {
     std::atomic<DWORD> sendError{ 0 };
     std::atomic<bool> handleClosed{ false };
 
-    // Buffers live inside WsDuplexState so WinHTTP async completions can never touch freed stack memory.
+    // Buffers and pooled session reference live inside WsDuplexState until HANDLE_CLOSING.
     std::vector<uint8_t> recvBuf;
     std::vector<uint8_t> sendBuf;
+    std::shared_ptr<PooledWsSession> sessionHold;
 
     WsDuplexState() : recvBuf(kWsRecvBufBytes) {
         recvEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -190,6 +238,7 @@ struct WsDuplexState {
         if (recvEvent) CloseHandle(recvEvent);
         if (sendEvent) CloseHandle(sendEvent);
         if (closedEvent) CloseHandle(closedEvent);
+        sessionHold.reset();
     }
 };
 
@@ -307,9 +356,14 @@ void CALLBACK wsDuplexCallback(HINTERNET, DWORD_PTR dwContext, DWORD dwStatus,
 }
 
 bool waitHandshakeStep(HandshakeAsyncState& st, DWORD expected, uint64_t deadline,
-                       const std::atomic<bool>* cancelFlag, std::string& outErr) {
+                       const std::atomic<bool>* cancelFlag, bool& outCancelled, std::string& outErr) {
+    const auto isCancelled = [&]() {
+        return st.cancelled.load(std::memory_order_acquire) ||
+               (cancelFlag && cancelFlag->load(std::memory_order_acquire));
+    };
     while (true) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        if (isCancelled()) {
+            outCancelled = true;
             outErr = "Cancelled";
             return false;
         }
@@ -320,10 +374,17 @@ bool waitHandshakeStep(HandshakeAsyncState& st, DWORD expected, uint64_t deadlin
         }
         const uint64_t remMs = deadline - now;
         const uint64_t waitMs = cancelFlag
-            ? std::min<uint64_t>(remMs, 35ULL)
+            ? std::min<uint64_t>(remMs, 100ULL)
             : std::min<uint64_t>(remMs, 0x7FFFFFFFULL);
-        const DWORD slice = static_cast<DWORD>(waitMs);
-        if (WaitForSingleObject(st.stepEvent, slice) == WAIT_OBJECT_0) {
+        HANDLE handles[2] = { st.stepEvent, st.cancelEvent };
+        const DWORD handleCount = cancelFlag ? 2u : 1u;
+        const DWORD waitRc = WaitForMultipleObjects(handleCount, handles, FALSE, static_cast<DWORD>(waitMs));
+        if (waitRc == WAIT_OBJECT_0 + 1 || isCancelled()) {
+            outCancelled = true;
+            outErr = "Cancelled";
+            return false;
+        }
+        if (waitRc == WAIT_OBJECT_0) {
             const DWORD got = st.lastStatus.load(std::memory_order_acquire);
             if (got == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
                 const DWORD err = st.asyncError.load(std::memory_order_acquire);
@@ -339,35 +400,43 @@ bool waitHandshakeStep(HandshakeAsyncState& st, DWORD expected, uint64_t deadlin
 
 std::string readShortHttpErrorBody(HINTERNET hReq, HandshakeAsyncState& st, uint64_t deadline) {
     std::string body;
-    std::vector<char> buf(4096);
     while (body.size() < 4096 && GetTickCount64() < deadline) {
         ResetEvent(st.stepEvent);
         st.lastStatus.store(0, std::memory_order_release);
         if (!WinHttpQueryDataAvailable(hReq, nullptr)) break;
+        bool ignoredCancel = false;
         std::string ignored;
-        if (!waitHandshakeStep(st, WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, deadline, nullptr, ignored)) break;
+        if (!waitHandshakeStep(st, WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, deadline, nullptr, ignoredCancel, ignored)) break;
         const DWORD avail = st.bytesResult.load(std::memory_order_acquire);
         if (avail == 0) break;
-        const DWORD take = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+        const DWORD take = std::min<DWORD>(avail, static_cast<DWORD>(st.errReadBuf.size()));
         ResetEvent(st.stepEvent);
         st.lastStatus.store(0, std::memory_order_release);
-        if (!WinHttpReadData(hReq, buf.data(), take, nullptr)) break;
-        if (!waitHandshakeStep(st, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, deadline, nullptr, ignored)) break;
+        if (!WinHttpReadData(hReq, st.errReadBuf.data(), take, nullptr)) break;
+        if (!waitHandshakeStep(st, WINHTTP_CALLBACK_STATUS_READ_COMPLETE, deadline, nullptr, ignoredCancel, ignored)) break;
         const DWORD got = st.bytesResult.load(std::memory_order_acquire);
         if (got == 0) break;
-        body.append(buf.data(), got);
+        body.append(st.errReadBuf.data(), got);
     }
     return body;
 }
 
 } // namespace
 
+namespace win32 {
+
+void resetPooledWebSocketSession() {
+    WsSessionPool::instance().reset();
+}
+
+} // namespace win32
+
 struct WebSocketClient::Impl {
     std::mutex handleMu;
     std::mutex sendMu;
     std::mutex cbMu;
 
-    HINTERNET hSession = nullptr;
+    std::shared_ptr<PooledWsSession> session;
     HINTERNET hConnect = nullptr;
     HINTERNET hWs = nullptr;
     std::shared_ptr<WsDuplexState> wsState;
@@ -399,33 +468,14 @@ struct WebSocketClient::Impl {
         }
 
         const bool isLocal = isLoopbackHostW(u.host);
-        const WsProxySpec proxy = resolveWsProxySpec(isLocal);
-        LPCWSTR proxyName = (!isLocal && proxy.accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !proxy.proxy.empty())
-            ? proxy.proxy.c_str() : WINHTTP_NO_PROXY_NAME;
-        LPCWSTR proxyBypass = (!isLocal && proxy.accessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && !proxy.bypass.empty())
-            ? proxy.bypass.c_str() : WINHTTP_NO_PROXY_BYPASS;
-
-        static const std::wstring kUa = L"HoverDict/" + utf8ToWide(HOVERDICT_VERSION_STR);
-        HINTERNET sess = WinHttpOpen(kUa.c_str(), proxy.accessType, proxyName, proxyBypass, WINHTTP_FLAG_ASYNC);
-        if (!sess) {
-            outError = "WinHttpOpen failed (" + std::to_string(GetLastError()) + ")";
+        auto pooledSess = WsSessionPool::instance().acquire(isLocal, outError);
+        if (!pooledSess) {
             return false;
         }
 
-        if (!isLocal) {
-#ifdef WINHTTP_OPTION_TCP_KEEPALIVE
-            tcp_keepalive ka{};
-            ka.onoff = 1;
-            ka.keepalivetime = 15000;
-            ka.keepaliveinterval = 3000;
-            WinHttpSetOption(sess, WINHTTP_OPTION_TCP_KEEPALIVE, &ka, sizeof(ka));
-#endif
-        }
-
-        HINTERNET conn = WinHttpConnect(sess, u.host.c_str(), u.port, 0);
+        HINTERNET conn = WinHttpConnect(pooledSess->hSession, u.host.c_str(), u.port, 0);
         if (!conn) {
             outError = "WinHttpConnect failed (" + std::to_string(GetLastError()) + ")";
-            WinHttpCloseHandle(sess);
             return false;
         }
 
@@ -435,7 +485,6 @@ struct WebSocketClient::Impl {
         if (!req) {
             outError = "WinHttpOpenRequest failed (" + std::to_string(GetLastError()) + ")";
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             return false;
         }
 
@@ -446,87 +495,100 @@ struct WebSocketClient::Impl {
             outError = "WinHttpSetOption(UPGRADE_TO_WEB_SOCKET) failed";
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             return false;
         }
 
         auto hsState = std::make_shared<HandshakeAsyncState>();
-        if (!hsState->stepEvent || !hsState->closedEvent) {
+        if (!hsState->stepEvent || !hsState->cancelEvent || !hsState->closedEvent) {
             outError = "Event creation failed";
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             return false;
         }
+        hsState->sessionHold = pooledSess;
+
+        ScopedCancelWatch hsCancelWatch(cancelFlag, [hsState]() {
+            hsState->cancelled.store(true, std::memory_order_release);
+            if (hsState->cancelEvent) SetEvent(hsState->cancelEvent);
+        });
 
         if (WinHttpSetStatusCallback(req, handshakeCallback,
                                      WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
                                      0) == WINHTTP_INVALID_STATUS_CALLBACK) {
             outError = "WinHttpSetStatusCallback failed";
+            hsCancelWatch.reset();
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             return false;
         }
         // Self-owning heap ref freed strictly inside WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING
-        // so OS DNS/TLS background threads can never touch freed memory even if close wait times out.
+        // so OS DNS/TLS background threads can never touch freed memory.
         auto* hsRef = new HandshakeCallbackRef{ hsState };
         DWORD_PTR hsCtx = reinterpret_cast<DWORD_PTR>(hsRef);
         if (!WinHttpSetOption(req, WINHTTP_OPTION_CONTEXT_VALUE, &hsCtx, sizeof(hsCtx))) {
             delete hsRef;
             WinHttpSetStatusCallback(req, nullptr, 0, 0);
             outError = "WinHttpSetOption(CONTEXT_VALUE) failed";
+            hsCancelWatch.reset();
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             return false;
         }
 
-        std::wstring hdrsW;
         for (const auto& h : opts.headers) {
             std::string trimmed = trimAscii(h);
             if (trimmed.empty()) continue;
-            hdrsW += utf8ToWide(trimmed) + L"\r\n";
+            hsState->headersBuf += utf8ToWide(trimmed) + L"\r\n";
         }
 
         auto cleanupReqOnly = [&]() {
-            WinHttpCloseHandle(req);
-            WaitForSingleObject(hsState->closedEvent, 4000);
-            req = nullptr;
+            hsCancelWatch.reset();
+            if (req) {
+                WinHttpCloseHandle(req);
+                req = nullptr;
+            }
+        };
+
+        auto failTransport = [&]() {
+            if (!isLocal) win32::invalidateWinHttpProxyCache();
+            cleanupReqOnly();
+            WinHttpCloseHandle(conn);
+            return false;
         };
 
         const uint64_t deadline = GetTickCount64() + static_cast<uint64_t>(timeoutMs);
         ResetEvent(hsState->stepEvent);
         if (!WinHttpSendRequest(req,
-                                hdrsW.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrsW.c_str(),
-                                hdrsW.empty() ? 0 : static_cast<DWORD>(hdrsW.size()),
+                                hsState->headersBuf.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hsState->headersBuf.c_str(),
+                                hsState->headersBuf.empty() ? 0 : static_cast<DWORD>(hsState->headersBuf.size()),
                                 WINHTTP_NO_REQUEST_DATA, 0, 0, hsCtx)) {
             outError = "WebSocket SendRequest failed (" + describeWinHttpWsError(GetLastError()) + ")";
-            cleanupReqOnly();
-            WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
-            return false;
+            return failTransport();
         }
-        if (!waitHandshakeStep(*hsState, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, deadline, cancelFlag, outError)) {
-            cleanupReqOnly();
-            WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
-            return false;
+        bool hsCancelled = false;
+        if (!waitHandshakeStep(*hsState, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, deadline,
+                               cancelFlag, hsCancelled, outError)) {
+            if (hsCancelled) {
+                cleanupReqOnly();
+                WinHttpCloseHandle(conn);
+                return false;
+            }
+            return failTransport();
         }
 
         ResetEvent(hsState->stepEvent);
         if (!WinHttpReceiveResponse(req, nullptr)) {
             outError = "WebSocket ReceiveResponse failed (" + describeWinHttpWsError(GetLastError()) + ")";
-            cleanupReqOnly();
-            WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
-            return false;
+            return failTransport();
         }
-        if (!waitHandshakeStep(*hsState, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, deadline, cancelFlag, outError)) {
-            cleanupReqOnly();
-            WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
-            return false;
+        if (!waitHandshakeStep(*hsState, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, deadline,
+                               cancelFlag, hsCancelled, outError)) {
+            if (hsCancelled) {
+                cleanupReqOnly();
+                WinHttpCloseHandle(conn);
+                return false;
+            }
+            return failTransport();
         }
 
         DWORD statusCode = 0;
@@ -537,7 +599,6 @@ struct WebSocketClient::Impl {
             std::string errBody = readShortHttpErrorBody(req, *hsState, GetTickCount64() + 1200ULL);
             cleanupReqOnly();
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             outError = "WebSocket upgrade rejected (HTTP " + std::to_string(statusCode) + ")";
             if (!errBody.empty()) {
                 if (errBody.size() > 240) errBody.resize(240);
@@ -550,10 +611,10 @@ struct WebSocketClient::Impl {
         if (!state->recvEvent || !state->sendEvent || !state->closedEvent) {
             cleanupReqOnly();
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             outError = "WebSocket event creation failed";
             return false;
         }
+        state->sessionHold = pooledSess;
 
         // Pass 0 context during CompleteUpgrade so the inherited handshakeCallback cannot misinterpret
         // `WsDuplexState*` as `HandshakeCallbackRef*`, then install `wsDuplexCallback` + self-owning ref.
@@ -562,7 +623,6 @@ struct WebSocketClient::Impl {
         if (!ws) {
             outError = "WinHttpWebSocketCompleteUpgrade failed (" + describeWinHttpWsError(GetLastError()) + ")";
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             return false;
         }
 
@@ -573,7 +633,6 @@ struct WebSocketClient::Impl {
             WinHttpSetStatusCallback(ws, nullptr, 0, 0);
             WinHttpCloseHandle(ws);
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             return false;
         }
         auto* wsRef = new WsDuplexCallbackRef{ state };
@@ -584,7 +643,6 @@ struct WebSocketClient::Impl {
             outError = "WinHttpSetOption(ws CONTEXT_VALUE) failed";
             WinHttpCloseHandle(ws);
             WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(sess);
             return false;
         }
 
@@ -594,7 +652,7 @@ struct WebSocketClient::Impl {
         }
         {
             std::lock_guard<std::mutex> hlk(handleMu);
-            hSession = sess;
+            session = std::move(pooledSess);
             hConnect = conn;
             hWs = ws;
             wsState = state;
@@ -807,13 +865,13 @@ struct WebSocketClient::Impl {
 
         HINTERNET wsToClose = nullptr;
         HINTERNET connToClose = nullptr;
-        HINTERNET sessToClose = nullptr;
+        std::shared_ptr<PooledWsSession> sessToRelease;
         std::shared_ptr<WsDuplexState> st;
         {
             std::lock_guard<std::mutex> hlk(handleMu);
             wsToClose = hWs; hWs = nullptr;
             connToClose = hConnect; hConnect = nullptr;
-            sessToClose = hSession; hSession = nullptr;
+            sessToRelease = std::move(session);
             st = wsState;
         }
 
@@ -824,7 +882,7 @@ struct WebSocketClient::Impl {
         if (wsToClose) {
             WinHttpCloseHandle(wsToClose);
             if (st && st->closedEvent) {
-                WaitForSingleObject(st->closedEvent, 4000);
+                WaitForSingleObject(st->closedEvent, 1500);
             }
         }
         if (st) {
@@ -844,7 +902,8 @@ struct WebSocketClient::Impl {
             wsState.reset();
         }
         if (connToClose) WinHttpCloseHandle(connToClose);
-        if (sessToClose) WinHttpCloseHandle(sessToClose);
+        // `sessToRelease` drops this socket's shared_ptr without closing the pooled WinHTTP session.
+        sessToRelease.reset();
     }
 };
 

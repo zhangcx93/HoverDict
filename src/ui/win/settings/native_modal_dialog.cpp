@@ -7,11 +7,20 @@
 
 namespace hoverdict {
 
+namespace {
+constexpr UINT WM_APP_MODAL_VSYNC = WM_APP + 62;
+} // namespace
+
 NativeModalDialogBase::~NativeModalDialogBase() {
     close();
 }
 
 void NativeModalDialogBase::close() {
+    stopAnimPacer();
+    vsyncPacer_.shutdown();
+    vsyncReady_ = false;
+    hoverPaintPending_ = false;
+    scrollTargetPtr_ = nullptr;
     if (hwnd_) {
         HWND owner = owner_;
         if (ownerDisabled_ && owner && IsWindow(owner)) {
@@ -26,9 +35,11 @@ void NativeModalDialogBase::close() {
         EnableWindow(owner_, TRUE);
         ownerDisabled_ = false;
     }
-    surface_.releaseTargetOnly();
+    surface_.release();
     appIcons_.reset();
     editHost_.resetResources();
+    targets_.clear();
+    targets_.shrink_to_fit();
 }
 
 void NativeModalDialogBase::updateThemeVisuals() {
@@ -60,10 +71,72 @@ void NativeModalDialogBase::addClippedTarget(int kind, const RectF& r, const Rec
     }
 }
 
+void NativeModalDialogBase::startAnimPacer() {
+    if (!hwnd_ || !vsyncReady_ || animRunning_) return;
+    lastAnimTick_ = std::chrono::steady_clock::now();
+    vsyncPacer_.setActive(true);
+    animRunning_ = true;
+}
+
+void NativeModalDialogBase::stopAnimPacer() {
+    if (!animRunning_) return;
+    vsyncPacer_.setActive(false);
+    animRunning_ = false;
+}
+
+void NativeModalDialogBase::requestHoverRepaint() {
+    if (!hwnd_) return;
+    if (vsyncReady_ && !animRunning_) {
+        hoverPaintPending_ = true;
+        vsyncPacer_.requestSingleFrame();
+    } else if (!vsyncReady_) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void NativeModalDialogBase::tickAnimation() {
+    if (!hwnd_ || !scrollTargetPtr_) {
+        stopAnimPacer();
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = std::clamp(std::chrono::duration<float>(now - lastAnimTick_).count(), 0.0005f, 0.05f);
+    lastAnimTick_ = now;
+
+    const float eps = 0.35f / std::max(1.0f, dpiScale_);
+    const float blend = 1.0f - std::exp(-30.0f * dt);
+    targetScrollY_ = std::clamp(targetScrollY_, 0.0f, scrollMaxY_);
+    float cur = *scrollTargetPtr_;
+    bool keepRunning = false;
+    if (std::fabs(targetScrollY_ - cur) > eps) {
+        cur += (targetScrollY_ - cur) * blend;
+        if (std::fabs(targetScrollY_ - cur) > eps) keepRunning = true;
+        else cur = targetScrollY_;
+    } else {
+        cur = targetScrollY_;
+    }
+    *scrollTargetPtr_ = cur;
+    hoverPaintPending_ = false;
+    onComputeLayout();
+    onPositionEdits();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (!keepRunning) stopAnimPacer();
+}
+
 bool NativeModalDialogBase::applyScrollWheel(float& scrollY, float maxScrollY, int delta, float step) {
     if (maxScrollY <= 0.5f) return false;
     const float lineH = std::max(14.0f, step / 2.2f);
     const float stepDip = platform::win32::querySystemWheelScrollDip(delta, lineH, lineH * 16.0f);
+    if (vsyncReady_ && hwnd_) {
+        const float base = (animRunning_ && scrollTargetPtr_ == &scrollY) ? targetScrollY_ : scrollY;
+        const float next = std::clamp(base - stepDip, 0.0f, maxScrollY);
+        if (std::fabs(next - scrollY) <= 0.01f && std::fabs(next - targetScrollY_) <= 0.01f) return false;
+        scrollTargetPtr_ = &scrollY;
+        scrollMaxY_ = maxScrollY;
+        targetScrollY_ = next;
+        startAnimPacer();
+        return false;
+    }
     float next = std::max(0.0f, std::min(maxScrollY, scrollY - stepDip));
     if (std::fabs(next - scrollY) <= 0.01f) return false;
     scrollY = next;
@@ -71,6 +144,9 @@ bool NativeModalDialogBase::applyScrollWheel(float& scrollY, float maxScrollY, i
 }
 
 void NativeModalDialogBase::relayoutAndRepaint() {
+    stopAnimPacer();
+    scrollTargetPtr_ = nullptr;
+    hoverPaintPending_ = false;
     hoveredTargetIdx_ = -1;
     onComputeLayout();
     onPositionEdits();
@@ -96,6 +172,10 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
     uiLang_ = uiLang;
     onClosed_ = std::move(onClosed);
     hoveredTargetIdx_ = -1;
+    trackingMouseLeave_ = false;
+    hoverPaintPending_ = false;
+    scrollTargetPtr_ = nullptr;
+    lastMouseClientPx_ = { -99999, -99999 };
 
     if (!surface_.init(uiLang_)) return false;
     surface_.setUiLanguage(uiLang_);
@@ -154,6 +234,8 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
         return false;
     }
 
+    vsyncReady_ = vsyncPacer_.start(hwnd_, WM_APP_MODAL_VSYNC);
+    if (vsyncReady_) vsyncPacer_.updateTargetMonitor(hwnd_);
     ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
     return true;
@@ -192,8 +274,7 @@ void NativeModalDialogBase::paintToDC(HDC dc) {
 
     const auto pal = ui::getPalette(dark_);
     surface_.rt()->Clear(pal.canvasBg);
-    ui::UiBrushes br;
-    br.init(surface_.rt(), pal);
+    const ui::UiBrushes& br = surface_.brushes(pal, dark_);
     ui::UiPainter painter{ surface_.rt(), surface_.dwrite(), pal, surface_.formats(), br, dark_ };
     onRender(painter);
     surface_.endDrawAndBlit(dc, wPx, hPx);
@@ -218,6 +299,26 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
         case WM_SIZE:
             relayoutAndRepaint();
             return 0;
+
+        case WM_WINDOWPOSCHANGED: {
+            const LRESULT res = DefWindowProcW(hwnd_, msg, wParam, lParam);
+            if (vsyncReady_ && lParam) {
+                const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
+                if ((wp->flags & SWP_NOMOVE) == 0) vsyncPacer_.updateTargetMonitor(hwnd_);
+            }
+            return res;
+        }
+
+        case WM_APP_MODAL_VSYNC: {
+            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
+            if (animRunning_) {
+                tickAnimation();
+            } else if (hoverPaintPending_) {
+                hoverPaintPending_ = false;
+                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
 
         case WM_DPICHANGED:
             ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,
@@ -244,12 +345,20 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             break;
 
         case WM_MOUSEMOVE: {
-            float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
-            float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
+            if (!trackingMouseLeave_) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
+                if (TrackMouseEvent(&tme)) trackingMouseLeave_ = true;
+            }
+            const int mxPx = GET_X_LPARAM(lParam);
+            const int myPx = GET_Y_LPARAM(lParam);
+            if (mxPx == lastMouseClientPx_.x && myPx == lastMouseClientPx_.y) return 0;
+            lastMouseClientPx_ = { mxPx, myPx };
+            float x = static_cast<float>(mxPx) / dpiScale_;
+            float y = static_cast<float>(myPx) / dpiScale_;
             if (onOverlayMouseMove(x, y)) {
                 if (hoveredTargetIdx_ != -1) {
                     hoveredTargetIdx_ = -1;
-                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    requestHoverRepaint();
                 }
                 return 0;
             }
@@ -259,10 +368,19 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             }
             if (next != hoveredTargetIdx_) {
                 hoveredTargetIdx_ = next;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                requestHoverRepaint();
             }
             return 0;
         }
+
+        case WM_MOUSELEAVE:
+            trackingMouseLeave_ = false;
+            lastMouseClientPx_ = { -99999, -99999 };
+            if (hoveredTargetIdx_ != -1) {
+                hoveredTargetIdx_ = -1;
+                requestHoverRepaint();
+            }
+            return 0;
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
@@ -310,6 +428,11 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             return 0;
 
         case WM_DESTROY:
+            stopAnimPacer();
+            vsyncPacer_.shutdown();
+            vsyncReady_ = false;
+            hoverPaintPending_ = false;
+            scrollTargetPtr_ = nullptr;
             if (ownerDisabled_ && owner_ && IsWindow(owner_)) {
                 EnableWindow(owner_, TRUE);
                 ownerDisabled_ = false;
@@ -317,9 +440,11 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             onDestroyControls();
             editHost_.destroyEdits();
             hwnd_ = nullptr;
-            surface_.releaseTargetOnly();
+            surface_.release();
             appIcons_.reset();
             editHost_.resetResources();
+            targets_.clear();
+            targets_.shrink_to_fit();
             onDialogClosed();
             return 0;
 

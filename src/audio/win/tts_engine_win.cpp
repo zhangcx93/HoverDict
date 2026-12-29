@@ -1,4 +1,5 @@
 #include "audio/tts_engine.h"
+#include "common/cancel_signal.h"
 #include "common/log.h"
 #include "common/utf8.h"
 
@@ -176,6 +177,7 @@ void TtsEngine::start(StateCallback onStateChanged) {
 
 void TtsEngine::stop() {
     std::thread toJoin;
+    std::shared_ptr<std::atomic<bool>> cancelToSignal;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (localRuntime_) localRuntime_->requestAbort();
@@ -187,9 +189,11 @@ void TtsEngine::stop() {
         idleUnloadCheckNowMs_ = 0;
         ++pendingGen_;
         processedGen_ = pendingGen_;
-        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        cancelToSignal = activeCancel_;
+        if (cancelToSignal) cancelToSignal->store(true, std::memory_order_release);
         toJoin = std::move(worker_);
     }
+    if (cancelToSignal) signalCancel(*cancelToSignal);
     cv_.notify_all();
     if (toJoin.joinable()) toJoin.join();
     if (localRuntime_) localRuntime_->stopImmediate();
@@ -235,7 +239,11 @@ void TtsEngine::updateLocalConfig(const TtsLocalConfig& localCfg) {
 }
 
 void TtsEngine::checkLocalIdleUnload(uint64_t nowMs, uint64_t idleTimeoutMs) {
-    if (!localRuntime_ || !localRuntime_->isRunning()) return;
+    if (!localRuntime_ ||
+        !localRuntime_->shouldUnloadForIdle(nowMs, idleTimeoutMs) ||
+        !localRuntime_->isRunning()) {
+        return;
+    }
     bool notify = false;
     std::thread retired;
     {
@@ -292,13 +300,15 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
     if (text.empty()) return 0;
     uint64_t gen = 0;
     std::thread retired;
+    std::shared_ptr<std::atomic<bool>> cancelToSignal;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!running_) return 0;
         pendingText_ = text;
         pendingLangHint_ = langHint;
         gen = ++pendingGen_;
-        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        cancelToSignal = activeCancel_;
+        if (cancelToSignal) cancelToSignal->store(true, std::memory_order_release);
         activeCancel_ = std::make_shared<std::atomic<bool>>(false);
         if (!workerActive_) {
             retired = std::move(worker_);
@@ -306,6 +316,7 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
             workerActive_ = true;
         }
     }
+    if (cancelToSignal) signalCancel(*cancelToSignal);
     // Never call PlaySoundW/waveOut on the UI thread; worker wakes immediately and cancels any active sound
     cv_.notify_one();
     if (retired.joinable()) retired.join();
@@ -313,6 +324,7 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
 }
 
 void TtsEngine::cancelPlayback() {
+    std::shared_ptr<std::atomic<bool>> cancelToSignal;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!running_) return;
@@ -323,14 +335,16 @@ void TtsEngine::cancelPlayback() {
             processedGen_ = pendingGen_;
             return;
         }
-        if (activeCancel_) activeCancel_->store(true, std::memory_order_release);
+        cancelToSignal = activeCancel_;
+        if (cancelToSignal) cancelToSignal->store(true, std::memory_order_release);
     }
+    if (cancelToSignal) signalCancel(*cancelToSignal);
     cv_.notify_one();
 }
 
 void TtsEngine::workerLoop() {
     init_apartment(apartment_type::multi_threaded);
-
+    {
     SpeechSynthesizer synth{ nullptr };
     bool synthInitAttempted = false;
     winrt::Windows::Foundation::Collections::IVectorView<VoiceInformation> voices{ nullptr };
@@ -596,7 +610,12 @@ void TtsEngine::workerLoop() {
     }
 
     if (!retiredOnIdle) PlaySoundW(nullptr, nullptr, 0);
-    if (synth) synth.Close();
+    voices = nullptr;
+    if (synth) {
+        try { synth.Close(); } catch (...) {}
+        synth = nullptr;
+    }
+    } // Release all WinRT COM smart pointers strictly before CoUninitialize()
     uninit_apartment();
 }
 

@@ -25,6 +25,40 @@ bool isAllBlackBgra(const std::vector<uint8_t>& bgra) {
     return true;
 }
 
+// Single-pass row copy + alpha=255 + non-black RGB check (eliminates 3 separate memory sweeps).
+bool copyBgraRowsForceAlphaAndCheckNonBlack(const uint8_t* srcBase,
+                                            size_t srcStrideBytes,
+                                            int w,
+                                            int h,
+                                            std::vector<uint8_t>& dstBgra) {
+    const size_t rowBytes = static_cast<size_t>(w) * 4;
+    dstBgra.resize(rowBytes * static_cast<size_t>(h));
+    uint64_t anyRgbBits = 0;
+    constexpr uint64_t kAlphaMask64 = 0xFF000000FF000000ULL;
+    constexpr uint64_t kRgbMask64   = 0x00FFFFFF00FFFFFFULL;
+
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* sRow = srcBase + static_cast<size_t>(y) * srcStrideBytes;
+        uint8_t* dRow = dstBgra.data() + static_cast<size_t>(y) * rowBytes;
+        int x = 0;
+        for (; x + 1 < w; x += 2) {
+            uint64_t pair = 0;
+            std::memcpy(&pair, sRow + static_cast<size_t>(x) * 4, sizeof(uint64_t));
+            anyRgbBits |= (pair & kRgbMask64);
+            pair |= kAlphaMask64;
+            std::memcpy(dRow + static_cast<size_t>(x) * 4, &pair, sizeof(uint64_t));
+        }
+        if (x < w) {
+            uint32_t px = 0;
+            std::memcpy(&px, sRow + static_cast<size_t>(x) * 4, sizeof(uint32_t));
+            anyRgbBits |= (px & 0x00FFFFFFu);
+            px |= 0xFF000000u;
+            std::memcpy(dRow + static_cast<size_t>(x) * 4, &px, sizeof(uint32_t));
+        }
+    }
+    return anyRgbBits != 0;
+}
+
 HWND findCapturableRootWindowAtPoint(POINT pt) {
     HWND target = WindowFromPoint(pt);
     if (HWND root = target ? GetAncestor(target, GA_ROOT) : nullptr) target = root;
@@ -36,43 +70,65 @@ HWND findCapturableRootWindowAtPoint(POINT pt) {
     return target;
 }
 
-struct GdiDibCapture {
-    HDC screenDc = nullptr;
-    HDC memDc = nullptr;
-    HBITMAP bmp = nullptr;
-    HGDIOBJ oldObj = nullptr;
-    void* bits = nullptr;
+} // namespace
 
-    bool init(int w, int h) {
-        screenDc = GetDC(nullptr);
-        if (!screenDc) return false;
-        memDc = CreateCompatibleDC(screenDc);
-        if (!memDc) return false;
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = w;
-        bmi.bmiHeader.biHeight = -h;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        bmp = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!bmp || !bits) return false;
-        oldObj = SelectObject(memDc, bmp);
+bool ScreenCapture::DibBuffer::ensure(int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    if (memDc && bmp && bits && w <= capW && h <= capH &&
+        capW <= std::max(w * 2, w + 512) && capH <= std::max(h * 2, h + 384)) {
         return true;
     }
-
-    ~GdiDibCapture() {
-        if (memDc && oldObj) SelectObject(memDc, oldObj);
-        if (bmp) DeleteObject(bmp);
-        if (memDc) DeleteDC(memDc);
-        if (screenDc) ReleaseDC(nullptr, screenDc);
+    release();
+    memDc = CreateCompatibleDC(nullptr);
+    if (!memDc) return false;
+    const int allocW = ((w + 63) / 64) * 64;
+    const int allocH = ((h + 63) / 64) * 64;
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = allocW;
+    bmi.bmiHeader.biHeight = -allocH; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* rawBits = nullptr;
+    bmp = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &rawBits, nullptr, 0);
+    if (!bmp || !rawBits) {
+        release();
+        return false;
     }
-};
+    oldObj = SelectObject(memDc, bmp);
+    bits = static_cast<uint8_t*>(rawBits);
+    capW = allocW;
+    capH = allocH;
+    return true;
+}
 
-} // namespace
+void ScreenCapture::DibBuffer::release() {
+    if (memDc && oldObj) SelectObject(memDc, oldObj);
+    oldObj = nullptr;
+    if (bmp) { DeleteObject(bmp); bmp = nullptr; }
+    if (memDc) { DeleteDC(memDc); memDc = nullptr; }
+    bits = nullptr;
+    capW = 0;
+    capH = 0;
+}
 
 ScreenCapture::ScreenCapture() = default;
 ScreenCapture::~ScreenCapture() { releaseDuplicator(true); }
+
+void ScreenCapture::setDuplicatorActivatedCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(cbMu_);
+    onDuplicatorActivated_ = std::move(cb);
+}
+
+void ScreenCapture::fireDuplicatorActivated() {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lk(cbMu_);
+        cb = onDuplicatorActivated_;
+    }
+    if (cb) cb();
+}
 
 void ScreenCapture::invalidate() {
     uint64_t g = invalidGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -85,10 +141,27 @@ void ScreenCapture::invalidate() {
 
 void ScreenCapture::releaseIdleDuplicator(uint64_t idleMs) {
     std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
-    if (!lock.owns_lock() || !duplication_) return;
+    if (!lock.owns_lock()) return;
     const uint64_t now = GetTickCount64();
-    if (cachedFrameTick_ == 0 || (now >= cachedFrameTick_ && (now - cachedFrameTick_) >= idleMs)) {
-        releaseDuplicator(/*resetDevice=*/false);
+
+    if (bitBltDib_.valid() &&
+        (lastBitBltUseTick_ == 0 || (now >= lastBitBltUseTick_ && (now - lastBitBltUseTick_) >= idleMs))) {
+        bitBltDib_.release();
+        lastBitBltUseTick_ = 0;
+    }
+
+    const bool deviceIdleExpired =
+        (idleMs >= 120000ULL) ||
+        (lastDeviceUseTick_ == 0) ||
+        (now >= lastDeviceUseTick_ && (now - lastDeviceUseTick_) >= 120000ULL);
+
+    if (duplication_) {
+        if (lastDuplicatorUseTick_ == 0 ||
+            (now >= lastDuplicatorUseTick_ && (now - lastDuplicatorUseTick_) >= idleMs)) {
+            releaseDuplicator(/*resetDevice=*/deviceIdleExpired);
+        }
+    } else if (device_ && deviceIdleExpired) {
+        releaseDuplicator(/*resetDevice=*/true);
     }
 }
 
@@ -108,11 +181,15 @@ void ScreenCapture::releaseDuplicator(bool resetDevice) {
     cachedFormat_ = DXGI_FORMAT_UNKNOWN;
     hasCachedFrame_ = false;
     cachedFrameTick_ = 0;
+    lastDuplicatorUseTick_ = 0;
     cachedFullscreenHwnd_ = nullptr;
     activeDeviceName_.clear();
     outputWidth_ = 0;
     outputHeight_ = 0;
     if (resetDevice) {
+        bitBltDib_.release();
+        lastBitBltUseTick_ = 0;
+        lastDeviceUseTick_ = 0;
         monitorHdrCache_.clear();
         monitorSdrWhiteCache_.clear();
         if (context_) { context_->ClearState(); context_->Flush(); }
@@ -246,6 +323,7 @@ bool ScreenCapture::ensureDeviceForMonitor(const std::wstring& deviceName, RectI
 }
 
 bool ScreenCapture::ensureDuplicatorForMonitor(HMONITOR /*hMon*/, const std::wstring& deviceName) {
+    if (isRunningOnHiddenQaDesktop()) return false;
     if (duplication_ && activeDeviceName_ == deviceName) return true;
     releaseDuplicator();
 
@@ -282,6 +360,9 @@ bool ScreenCapture::ensureDuplicatorForMonitor(HMONITOR /*hMon*/, const std::wst
         outputDesktopRect_ = monRect;
         outputWidth_ = outputDesktopRect_.width();
         outputHeight_ = outputDesktopRect_.height();
+        const uint64_t nowTick = GetTickCount64();
+        lastDuplicatorUseTick_ = nowTick;
+        lastDeviceUseTick_ = nowTick;
         return true;
     }
     return false;
@@ -454,6 +535,7 @@ bool ScreenCapture::tryCaptureWgc(HMONITOR hMon, const std::wstring& deviceName,
     RectI monDesktopRect{};
     if (!ensureDeviceForMonitor(deviceName, monDesktopRect)) return false;
     outputDesktopRect_ = monDesktopRect;
+    lastDeviceUseTick_ = GetTickCount64();
 
     bool ok = tryCaptureSingleMonitorFrameWgc(device_.Get(), hMon, isHdr, [&](ID3D11Texture2D* frameTex) {
         if (!copyTextureRoiToImage(frameTex, roi, sdrWhiteScale, outImg)) return false;
@@ -461,6 +543,7 @@ bool ScreenCapture::tryCaptureWgc(HMONITOR hMon, const std::wstring& deviceName,
             outImg.bgra.clear(); outImg.width = 0; outImg.height = 0;
             return false;
         }
+        lastDeviceUseTick_ = GetTickCount64();
         if (cacheOwnerHwnd) {
             updateCachedFrame(frameTex, true, cacheOwnerHwnd);
         }
@@ -470,6 +553,10 @@ bool ScreenCapture::tryCaptureWgc(HMONITOR hMon, const std::wstring& deviceName,
 }
 
 bool ScreenCapture::tryCaptureDxgi(const RectI& roi, float sdrWhiteScale, HWND cacheOwnerHwnd, CapturedImage& outImg) {
+    const uint64_t nowTick = GetTickCount64();
+    lastDuplicatorUseTick_ = nowTick;
+    lastDeviceUseTick_ = nowTick;
+
     ComPtr<ID3D11Texture2D> srcTex;
     bool timedOut = false;
     const bool gameOrFs = (cacheOwnerHwnd != nullptr);
@@ -477,6 +564,9 @@ bool ScreenCapture::tryCaptureDxgi(const RectI& roi, float sdrWhiteScale, HWND c
                                gameOrFs ? 40u : 16u, srcTex, timedOut) || !srcTex) {
         return false;
     }
+    const uint64_t postTick = GetTickCount64();
+    lastDuplicatorUseTick_ = postTick;
+    lastDeviceUseTick_ = postTick;
     bool ok = copyTextureRoiToImage(srcTex.Get(), roi, sdrWhiteScale, outImg);
     if (ok && isAllBlackBgra(outImg.bgra)) {
         outImg.bgra.clear(); outImg.width = 0; outImg.height = 0;
@@ -498,32 +588,44 @@ bool ScreenCapture::tryCaptureDxgi(const RectI& roi, float sdrWhiteScale, HWND c
 bool ScreenCapture::tryCopyRecentCachedFullscreenFrame(const RectI& roi, float sdrWhiteScale,
                                                        HWND expectedHwnd, CapturedImage& outImg) {
     if (!expectedHwnd || !hasCachedFrame_ || !cachedFrame_) return false;
-    if ((GetTickCount64() - cachedFrameTick_) > 30000ULL) return false;
+    const uint64_t nowTick = GetTickCount64();
+    if ((nowTick - cachedFrameTick_) > 30000ULL) return false;
     if (expectedHwnd != cachedFullscreenHwnd_ || !IsWindow(expectedHwnd)) return false;
     if (!copyTextureRoiToImage(cachedFrame_.Get(), roi, sdrWhiteScale, outImg)) return false;
     if (isAllBlackBgra(outImg.bgra)) {
         outImg.bgra.clear(); outImg.width = 0; outImg.height = 0;
         return false;
     }
+    lastDeviceUseTick_ = nowTick;
+    if (duplication_) lastDuplicatorUseTick_ = nowTick;
     return true;
 }
 
-bool ScreenCapture::captureBitBlt(const RectI& roi, CapturedImage& outImg, bool allowCaptureBlt) {
-    int w = roi.width(), h = roi.height();
+bool ScreenCapture::captureBitBlt(const RectI& roi, CapturedImage& outImg, bool allowCaptureBlt, bool& outNonBlack) {
+    outNonBlack = false;
+    const int w = roi.width(), h = roi.height();
     if (w <= 0 || h <= 0) return false;
-    GdiDibCapture dib;
-    if (!dib.init(w, h)) return false;
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return false;
+    struct ScreenDcRelease {
+        HDC dc = nullptr;
+        ~ScreenDcRelease() { if (dc) ReleaseDC(nullptr, dc); }
+    } dcGuard{ screenDc };
+
+    if (!bitBltDib_.ensure(w, h)) return false;
+    lastBitBltUseTick_ = GetTickCount64();
+
     BOOL bltOk = FALSE;
     if (allowCaptureBlt) {
-        bltOk = BitBlt(dib.memDc, 0, 0, w, h, dib.screenDc, roi.left, roi.top, SRCCOPY | CAPTUREBLT);
+        bltOk = BitBlt(bitBltDib_.memDc, 0, 0, w, h, screenDc, roi.left, roi.top, SRCCOPY | CAPTUREBLT);
     }
-    if (!bltOk) bltOk = BitBlt(dib.memDc, 0, 0, w, h, dib.screenDc, roi.left, roi.top, SRCCOPY);
+    if (!bltOk) bltOk = BitBlt(bitBltDib_.memDc, 0, 0, w, h, screenDc, roi.left, roi.top, SRCCOPY);
     if (!bltOk) return false;
+
     outImg.width = w; outImg.height = h;
     outImg.screenX = roi.left; outImg.screenY = roi.top;
-    outImg.bgra.resize(static_cast<size_t>(w) * h * 4);
-    std::memcpy(outImg.bgra.data(), dib.bits, outImg.bgra.size());
-    for (size_t i = 3; i < outImg.bgra.size(); i += 4) outImg.bgra[i] = 255;
+    outNonBlack = copyBgraRowsForceAlphaAndCheckNonBlack(
+        bitBltDib_.bits, static_cast<size_t>(bitBltDib_.capW) * 4, w, h, outImg.bgra);
     return true;
 }
 
@@ -554,32 +656,22 @@ bool ScreenCapture::captureWindowFallback(int cursorX, int cursorY, const RectI&
     if (cr <= cl || cb <= ct) return false;
     int cw = cr - cl, ch = cb - ct, ox = cl - wr.left, oy = ct - wr.top;
 
-    GdiDibCapture dib;
-    if (!dib.init(ww, wh)) return false;
+    DibBuffer dib;
+    if (!dib.ensure(ww, wh)) return false;
+    const size_t dibStride = static_cast<size_t>(dib.capW) * 4;
 
-    auto extractCrop = [&]() {
+    auto extractCrop = [&]() -> bool {
         outImg.width = cw; outImg.height = ch; outImg.screenX = cl; outImg.screenY = ct;
-        outImg.bgra.resize(static_cast<size_t>(cw) * ch * 4);
-        const auto* src = static_cast<const uint8_t*>(dib.bits);
-        for (int y = 0; y < ch; ++y) {
-            const uint8_t* sRow = src + (static_cast<size_t>(oy + y) * ww + ox) * 4;
-            uint8_t* dRow = outImg.bgra.data() + static_cast<size_t>(y) * cw * 4;
-            std::memcpy(dRow, sRow, static_cast<size_t>(cw) * 4);
-            for (int x = 0; x < cw; ++x) dRow[x * 4 + 3] = 255;
-        }
+        const uint8_t* srcBase = dib.bits + static_cast<size_t>(oy) * dibStride + static_cast<size_t>(ox) * 4;
+        return copyBgraRowsForceAlphaAndCheckNonBlack(srcBase, dibStride, cw, ch, outImg.bgra);
     };
 
     BOOL prOk = PrintWindow(target, dib.memDc, PW_RENDERFULLCONTENT);
-    if (prOk) {
-        extractCrop();
-        if (!isAllBlackBgra(outImg.bgra)) return true;
-    }
+    if (prOk && extractCrop()) return true;
 
-    std::memset(dib.bits, 0, static_cast<size_t>(ww) * wh * 4);
+    std::memset(dib.bits, 0, dibStride * static_cast<size_t>(dib.capH));
     prOk = PrintWindow(target, dib.memDc, 0);
-    if (!prOk) return false;
-    extractCrop();
-    if (isAllBlackBgra(outImg.bgra)) {
+    if (!prOk || !extractCrop()) {
         outImg.bgra.clear(); outImg.width = 0; outImg.height = 0;
         return false;
     }
@@ -591,11 +683,31 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
                                       bool allowWindowFallback,
                                       bool populateCursorContext,
                                       bool releaseTransientDuplicator) {
+    bool notifyDuplicatorActivated = false;
+    struct DupActivatedNotifier {
+        ScreenCapture* self = nullptr;
+        bool* flag = nullptr;
+        ~DupActivatedNotifier() {
+            if (self && flag && *flag) self->fireDuplicatorActivated();
+        }
+    } dupNotifier{ this, &notifyDuplicatorActivated };
+
     std::lock_guard<std::mutex> lock(mu_);
     uint64_t g = invalidGen_.load(std::memory_order_acquire);
     if (g != appliedGen_) { releaseDuplicator(true); appliedGen_ = g; }
 
     const bool hadDuplicatorBefore = (duplication_ != nullptr);
+    struct CheckDupTransition {
+        ScreenCapture* self = nullptr;
+        bool hadBefore = false;
+        bool* outNotify = nullptr;
+        ~CheckDupTransition() {
+            if (self && outNotify && !hadBefore && self->duplication_ != nullptr) {
+                *outNotify = true;
+            }
+        }
+    } checkDupTransition{ this, hadDuplicatorBefore, &notifyDuplicatorActivated };
+
     struct TransientDupGuard {
         ScreenCapture* self = nullptr;
         bool active = false;
@@ -636,8 +748,8 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
         if (roi.empty()) return false;
     } else {
         roi = clampAndRebalanceRect(focusX, focusY,
-                                    static_cast<int>(840.0f * dpiScale),
-                                    static_cast<int>(480.0f * dpiScale),
+                                    static_cast<int>(std::round(640.0f * dpiScale)),
+                                    static_cast<int>(std::round(360.0f * dpiScale)),
                                     outImg.monitorRect);
     }
 
@@ -661,6 +773,7 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
     const bool preferGpuCapture = outImg.isFullscreenApp || isHdr || isGameWindow;
 
     auto tryGpuCapture = [&]() -> bool {
+        if (isRunningOnHiddenQaDesktop()) return false;
         // On Windows 11+, ephemeral borderless WGC captures static & paused flip-model/HDR game frames
         // directly from DWM in ~3-5 ms without opening a persistent DXGI duplicator.
         if (!duplication_ && tryCaptureWgc(hMon, devName, roi, isHdr, sdrWhiteScale, cacheOwnerHwnd, outImg)) {
@@ -694,14 +807,15 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
     // Never issue BitBlt(CAPTUREBLT) or PrintWindow against known 3D game engine swapchains.
     if (isGameWindow) return false;
 
-    if (captureBitBlt(roi, outImg, /*allowCaptureBlt=*/!outImg.isFullscreenApp)) {
-        if (!isAllBlackBgra(outImg.bgra)) return true;
+    bool bitBltNonBlack = false;
+    if (captureBitBlt(roi, outImg, /*allowCaptureBlt=*/!outImg.isFullscreenApp, bitBltNonBlack)) {
+        if (bitBltNonBlack) return true;
         outImg.bgra.clear(); outImg.width = 0; outImg.height = 0;
         if (!preferGpuCapture && tryGpuCapture()) return true;
         if (allowWindowFallback && !outImg.isFullscreenApp) {
             CapturedImage fbImg = outImg.cloneMetadata();
             fbImg.width = 0; fbImg.height = 0;
-            if (captureWindowFallback(focusX, focusY, roi, fbImg) && !isAllBlackBgra(fbImg.bgra)) {
+            if (captureWindowFallback(focusX, focusY, roi, fbImg)) {
                 outImg = std::move(fbImg);
                 return true;
             }
@@ -874,6 +988,10 @@ bool ScreenCapture::tryCaptureFreshPatchDxgi(const RectI& patchRect, CapturedIma
         patchRect.bottom <= outputDesktopRect_.top || patchRect.top >= outputDesktopRect_.bottom) {
         return false;
     }
+
+    const uint64_t nowTick = GetTickCount64();
+    lastDuplicatorUseTick_ = nowTick;
+    lastDeviceUseTick_ = nowTick;
 
     ComPtr<ID3D11Texture2D> srcTex;
     bool timedOut = false;

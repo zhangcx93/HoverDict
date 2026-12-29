@@ -225,6 +225,8 @@ private:
     void flushOpenAiPendingItems(bool force);
     void noteClientActivityBoundary(bool isStart);
     bool hasActiveUnfinalizedTurn(GeminiLiveWireMode wireMode);
+    uint64_t nextProtocolFlushDeadlineMs(GeminiLiveWireMode wireMode);
+    void notifyLoopWake();
     void resetPerConnectionParserState();
     void emitTurnUpdateLocked(const CaptionTurnUpdate& update);
     void noteServerRx(uint64_t nowMs) {
@@ -279,6 +281,7 @@ private:
     // Audio ingress gate & voice-band speech leveler state (protected by audioMu_)
     std::mutex audioMu_;
     std::vector<int16_t> chunkAccum_;
+    std::vector<int16_t> sparePreRollChunk_;
     std::deque<std::vector<int16_t>> preRoll_;
     bool streamAwake_ = false;
     uint32_t silentChunksSinceVoice_ = 0;
@@ -295,6 +298,7 @@ private:
     std::condition_variable queueCv_;
     std::deque<OutboundItem> sendQueue_;
     bool wakeRequested_ = false;
+    bool innerWake_ = false;
 
     // Active / standby socket state & session resumption token (protected by connMu_)
     std::mutex connMu_;

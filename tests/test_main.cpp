@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
         HOVERDICT_SUITE(testCaptionTranslationPoolConcurrencyAndInvariants),
         HOVERDICT_SUITE(testCaptionWorkerLifecycleAndZeroIdleThreads),
         HOVERDICT_SUITE(testLocalSpeechStreamAndFallbackPipeline),
+        HOVERDICT_SUITE(testEventDrivenPrimitivesAndScaleDown),
     };
 
     std::vector<std::string> includeFilters;

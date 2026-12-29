@@ -134,12 +134,13 @@ bool isSafeLocalVoiceName(const std::string& v) {
 struct ActiveTtsGuard {
     std::atomic<int>& active;
     std::atomic<uint64_t>& lastMs;
+    bool clearOnExit = false;
     ActiveTtsGuard(std::atomic<int>& a, std::atomic<uint64_t>& m) : active(a), lastMs(m) {
         active.fetch_add(1, std::memory_order_acq_rel);
         lastMs.store(platform::monotonicMs(), std::memory_order_release);
     }
     ~ActiveTtsGuard() {
-        lastMs.store(platform::monotonicMs(), std::memory_order_release);
+        lastMs.store(clearOnExit ? 0ULL : platform::monotonicMs(), std::memory_order_release);
         active.fetch_sub(1, std::memory_order_acq_rel);
     }
 };
@@ -717,6 +718,7 @@ TtsStreamResult LocalTtsRuntime::synthesizeStream(const TtsLocalConfig& cfg,
     ActiveTtsGuard actGuard(activeRequests_, lastActivityMs_);
     std::string ttsUrl, readyErr;
     if (!ensureReady(cfg, plan, cancelFlag, ttsUrl, readyErr)) {
+        if (!isRunning()) actGuard.clearOnExit = true;
         res.cancelled = (readyErr == "Cancelled") ||
                         (cancelFlag && cancelFlag->load(std::memory_order_acquire));
         res.error = readyErr;
@@ -755,15 +757,20 @@ void LocalTtsRuntime::stopImmediate() {
     lastActivityMs_.store(0, std::memory_order_release);
 }
 
+bool LocalTtsRuntime::shouldUnloadForIdle(uint64_t nowMs, uint64_t idleTimeoutMs) const {
+    const uint64_t lastMs = lastActivityMs_.load(std::memory_order_acquire);
+    return shouldUnloadManagedLlamaForIdle(
+        lastMs != 0,
+        /*inStandby=*/false,
+        starting_.load(std::memory_order_acquire),
+        activeRequests_.load(std::memory_order_acquire),
+        lastMs,
+        nowMs,
+        idleTimeoutMs);
+}
+
 bool LocalTtsRuntime::unloadIfIdle(uint64_t nowMs, uint64_t idleTimeoutMs) {
-    if (!shouldUnloadManagedLlamaForIdle(
-            isRunning(),
-            /*inStandby=*/false,
-            starting_.load(std::memory_order_acquire),
-            activeRequests_.load(std::memory_order_acquire),
-            lastActivityMs_.load(std::memory_order_acquire),
-            nowMs,
-            idleTimeoutMs)) {
+    if (!shouldUnloadForIdle(nowMs, idleTimeoutMs) || !isRunning()) {
         return false;
     }
     std::lock_guard<std::mutex> lk(mu_);

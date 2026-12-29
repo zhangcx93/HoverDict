@@ -251,11 +251,12 @@ private:
         int transLineIdx = -1;
     };
 
-    static constexpr UINT_PTR kAnimTimerId       = 4201;
-    static constexpr UINT_PTR kLockHoverTimerId  = 4202;
-    static constexpr UINT_PTR kMeterWakeTimerId  = 4204;
-    static constexpr UINT_PTR kCaretFadeTimerId  = 4205;
-    static constexpr UINT WM_APP_CAPTION_VSYNC   = WM_APP + 188;
+    static constexpr UINT_PTR kAnimTimerId         = 4201;
+    static constexpr UINT_PTR kLockHoverTimerId    = 4202;
+    static constexpr UINT_PTR kToolbarHoldTimerId  = 4204;
+    static constexpr UINT_PTR kCaretFadeTimerId    = 4205;
+    static constexpr UINT WM_APP_CAPTION_VSYNC     = WM_APP + 188;
+    static constexpr UINT WM_APP_CAPTION_METER_WAKE = WM_APP + 189;
 
     static void CALLBACK winEventHookProc(HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
                                           LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
@@ -263,6 +264,7 @@ private:
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     static void queryMonitorBounds(HMONITOR hMon, RectI& outWork, RectI& outMon, float& outScale);
+    bool ensureWindowCreated();
     bool initFactories();
     void resetTextAndRenderCaches();
     void clearDisplayedTranscriptState();
@@ -285,7 +287,10 @@ private:
     bool isFocusDimEnabled() const {
         return !state_.transparentMode && !chrome_.tallFeedMode;
     }
-    void syncMeterWakeTimer();
+    void syncMeterWakeTarget();
+    void syncMeterWakeTimer() { syncMeterWakeTarget(); }
+    void armToolbarHoldTimerIfNeeded();
+    void cancelToolbarHoldTimer();
 
     DragKind hitTestResizeGripDip(float xDip, float yDip) const;
     LPCWSTR cursorForDragKind(DragKind kind) const;
@@ -296,7 +301,6 @@ private:
     void syncNoActivateStyle(bool noActivate);
     void syncLockHoverMonitorTimer();
     void tickLockUnlockHover();
-    void tickMeterWakeCheck();
 
     void updateWindowTitle();
     void syncTopmostPolicy(bool raiseNormalToTop = false);
@@ -312,6 +316,7 @@ private:
     void cancelCaretFadeTimer();
     void tickAnimation();
 
+    HINSTANCE hInst_ = nullptr;
     HWND hwnd_ = nullptr;
     Callbacks cbs_;
     AppIconHandles appIcons_;
@@ -338,7 +343,7 @@ private:
     bool layoutDirty_ = false;
     bool singleFramePending_ = false;
     bool caretFadeTimerArmed_ = false;
-    bool meterWakeTimerRunning_ = false;
+    bool toolbarHoldTimerArmed_ = false;
     std::chrono::steady_clock::time_point showTime_;
 
     ui::CaptionControlHit hoveredControl_ = ui::CaptionControlHit::None;

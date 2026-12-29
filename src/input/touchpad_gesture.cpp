@@ -172,11 +172,11 @@ TouchpadGestureEvent TouchpadGestureRecognizer::processPacket(
     }
 
     // Standalone zero-contact frame (e.g., all fingers lifted report with contactCount == 0).
-    TouchpadFrame emptyFrame;
-    emptyFrame.timestampMs = timestampMs;
-    emptyFrame.physicalButtonDown = physicalButtonDown;
-    emptyFrame.contacts = packetContacts;
-    return processFrame(emptyFrame);
+    pendingExpected_ = 0;
+    pendingFrame_.timestampMs = timestampMs;
+    pendingFrame_.physicalButtonDown = physicalButtonDown;
+    pendingFrame_.contacts.clear();
+    return processFrame(pendingFrame_);
 }
 
 } // namespace hoverdict

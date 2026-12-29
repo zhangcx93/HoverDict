@@ -24,7 +24,7 @@ public:
     DibBuffer(const DibBuffer&) = delete;
     DibBuffer& operator=(const DibBuffer&) = delete;
 
-    bool ensure(int wPx, int hPx, bool allowOversize = false);
+    bool ensure(int wPx, int hPx, bool allowOversize = false, bool preserveCapacity = false);
     void release();
 
     HDC dc() const { return dc_; }
@@ -69,6 +69,24 @@ private:
     bool initialized_ = false;
 };
 
+// Pre-created brush palette cached on D2DSurface across frames for zero per-WM_PAINT COM allocations.
+struct UiBrushes {
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> canvas, sidebar, surface, border, div, inset, insetBorder;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> input, inputDisabled, inputBorder;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> ctrl, ctrlHover, segTrack, segActive, segActiveBd;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> toggleOff, toggleOffHover;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primary, sec, muted, disabled;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> accent, accentHover, accentSoft, accentBd, accentTxt, onAccent;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> success, successSoft, successBd;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> warning, warningSoft, warningBd;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> danger, dangerSoft, dangerBd;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> lemmaBg, lemmaBd, lemmaTxt;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scrollThumb;
+
+    void init(ID2D1RenderTarget* rt, const UiPalette& pal);
+    void reset();
+};
+
 // Reusable software Direct2D + GDI DIB surface for both opaque and layered windows.
 class D2DSurface {
 public:
@@ -78,14 +96,19 @@ public:
     bool initMinimal(bool needDWrite = false);
     bool ensureRenderTarget();
     bool setUiLanguage(UiLang uiLang);
-    bool ensureBackBuffer(int wPx, int hPx, bool allowOversize = false) { return dib_.ensure(wPx, hPx, allowOversize); }
+    bool ensureBackBuffer(int wPx, int hPx, bool allowOversize = false, bool preserveCapacity = false) {
+        return dib_.ensure(wPx, hPx, allowOversize, preserveCapacity);
+    }
 
     bool beginDraw(int wPx, int hPx, float dpiScale,
                    bool layeredGrayscale = false,
                    IDWriteRenderingParams* textParams = nullptr,
-                   bool allowOversizeDib = false);
+                   bool allowOversizeDib = false,
+                   bool preserveCapacity = false);
     bool endDrawAndBlit(HDC targetDc, int wPx, int hPx);
     bool endDrawToLayeredWindow(HWND hwnd, POINT ptDst, BYTE constAlpha);
+    const UiBrushes& brushes(const UiPalette& pal, bool dark);
+    const UiBrushes& brushes(bool dark) { return brushes(getPalette(dark), dark); }
 
     void releaseBackBuffer() {
         dib_.release();
@@ -119,6 +142,9 @@ private:
     int boundH_ = 0;
     float boundDpiScale_ = 0.0f;
     bool fullFormats_ = false;
+    UiBrushes cachedBrushes_;
+    ID2D1RenderTarget* cachedBrushesRt_ = nullptr;
+    bool cachedBrushesDark_ = true;
 };
 
 // Embedded multi-resolution HoverDict icon rendering (zero GDI/USER handle allocation).

@@ -114,7 +114,7 @@ void RealtimeCaptionSession::runLoop() {
     while (!stopRequested_.load(std::memory_order_acquire)) {
         {
             std::unique_lock<std::mutex> qlk(queueMu_);
-            queueCv_.wait_for(qlk, std::chrono::milliseconds(200), [&]() {
+            queueCv_.wait(qlk, [&]() {
                 if (stopRequested_.load(std::memory_order_acquire)) return true;
                 if (paused_.load(std::memory_order_acquire)) return false;
                 return wakeRequested_ || !sendQueue_.empty();
@@ -123,6 +123,7 @@ void RealtimeCaptionSession::runLoop() {
             if (paused_.load(std::memory_order_acquire)) { useManualActivity = false; continue; }
             if (!wakeRequested_ && sendQueue_.empty()) continue;
             wakeRequested_ = false;
+            innerWake_ = false;
         }
         connectCancel_.store(false, std::memory_order_release);
         if (stopRequested_.load(std::memory_order_acquire)) break;
@@ -384,7 +385,7 @@ void RealtimeCaptionSession::runLoop() {
                 if (ok) standby.readyAtMs = platform::monotonicMs();
                 standby.finished.store(true, std::memory_order_release);
                 standby.wakeOnce.store(true, std::memory_order_release);
-                queueCv_.notify_all();
+                notifyLoopWake();
             });
         };
 
@@ -756,19 +757,53 @@ void RealtimeCaptionSession::runLoop() {
 
             OutboundItem item;
             bool hasItem = false;
+            const uint64_t protoDeadlineMs = nextProtocolFlushDeadlineMs(wireMode);
+            const uint64_t waitNowMs = platform::monotonicMs();
+            uint64_t nextDeadlineMs = UINT64_MAX;
+            auto armDeadline = [&](uint64_t candMs) {
+                if (candMs != 0 && candMs < nextDeadlineMs) nextDeadlineMs = candMs;
+            };
+            if (protoDeadlineMs != 0) armDeadline(protoDeadlineMs);
+            if (!hearingSpeech_.load(std::memory_order_acquire)) armDeadline(lastActivityMs + 55000ULL);
+            if (activeManualActivity && manualActivityOpen) armDeadline(lastActivityMs + 900ULL);
+            if (isGeminiRealtimeKind(cfg_.kind)) {
+                if (!standby.started && nextStandbyRetryMs > waitNowMs) armDeadline(nextStandbyRetryMs);
+                if (standby.started && standby.finished.load(std::memory_order_acquire) &&
+                    standby.ok && standby.readyAtMs > 0) {
+                    armDeadline(standby.readyAtMs + 40000ULL);
+                    if (goAway) armDeadline(standby.readyAtMs + 4000ULL);
+                }
+                if (preferredTier == 0 && promptHintSeq_.load(std::memory_order_acquire) != activePromptSeq &&
+                    waitNowMs < sessionStartMs + vocabRefreshMinAgeMs) {
+                    armDeadline(sessionStartMs + vocabRefreshMinAgeMs);
+                }
+                if (wireMode == GeminiLiveWireMode::LiveTranslate) {
+                    const uint64_t softWall = sessionStartMs + 3000000ULL;
+                    const uint64_t hardWall = sessionStartMs + 3240000ULL;
+                    armDeadline(waitNowMs < softWall ? softWall : hardWall);
+                }
+            }
             {
                 std::unique_lock<std::mutex> qlk(queueMu_);
                 if (sendQueue_.empty()) {
-                    const int waitMs = (!hearingSpeech_.load(std::memory_order_acquire) &&
-                                        wireMode == GeminiLiveWireMode::DedicatedTranscribe) ? 150 : 40;
-                    queueCv_.wait_for(qlk, std::chrono::milliseconds(waitMs), [&]() {
+                    auto pred = [&]() {
                         return stopRequested_.load(std::memory_order_acquire) ||
                                paused_.load(std::memory_order_acquire) ||
                                !sendQueue_.empty() ||
+                               innerWake_ ||
                                activeState->wakeLoop.load(std::memory_order_acquire) ||
                                standby.wakeOnce.load(std::memory_order_acquire);
-                    });
+                    };
+                    if (nextDeadlineMs == UINT64_MAX) {
+                        queueCv_.wait(qlk, pred);
+                    } else if (nextDeadlineMs > waitNowMs) {
+                        const uint64_t waitSpanMs = std::min<uint64_t>(nextDeadlineMs - waitNowMs, 60000ULL);
+                        queueCv_.wait_until(
+                            qlk, std::chrono::steady_clock::now() + std::chrono::milliseconds(waitSpanMs), pred);
+                    }
                 }
+                innerWake_ = false;
+                activeState->wakeLoop.store(false, std::memory_order_release);
                 if (!sendQueue_.empty()) {
                     item = std::move(sendQueue_.front());
                     sendQueue_.pop_front();
@@ -821,8 +856,18 @@ void RealtimeCaptionSession::runLoop() {
                                 ? std::min(manualCloseAckMs + ackPad, manualCloseSentMs + maxAckWait + 60ULL)
                                 : (manualCloseSentMs + maxAckWait);
                             if (nowSend < settleUntil) {
-                                { std::lock_guard<std::mutex> qlk(queueMu_); sendQueue_.push_front(std::move(item)); }
-                                platform::sleepMs(15);
+                                const uint64_t settleMs = std::min<uint64_t>(settleUntil - nowSend, 460ULL);
+                                std::unique_lock<std::mutex> qlk(queueMu_);
+                                sendQueue_.push_front(std::move(item));
+                                innerWake_ = false;
+                                queueCv_.wait_until(
+                                    qlk, std::chrono::steady_clock::now() + std::chrono::milliseconds(settleMs), [&]() {
+                                        return stopRequested_.load(std::memory_order_acquire) ||
+                                               paused_.load(std::memory_order_acquire) ||
+                                               serverFinalSeq_.load(std::memory_order_acquire) != manualCloseFinalSeq ||
+                                               serverVadEndSeq_.load(std::memory_order_acquire) != manualCloseVadSeq;
+                                    });
+                                innerWake_ = false;
                                 continue;
                             }
                             manualCloseSentMs = manualCloseAckMs = 0;

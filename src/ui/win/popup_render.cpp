@@ -3,6 +3,7 @@
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
 #include "ui/dict_sense_match.h"
+#include "ui/theme_tokens.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +23,16 @@ constexpr float kPosPillH = 18.0f, kPosGap = 10.0f, kSenseRowGap = 5.0f;
 constexpr float kPinBtnSize = 22.0f, kPinGap = 6.0f;
 
 } // namespace
+
+void PopupWindow::releaseCachedLayoutsAndSurface() {
+    senseBlock_.clear();
+    sentenceBlock_.clear();
+    layHeadword_.Reset(); layLemma_.Reset(); layPhonetic_.Reset(); layTags_.Reset(); layEmptyHint_.Reset();
+    layAiHeader_.Reset(); layAiProvider_.Reset(); layContextMeaning_.Reset(); layAiError_.Reset();
+    layParaTitle_.Reset(); layParaProvider_.Reset(); layParaCopy_.Reset(); layParaCopied_.Reset();
+    layParaBody_.Reset(); layParaStatus_.Reset();
+    surf_.releaseTargetOnly();
+}
 
 void PopupWindow::rebuildEmptyHintLayout() {
     layEmptyHint_.Reset();
@@ -217,6 +228,7 @@ void PopupWindow::syncOfflineSenseMatches(bool snapImmediate) {
 void PopupWindow::buildOnlineLayouts() {
     layAiHeader_.Reset(); layAiProvider_.Reset(); layContextMeaning_.Reset();
     sentenceBlock_.clear();
+    lastSentenceAlignmentCount_ = 0;
     sentenceSpeakerBtn_ = {};
     sentenceBoxY_ = 0.0f;
     if (!hasAi_ || !ai_.ok) { totalContentH_ = offlineContentH_; return; }
@@ -255,6 +267,7 @@ void PopupWindow::buildOnlineLayouts() {
     sentenceBoxY_ = y;
     sentenceBlock_.build(dw, ai_.sentence, ai_.translation, dictFmt_.sentEn.Get(), dictFmt_.sentZh.Get(),
                          kFontSentEn, kLineSentEn, kLineSentZh, contentW, 22.0f, 9.0f, 6.0f, ai_.alignments);
+    lastSentenceAlignmentCount_ = sentenceBlock_.alignRanges.size();
     if (!sentenceBlock_.speakerRelRect.empty()) {
         const auto& r = sentenceBlock_.speakerRelRect;
         sentenceSpeakerBtn_ = { kPadX + r.left, sentenceBoxY_ + r.top, kPadX + r.right, sentenceBoxY_ + r.bottom };
@@ -489,15 +502,22 @@ void PopupWindow::renderParagraphContent(ID2D1RenderTarget* rt, IDWriteFactory* 
 
 void PopupWindow::renderFrame(bool isRetry) {
     if (!hwnd_ || !visible_) return;
-    if (!surf_.beginDraw(placement_.surfaceWidthPx, placement_.surfaceHeightPx,
-                         placement_.dpiScale, true, textRenderParams_.Get(), true)) {
+    const float scale = std::max(1.0f, placement_.dpiScale);
+    const int drawHPx = placement_.placedBelow
+        ? std::clamp(static_cast<int>(std::ceil((currentCardH_ + placement_.shadowPadDip * 2.0f + 2.0f) * scale)),
+                     1, placement_.surfaceHeightPx)
+        : placement_.surfaceHeightPx;
+    if (!surf_.beginDraw(placement_.surfaceWidthPx, drawHPx,
+                         placement_.dpiScale, true, textRenderParams_.Get(), true, /*preserveCapacity=*/true)) {
         return;
     }
 
     ID2D1RenderTarget* rt = surf_.rt();
     IDWriteFactory* dw = surf_.dwrite();
     const ui::UiPalette pal = ui::getPalette(dark_);
-    const float scale = std::max(1.0f, placement_.dpiScale);
+    const ui::PopupBackdropSpec backdrop = ui::getPopupBackdropSpec(dark_, highContrast_, /*reduceTransparency=*/true);
+    const auto toD2DCol = [](const ui::RgbaColor& c) { return D2D1::ColorF(c.r, c.g, c.b, c.a); };
+    const D2D1_COLOR_F cardVeilCol = toD2DCol(backdrop.surfaceVeil);
     const auto snapPx = [scale](float dip) { return std::round(dip * scale) / scale; };
     const float pad = snapPx(placement_.shadowPadDip);
     const float cardTop = snapPx(cardTopLocalDip());
@@ -523,23 +543,19 @@ void PopupWindow::renderFrame(bool isRetry) {
         }
     }
 
-    D2D1_ROUNDED_RECT cardRR = D2D1::RoundedRect(
+    const D2D1_ROUNDED_RECT cardRR = D2D1::RoundedRect(
         D2D1::RectF(pad, cardTop, pad + cardW, cardTop + cardH), ui::kRadiusCard, ui::kRadiusCard);
+    const D2D1_ROUNDED_RECT localCardRR = D2D1::RoundedRect(
+        D2D1::RectF(0.0f, 0.0f, cardW, cardH), ui::kRadiusCard, ui::kRadiusCard);
 
-    ComPtr<ID2D1SolidColorBrush> bgBr, borderBr, textPrimaryBr, textSecBr, textMutedBr, accentBr, accentTextBr;
-    rt->CreateSolidColorBrush(pal.popupBg, &bgBr);
-    rt->CreateSolidColorBrush(pal.popupBorder, &borderBr);
+    ComPtr<ID2D1SolidColorBrush> bgBr, textPrimaryBr, textSecBr, textMutedBr, accentBr, accentTextBr;
+    rt->CreateSolidColorBrush(cardVeilCol, &bgBr);
     rt->CreateSolidColorBrush(pal.textPrimary, &textPrimaryBr);
     rt->CreateSolidColorBrush(pal.textSecondary, &textSecBr);
     rt->CreateSolidColorBrush(pal.textMuted, &textMutedBr);
     rt->CreateSolidColorBrush(pal.accent, &accentBr);
     rt->CreateSolidColorBrush(pal.accentText, &accentTextBr);
     rt->FillRoundedRectangle(cardRR, bgBr.Get());
-
-    ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
-    surf_.factory()->CreateRoundedRectangleGeometry(cardRR, &clipGeo);
-    if (!clipLayer_) rt->CreateLayer(&clipLayer_);
-    rt->PushLayer(D2D1::LayerParameters(cardRR.rect, clipGeo.Get()), clipLayer_.Get());
 
     if (paragraphMode_) {
         renderParagraphContent(rt, dw, pal, pad, cardTop, cardW, cardH,
@@ -651,20 +667,23 @@ void PopupWindow::renderFrame(bool isRetry) {
     const float bodyTopY = std::max(0.0f, std::min(cardH - 20.0f, effStickyH));
     if (effScrollY > 1.0f) {
         D2D1_GRADIENT_STOP stops[2] = {
-            { 0.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, std::min(1.0f, effScrollY / 16.0f)) },
-            { 1.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.0f) }
+            { 0.0f, D2D1::ColorF(cardVeilCol.r, cardVeilCol.g, cardVeilCol.b, std::min(1.0f, effScrollY / 16.0f)) },
+            { 1.0f, D2D1::ColorF(cardVeilCol.r, cardVeilCol.g, cardVeilCol.b, 0.0f) }
         };
         if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(0, bodyTopY), D2D1::Point2F(0, bodyTopY + 18.0f), stops, 2)) {
             rt->FillRectangle(D2D1::RectF(0, bodyTopY, cardW, bodyTopY + 18.0f), grad.Get());
         }
     }
     if (scrollCueAlpha_ > 0.01f && maxScrollY_ > 1.0f) {
+        const float fadeTop = std::max(0.0f, cardH - 26.0f);
         D2D1_GRADIENT_STOP stops[2] = {
-            { 0.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, 0.0f) },
-            { 1.0f, D2D1::ColorF(pal.popupBg.r, pal.popupBg.g, pal.popupBg.b, scrollCueAlpha_) }
+            { 0.0f, D2D1::ColorF(cardVeilCol.r, cardVeilCol.g, cardVeilCol.b, 0.0f) },
+            { 1.0f, D2D1::ColorF(cardVeilCol.r, cardVeilCol.g, cardVeilCol.b, scrollCueAlpha_) }
         };
-        if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(0, cardH - 26.0f), D2D1::Point2F(0, cardH), stops, 2)) {
-            rt->FillRectangle(D2D1::RectF(0, cardH - 26.0f, cardW, cardH), grad.Get());
+        if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(0, fadeTop), D2D1::Point2F(0, cardH), stops, 2)) {
+            rt->PushAxisAlignedClip(D2D1::RectF(0.0f, fadeTop, cardW, cardH), D2D1_ANTIALIAS_MODE_ALIASED);
+            rt->FillRoundedRectangle(localCardRR, grad.Get());
+            rt->PopAxisAlignedClip();
         }
         ComPtr<ID2D1SolidColorBrush> chevBr;
         rt->CreateSolidColorBrush(ui::withAlpha(pal.textMuted, 0.7f * scrollCueAlpha_), &chevBr);
@@ -684,33 +703,45 @@ void PopupWindow::renderFrame(bool isRetry) {
         rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cardW - 6.5f, thumbY, cardW - 3.0f, thumbY + thumbH), 1.8f, 1.8f), sbBr.Get());
     }
     if (aiPending_) {
-        float barW = cardW * 0.36f, x0 = -barW + shimmerPhase_ * (cardW + barW);
-        D2D1_GRADIENT_STOP stops[3] = {
-            { 0.0f, D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.0f) },
-            { 0.5f, D2D1::ColorF(pal.accentGlow.r, pal.accentGlow.g, pal.accentGlow.b, 0.90f) },
-            { 1.0f, D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.0f) }
-        };
-        if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(x0, 0), D2D1::Point2F(x0 + barW, 0), stops, 3)) {
-            rt->FillRectangle(D2D1::RectF(x0, cardH - 2.2f, x0 + barW, cardH), grad.Get());
+        const float barW = cardW * 0.36f;
+        const float x0 = -barW + shimmerPhase_ * (cardW + barW);
+        const float xClamped0 = std::max(0.0f, x0);
+        const float xClamped1 = std::min(cardW, x0 + barW);
+        if (xClamped1 > xClamped0) {
+            D2D1_GRADIENT_STOP stops[3] = {
+                { 0.0f, D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.0f) },
+                { 0.5f, D2D1::ColorF(pal.accentGlow.r, pal.accentGlow.g, pal.accentGlow.b, 0.90f) },
+                { 1.0f, D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, 0.0f) }
+            };
+            if (auto grad = ui::makeLinearGradientBrush(rt, D2D1::Point2F(x0, 0), D2D1::Point2F(x0 + barW, 0), stops, 3)) {
+                rt->PushAxisAlignedClip(D2D1::RectF(xClamped0, std::max(0.0f, cardH - 2.2f), xClamped1, cardH),
+                                        D2D1_ANTIALIAS_MODE_ALIASED);
+                rt->FillRoundedRectangle(localCardRR, grad.Get());
+                rt->PopAxisAlignedClip();
+            }
         }
     }
 
-    rt->PopLayer();
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    rt->DrawRoundedRectangle(cardRR, borderBr.Get(), 1.0f);
-    if (pinned_) {
-        ComPtr<ID2D1SolidColorBrush> pinBdBr;
-        rt->CreateSolidColorBrush(pal.accentBorder, &pinBdBr);
-        rt->DrawRoundedRectangle(cardRR, pinBdBr.Get(), 1.0f);
-    }
-    ComPtr<ID2D1SolidColorBrush> topBr;
+    const float pxDip = 1.0f / scale;
+    const float halfPx = 0.5f * pxDip;
+    const D2D1_ROUNDED_RECT outerRimRR = D2D1::RoundedRect(
+        D2D1::RectF(pad - halfPx, cardTop - halfPx, pad + cardW + halfPx, cardTop + cardH + halfPx),
+        ui::kRadiusCard + halfPx, ui::kRadiusCard + halfPx);
+    const D2D1_ROUNDED_RECT innerRimRR = D2D1::RoundedRect(
+        D2D1::RectF(pad + halfPx, cardTop + halfPx, pad + cardW - halfPx, cardTop + cardH - halfPx),
+        std::max(1.0f, ui::kRadiusCard - halfPx), std::max(1.0f, ui::kRadiusCard - halfPx));
+    ComPtr<ID2D1SolidColorBrush> outerRimBr, innerRimBr, topBr;
+    rt->CreateSolidColorBrush(toD2DCol(backdrop.outerRim), &outerRimBr);
+    rt->CreateSolidColorBrush(pinned_ ? pal.accentBorder : toD2DCol(backdrop.innerRim), &innerRimBr);
+    rt->DrawRoundedRectangle(outerRimRR, outerRimBr.Get(), pxDip);
+    rt->DrawRoundedRectangle(innerRimRR, innerRimBr.Get(), pxDip);
     rt->CreateSolidColorBrush(pinned_ ? ui::withAlpha(pal.accent, dark_ ? 0.55f : 0.42f) : pal.topSpecular, &topBr);
-    rt->DrawLine(D2D1::Point2F(pad + ui::kRadiusCard, cardTop + 0.5f),
-                 D2D1::Point2F(pad + cardW - ui::kRadiusCard, cardTop + 0.5f), topBr.Get(), pinned_ ? 1.1f : 0.8f);
+    rt->DrawLine(D2D1::Point2F(pad + ui::kRadiusCard, cardTop + halfPx),
+                 D2D1::Point2F(pad + cardW - ui::kRadiusCard, cardTop + halfPx), topBr.Get(), pinned_ ? 1.1f : pxDip);
 
     BYTE alphaByte = static_cast<BYTE>(std::round(255.0f * std::max(0.05f, fadeAlpha_)));
     if (!surf_.endDrawToLayeredWindow(hwnd_, { placement_.surfaceLeftPx, placement_.surfaceTopPx }, alphaByte)) {
-        clipLayer_.Reset();
         if (!isRetry) {
             logWarn("PopupWindow: D2DERR_RECREATE_TARGET — recreating surface");
             renderFrame(true);

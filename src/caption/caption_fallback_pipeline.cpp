@@ -2,6 +2,7 @@
 #include "ai/ai_chat_transport.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
+#include "common/cancel_signal.h"
 #include "common/i18n.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -596,7 +597,7 @@ CaptionFallbackPipeline::CaptionFallbackPipeline() {
 
 void CaptionFallbackPipeline::rotateQueueEpochLocked() {
     ++queueEpoch_;
-    if (decodeCancel_) decodeCancel_->store(true, std::memory_order_release);
+    if (decodeCancel_) signalCancel(*decodeCancel_);
     decodeCancel_ = std::make_shared<std::atomic<bool>>(false);
 }
 
@@ -666,7 +667,7 @@ void CaptionFallbackPipeline::setLocalOnly(bool localOnly) {
     localOnly_.store(localOnly, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(queueMu_);
-        if (!localOnly && sessionActive_) scaleWorkersLocked();
+        if (sessionActive_) scaleWorkersLocked();
     }
     queueCv_.notify_all();
 }
@@ -805,12 +806,16 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
             auto retireSlotLocked = [&]() {
                 slotLive_[workerIdx] = false;
                 if (workers_[workerIdx].joinable()) retiredWorkers_.push_back(std::move(workers_[workerIdx]));
+                if (!workerExit_ && sessionActive_ && !chunkQueue_.empty()) scaleWorkersLocked();
                 idleCv_.notify_all();
                 auto onRetire = onWorkerRetired_;
                 qlk.unlock();
                 if (onRetire) onRetire();
             };
             bool timedOut = false;
+            bool hasIdleDeadline = false;
+            uint32_t armedIdleMs = 0;
+            std::chrono::steady_clock::time_point idleDeadline{};
             while (true) {
                 if (workerExit_ || (workerIdx > 0 && localOnly_.load(std::memory_order_acquire))) {
                     retireSlotLocked();
@@ -837,7 +842,12 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
                     retireSlotLocked();
                     return;
                 }
-                if (queueCv_.wait_for(qlk, std::chrono::milliseconds(idleTimeoutMs_)) == std::cv_status::timeout) {
+                if (!hasIdleDeadline || armedIdleMs != idleTimeoutMs_) {
+                    armedIdleMs = idleTimeoutMs_;
+                    idleDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(armedIdleMs);
+                    hasIdleDeadline = true;
+                }
+                if (queueCv_.wait_until(qlk, idleDeadline) == std::cv_status::timeout) {
                     timedOut = true;
                 }
             }

@@ -194,6 +194,27 @@ void StreamingResampler16k::processSilence(size_t frameCount,
         srcPhase = 0.0;
         return;
     }
+    if (!hasPrev || (std::fabs(prevMono) < 1e-6f && std::fabs(z1) < 1e-6f && std::fabs(z2) < 1e-6f)) {
+        if (!hasPrev) {
+            hasPrev = true;
+            srcPhase = 0.0;
+        }
+        prevMono = 0.0f;
+        z1 = 0.0f;
+        z2 = 0.0f;
+        const double step = static_cast<double>(srcRate) / static_cast<double>(kCaptionSampleRate);
+        const double limit = static_cast<double>(frameCount) - 1.0;
+        size_t outCount = 0;
+        if (srcPhase <= limit) {
+            outCount = static_cast<size_t>((limit - srcPhase) / step) + 1u;
+            srcPhase += static_cast<double>(outCount) * step;
+            while (srcPhase <= limit) { ++outCount; srcPhase += step; }
+            while (outCount > 0 && (srcPhase - step) > limit) { --outCount; srcPhase -= step; }
+        }
+        srcPhase -= static_cast<double>(frameCount);
+        if (outCount > 0) appendOutMono16k.insert(appendOutMono16k.end(), outCount, 0);
+        return;
+    }
     static constexpr float kZeroBlock[256]{};
     size_t rem = frameCount;
     while (rem > 0) {
@@ -397,8 +418,12 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
     };
 
     // Partition buffer aligned to exact 320-sample (20 ms) stream boundaries across arbitrary OS packet sizes.
-    std::vector<SubSlice> subs;
-    subs.reserve((count / kSubSamples) + 2u);
+    static constexpr size_t kStackSubCap = 16u;
+    SubSlice stackSubs[kStackSubCap];
+    std::vector<SubSlice> heapSubs;
+    const size_t estSubs = (count / kSubSamples) + 2u;
+    if (estSubs > kStackSubCap) heapSubs.reserve(estSubs);
+    size_t subCount = 0;
     {
         size_t curOff = 0;
         uint32_t simProg = subSampleProgress;
@@ -408,14 +433,19 @@ AdaptiveSpeechFrameStats AdaptiveSpeechLeveler16k::processInPlace(int16_t* sampl
             SubSlice ss;
             ss.off = curOff;
             ss.n = take;
-            subs.push_back(ss);
+            if (estSubs <= kStackSubCap && subCount < kStackSubCap) {
+                stackSubs[subCount] = ss;
+            } else {
+                if (heapSubs.empty() && subCount > 0) heapSubs.assign(stackSubs, stackSubs + subCount);
+                heapSubs.push_back(ss);
+            }
+            ++subCount;
             curOff += take;
             simProg += static_cast<uint32_t>(take);
             if (simProg >= kSubSamples) simProg = 0;
         }
     }
-
-    const size_t subCount = subs.size();
+    SubSlice* subs = heapSubs.empty() ? stackSubs : heapSubs.data();
     double totalRawSq = 0.0, totalLevSq = 0.0;
 
     for (size_t k = 0; k < subCount; ++k) {

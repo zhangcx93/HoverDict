@@ -26,23 +26,6 @@ std::wstring formatSpeed(double bps);
 std::wstring formatDownloadsCompact(uint64_t dl);
 bool rectsOverlap(const RectF& a, const RectF& b);
 
-// Pre-created per-frame brush palette shared by all windows and modal dialogs
-struct UiBrushes {
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> canvas, sidebar, surface, border, div, inset, insetBorder;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> input, inputDisabled, inputBorder;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> ctrl, ctrlHover, segTrack, segActive, segActiveBd;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> toggleOff, toggleOffHover;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> primary, sec, muted, disabled;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> accent, accentHover, accentSoft, accentBd, accentTxt, onAccent;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> success, successSoft, successBd;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> warning, warningSoft, warningBd;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> danger, dangerSoft, dangerBd;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> lemmaBg, lemmaBd, lemmaTxt;
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scrollThumb;
-
-    void init(ID2D1RenderTarget* rt, const UiPalette& pal);
-};
-
 struct SegmentItem {
     RectF rect{};
     bool hovered = false;

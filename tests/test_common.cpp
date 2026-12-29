@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "common/cancel_signal.h"
 
 #include "ai/ai_client.h"
 #include "ai/runtime_downloader.h"
@@ -764,5 +765,28 @@ void testVersionUpdaterAndRuntimeStaging() {
         for (int i = 0; i < 150 && !platform::cleanupSelfUpdateArtifacts(); ++i) platform::sleepMs(10);
         EXPECT_TRUE(platform::cleanupSelfUpdateArtifacts());
         fs::remove_all(root, ec);
+    }
+    {
+        std::atomic<bool> flag{ false };
+        std::mutex mu;
+        std::condition_variable cv;
+        int fired = 0;
+        {
+            ScopedCancelWatch watch(&flag, [&]() { std::lock_guard<std::mutex> lk(mu); ++fired; cv.notify_all(); });
+            std::thread t([&]() { signalCancel(flag); });
+            std::unique_lock<std::mutex> lk(mu);
+            EXPECT_TRUE(cv.wait_for(lk, std::chrono::milliseconds(500), [&]() { return fired == 1; }));
+            t.join();
+        }
+        int preFired = 0;
+        ScopedCancelWatch preWatch(&flag, [&]() { ++preFired; });
+        EXPECT_EQ(preFired, 1);
+        preWatch.reset();
+        signalCancel(flag);
+        EXPECT_EQ(preFired, 1);
+        EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x9AD4u), 0x4F53u);
+        EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x570Bu), 0x56FDu);
+        EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x9F8Du), 0x9F99u);
+        EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x0041u), 0x0041u);
     }
 }

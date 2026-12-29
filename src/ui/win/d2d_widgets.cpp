@@ -78,53 +78,6 @@ bool rectsOverlap(const RectF& a, const RectF& b) {
     return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
 
-// =============================================================================
-// UiBrushes
-// =============================================================================
-
-void UiBrushes::init(ID2D1RenderTarget* rt, const UiPalette& pal) {
-    rt->CreateSolidColorBrush(pal.canvasBg, &canvas);
-    rt->CreateSolidColorBrush(pal.sidebarBg, &sidebar);
-    rt->CreateSolidColorBrush(pal.surface, &surface);
-    rt->CreateSolidColorBrush(pal.surfaceBorder, &border);
-    rt->CreateSolidColorBrush(pal.divider, &div);
-    rt->CreateSolidColorBrush(pal.insetBg, &inset);
-    rt->CreateSolidColorBrush(pal.insetBorder, &insetBorder);
-    rt->CreateSolidColorBrush(pal.inputBg, &input);
-    rt->CreateSolidColorBrush(pal.inputBgDisabled, &inputDisabled);
-    rt->CreateSolidColorBrush(pal.inputBorder, &inputBorder);
-    rt->CreateSolidColorBrush(pal.controlBg, &ctrl);
-    rt->CreateSolidColorBrush(pal.controlHover, &ctrlHover);
-    rt->CreateSolidColorBrush(pal.toggleOffBg, &toggleOff);
-    rt->CreateSolidColorBrush(pal.toggleOffHoverBg, &toggleOffHover);
-    rt->CreateSolidColorBrush(pal.segTrackBg, &segTrack);
-    rt->CreateSolidColorBrush(pal.segActiveBg, &segActive);
-    rt->CreateSolidColorBrush(pal.segActiveBorder, &segActiveBd);
-    rt->CreateSolidColorBrush(pal.textPrimary, &primary);
-    rt->CreateSolidColorBrush(pal.textSecondary, &sec);
-    rt->CreateSolidColorBrush(pal.textMuted, &muted);
-    rt->CreateSolidColorBrush(pal.textDisabled, &disabled);
-    rt->CreateSolidColorBrush(pal.accent, &accent);
-    rt->CreateSolidColorBrush(pal.accentHover, &accentHover);
-    rt->CreateSolidColorBrush(pal.accentSoft, &accentSoft);
-    rt->CreateSolidColorBrush(pal.accentBorder, &accentBd);
-    rt->CreateSolidColorBrush(pal.accentText, &accentTxt);
-    rt->CreateSolidColorBrush(pal.onAccent, &onAccent);
-    rt->CreateSolidColorBrush(pal.success, &success);
-    rt->CreateSolidColorBrush(pal.successSoft, &successSoft);
-    rt->CreateSolidColorBrush(pal.successBorder, &successBd);
-    rt->CreateSolidColorBrush(pal.warning, &warning);
-    rt->CreateSolidColorBrush(pal.warningSoft, &warningSoft);
-    rt->CreateSolidColorBrush(pal.warningBorder, &warningBd);
-    rt->CreateSolidColorBrush(pal.danger, &danger);
-    rt->CreateSolidColorBrush(pal.dangerSoft, &dangerSoft);
-    rt->CreateSolidColorBrush(pal.dangerBorder, &dangerBd);
-    rt->CreateSolidColorBrush(pal.lemmaBg, &lemmaBg);
-    rt->CreateSolidColorBrush(pal.lemmaBorder, &lemmaBd);
-    rt->CreateSolidColorBrush(pal.lemmaText, &lemmaTxt);
-    rt->CreateSolidColorBrush(pal.scrollThumb, &scrollThumb);
-}
-
 float UiPainter::measureTextW(const std::wstring& text, TextStyle style, float maxW) const {
     return measureTextWidth(dwrite, fmt.get(style), text, maxW);
 }

@@ -1,5 +1,6 @@
 #include "common/updater.h"
 #include "ai/http_client.h"
+#include "common/cancel_signal.h"
 #include "common/fs_utils.h"
 #include "common/json_lite.h"
 #include "common/log.h"
@@ -258,7 +259,7 @@ bool UpdateManager::isBusy() const {
 }
 
 void UpdateManager::cancelActive() {
-    cancelFlag_.store(true, std::memory_order_release);
+    signalCancel(cancelFlag_);
 }
 
 void UpdateManager::cancelAndJoin() {
@@ -273,6 +274,7 @@ void UpdateManager::cancelAndJoin() {
             t = std::move(worker_);
         }
     }
+    signalCancel(cancelFlag_);
     if (t.joinable()) t.join();
     {
         std::lock_guard<std::mutex> lk(mu_);

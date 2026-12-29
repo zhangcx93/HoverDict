@@ -121,16 +121,70 @@ void evictCachedAppIconsForTarget(ID2D1RenderTarget* rt) {
 } // namespace
 
 // =============================================================================
+// UiBrushes
+// =============================================================================
+
+void UiBrushes::init(ID2D1RenderTarget* rt, const UiPalette& pal) {
+    if (!rt) return;
+    reset();
+    rt->CreateSolidColorBrush(pal.canvasBg, &canvas);
+    rt->CreateSolidColorBrush(pal.sidebarBg, &sidebar);
+    rt->CreateSolidColorBrush(pal.surface, &surface);
+    rt->CreateSolidColorBrush(pal.surfaceBorder, &border);
+    rt->CreateSolidColorBrush(pal.divider, &div);
+    rt->CreateSolidColorBrush(pal.insetBg, &inset);
+    rt->CreateSolidColorBrush(pal.insetBorder, &insetBorder);
+    rt->CreateSolidColorBrush(pal.inputBg, &input);
+    rt->CreateSolidColorBrush(pal.inputBgDisabled, &inputDisabled);
+    rt->CreateSolidColorBrush(pal.inputBorder, &inputBorder);
+    rt->CreateSolidColorBrush(pal.controlBg, &ctrl);
+    rt->CreateSolidColorBrush(pal.controlHover, &ctrlHover);
+    rt->CreateSolidColorBrush(pal.toggleOffBg, &toggleOff);
+    rt->CreateSolidColorBrush(pal.toggleOffHoverBg, &toggleOffHover);
+    rt->CreateSolidColorBrush(pal.segTrackBg, &segTrack);
+    rt->CreateSolidColorBrush(pal.segActiveBg, &segActive);
+    rt->CreateSolidColorBrush(pal.segActiveBorder, &segActiveBd);
+    rt->CreateSolidColorBrush(pal.textPrimary, &primary);
+    rt->CreateSolidColorBrush(pal.textSecondary, &sec);
+    rt->CreateSolidColorBrush(pal.textMuted, &muted);
+    rt->CreateSolidColorBrush(pal.textDisabled, &disabled);
+    rt->CreateSolidColorBrush(pal.accent, &accent);
+    rt->CreateSolidColorBrush(pal.accentHover, &accentHover);
+    rt->CreateSolidColorBrush(pal.accentSoft, &accentSoft);
+    rt->CreateSolidColorBrush(pal.accentBorder, &accentBd);
+    rt->CreateSolidColorBrush(pal.accentText, &accentTxt);
+    rt->CreateSolidColorBrush(pal.onAccent, &onAccent);
+    rt->CreateSolidColorBrush(pal.success, &success);
+    rt->CreateSolidColorBrush(pal.successSoft, &successSoft);
+    rt->CreateSolidColorBrush(pal.successBorder, &successBd);
+    rt->CreateSolidColorBrush(pal.warning, &warning);
+    rt->CreateSolidColorBrush(pal.warningSoft, &warningSoft);
+    rt->CreateSolidColorBrush(pal.warningBorder, &warningBd);
+    rt->CreateSolidColorBrush(pal.danger, &danger);
+    rt->CreateSolidColorBrush(pal.dangerSoft, &dangerSoft);
+    rt->CreateSolidColorBrush(pal.dangerBorder, &dangerBd);
+    rt->CreateSolidColorBrush(pal.lemmaBg, &lemmaBg);
+    rt->CreateSolidColorBrush(pal.lemmaBorder, &lemmaBd);
+    rt->CreateSolidColorBrush(pal.lemmaText, &lemmaTxt);
+    rt->CreateSolidColorBrush(pal.scrollThumb, &scrollThumb);
+}
+
+void UiBrushes::reset() {
+    *this = UiBrushes{};
+}
+
+// =============================================================================
 // DibBuffer
 // =============================================================================
 
-bool DibBuffer::ensure(int wPx, int hPx, bool allowOversize) {
+bool DibBuffer::ensure(int wPx, int hPx, bool allowOversize, bool preserveCapacity) {
     if (wPx <= 0 || hPx <= 0) return false;
     const int allocW = allowOversize ? std::max(wPx, ((wPx + 255) / 256) * 256) : wPx;
     const int allocH = allowOversize ? std::max(hPx, ((hPx + 191) / 192) * 192) : hPx;
     if (dc_ && bmp_ && bits_) {
-        if (allowOversize) {
-            const bool shrinkExcessive = (capW_ > allocW + 512) || (capH_ > allocH + 384);
+        if (allowOversize || preserveCapacity) {
+            const bool shrinkExcessive = !preserveCapacity &&
+                                         ((capW_ > allocW + 512) || (capH_ > allocH + 384));
             if (wPx <= capW_ && hPx <= capH_ && !shrinkExcessive) {
                 w_ = wPx;
                 h_ = hPx;
@@ -266,14 +320,14 @@ bool D2DSurface::setUiLanguage(UiLang uiLang) {
 
 bool D2DSurface::beginDraw(int wPx, int hPx, float dpiScale,
                            bool layeredGrayscale, IDWriteRenderingParams* textParams,
-                           bool allowOversizeDib) {
+                           bool allowOversizeDib, bool preserveCapacity) {
     if (!rt_) {
         boundDibGen_ = 0;
         boundDc_ = nullptr;
         boundDpiScale_ = 0.0f;
         if (fullFormats_ ? !init() : !ensureRenderTarget()) return false;
     }
-    if (!dib_.ensure(wPx, hPx, allowOversizeDib)) return false;
+    if (!dib_.ensure(wPx, hPx, allowOversizeDib, preserveCapacity)) return false;
     if (boundDibGen_ != dib_.generation() || boundDc_ != dib_.dc() || boundW_ != wPx || boundH_ != hPx) {
         RECT bindRc{ 0, 0, wPx, hPx };
         if (FAILED(rt_->BindDC(dib_.dc(), &bindRc))) return false;
@@ -317,8 +371,19 @@ bool D2DSurface::endDrawToLayeredWindow(HWND hwnd, POINT ptDst, BYTE constAlpha)
     return SUCCEEDED(hr);
 }
 
+const UiBrushes& D2DSurface::brushes(const UiPalette& pal, bool dark) {
+    if (rt_ && (cachedBrushesRt_ != rt_.Get() || cachedBrushesDark_ != dark || !cachedBrushes_.canvas)) {
+        cachedBrushes_.init(rt_.Get(), pal);
+        cachedBrushesRt_ = rt_.Get();
+        cachedBrushesDark_ = dark;
+    }
+    return cachedBrushes_;
+}
+
 void D2DSurface::releaseTargetOnly() {
     evictCachedAppIconsForTarget(rt_.Get());
+    cachedBrushes_.reset();
+    cachedBrushesRt_ = nullptr;
     rt_.Reset();
     dib_.release();
     boundDibGen_ = 0;

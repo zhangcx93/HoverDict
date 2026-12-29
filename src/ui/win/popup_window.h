@@ -87,7 +87,9 @@ public:
     float sentenceBoxTopDip() const { return sentenceBoxY_; }
     float sentenceBoxBottomDip() const { return sentenceBoxY_ + sentenceBlock_.boxH; }
     bool hasSentenceBox() const { return sentenceBlock_.boxH > 4.0f; }
-    size_t sentenceAlignmentCount() const { return sentenceBlock_.alignRanges.size(); }
+    size_t sentenceAlignmentCount() const {
+        return !sentenceBlock_.alignRanges.empty() ? sentenceBlock_.alignRanges.size() : lastSentenceAlignmentCount_;
+    }
     bool setSentenceHoverAlignmentForQa(size_t alignIdx, ui::SentenceSide side);
     void clearSentenceHoverForQa();
     std::string clickSentenceWordForQa(size_t alignIdx, ui::SentenceSide side);
@@ -143,6 +145,7 @@ private:
     uint64_t dispatchSpeak(const std::string& text, const std::string& langHint);
 
     // Implemented in popup_render.cpp
+    void releaseCachedLayoutsAndSurface();
     void buildOfflineLayouts();
     void syncOfflineSenseMatches(bool snapImmediate = false);
     void rebuildEmptyHintLayout();
@@ -162,6 +165,8 @@ private:
     bool visible_ = false;
     bool pinned_ = false;
     bool dark_ = true;
+    bool highContrast_ = false;
+    size_t lastSentenceAlignmentCount_ = 0;
     UiLang uiLang_ = UiLang::En;
     std::string targetLang_ = "Simplified Chinese";
     std::vector<std::string> sourceLangs_;
@@ -236,7 +241,6 @@ private:
 
     ui::D2DSurface surf_;
     Microsoft::WRL::ComPtr<IDWriteRenderingParams> textRenderParams_;
-    Microsoft::WRL::ComPtr<ID2D1Layer> clipLayer_;
     ui::DictTextFormats dictFmt_;
 
     Microsoft::WRL::ComPtr<IDWriteTextLayout> layHeadword_, layLemma_, layPhonetic_, layTags_, layEmptyHint_;

@@ -1,5 +1,6 @@
 #include "ai/http_client.h"
 #include "app/app_services.h"
+#include "app/win/main_win_helpers.h"
 #include "audio/tts_engine.h"
 #include "caption/caption_orchestrator.h"
 #include "capture/win/screen_capture_win.h"
@@ -12,8 +13,10 @@
 #include "common/utf8.h"
 #include "input/hotkey_monitor.h"
 #include "ocr/win/winrt_ocr.h"
+#include "platform/display.h"
 #include "platform/platform.h"
 #include "platform/process.h"
+#include "platform/win/net_proxy_win.h"
 #include "qa/win/qa_runner.h"
 #include "ui/theme_tokens.h"
 #include "ui/win/caption_window.h"
@@ -50,6 +53,8 @@ constexpr UINT WM_APP_DRAIN_UI             = WM_APP + 100;
 constexpr UINT WM_APP_DRAIN_HOOKS          = WM_APP + 101;
 constexpr UINT WM_APP_SHOW_MAIN            = WM_APP + 106;
 constexpr UINT WM_APP_DEFERRED_BOOT        = WM_APP + 107;
+constexpr UINT WM_APP_LLAMA_EXITED         = WM_APP + 108;
+constexpr UINT WM_APP_SYNC_IDLE_TIMER      = WM_APP + 109;
 constexpr UINT_PTR kTimerIdleUnload        = 1;
 
 class HoverDictApp {
@@ -63,6 +68,7 @@ public:
 
         Logger::instance().init(utf8ToWide(platform::getUserDataDirUtf8()) + L"\\hoverdict.log");
         logInfo("HoverDict starting...");
+        platform::refreshDisplayCache();
 
         if (!loadConfig(configPath_, cfg_)) {
             applyFreshInstallLanguageDefaults(cfg_);
@@ -119,7 +125,6 @@ public:
             };
             ccbs.onToggleTransparent = [this](bool transparent) {
                 cfg_.captionTransparent = transparent;
-                if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
                 persistConfigAsync();
             };
             ccbs.onToggleAlwaysOnTop = [this](bool alwaysOnTop) {
@@ -135,7 +140,6 @@ public:
                 cfg_.captionPosY = yPx;
                 cfg_.captionWidth = wDip;
                 cfg_.captionHeight = hDip;
-                if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
                 persistConfigAsync();
             };
             ccbs.queryLiveMeter = [this]() { return services_.caption().currentMeterLevel(); };
@@ -183,7 +187,11 @@ public:
             next.runAsAdmin = true;
             applyNewConfig(next);
         };
-        mcbs.onToggleHoverEnabled = [this]() { cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); };
+        mcbs.onToggleHoverEnabled = [this]() {
+            AppConfig next = cfg_;
+            next.enabled = !cfg_.enabled;
+            applyNewConfig(next);
+        };
         mcbs.onStartSnip = [this]() { startRegionSnipMode(); };
         mcbs.onToggleLiveCaption = [this]() { toggleLiveCaption(); };
         mcbs.onRecordManualSearch = [this](uint64_t reqId, const std::string& q, bool isSent, const DictEntry* dict) {
@@ -197,6 +205,19 @@ public:
         if (!mainWnd_.create(hInst_, cfg_, 0, &services_.history(), std::move(mcbs))) { logErr("Failed to create MainWindow"); return false; }
 
         shuttingDown_.store(false, std::memory_order_release);
+        capture_.setDuplicatorActivatedCallback([this]() {
+            if (shuttingDown_.load(std::memory_order_acquire)) return;
+            if (HWND h = ctrlHwnd_.load(std::memory_order_acquire)) {
+                PostMessageW(h, WM_APP_SYNC_IDLE_TIMER, 0, 0);
+            }
+        });
+        platform::setWin32ManagedProcessUnexpectedExitHandler([this](uint32_t) {
+            if (shuttingDown_.load(std::memory_order_acquire)) return;
+            if (HWND h = ctrlHwnd_.load(std::memory_order_acquire)) {
+                PostMessageW(h, WM_APP_LLAMA_EXITED, 0, 0);
+            }
+        });
+
         services_.attachOrchestrator(
             &capture_, &ocr_, &popup_, &wordHighlight_, &cfg_,
             [this](UiEvent ev) { postUiEvent(std::move(ev)); },
@@ -482,6 +503,8 @@ private:
         if (shutdownDone_) return;
         shutdownDone_ = true;
         shuttingDown_.store(true, std::memory_order_release);
+        platform::setWin32ManagedProcessUnexpectedExitHandler(nullptr);
+        capture_.setDuplicatorActivatedCallback(nullptr);
 
         hotkeys_.stop();
         onboarding_.close();
@@ -554,21 +577,15 @@ private:
     }
 
     void applyNewConfig(const AppConfig& newCfg) {
-        const bool dictsChanged = (newCfg.dictionaries != cfg_.dictionaries) ||
-                                  (newCfg.ttsAccent != cfg_.ttsAccent);
+        const bool dictsChanged = win_app_detail::dictsChanged(cfg_, newCfg);
+        const bool dictMatchChanged = win_app_detail::dictMatchChanged(cfg_, newCfg);
         const bool aiChanged = (newCfg.ai != cfg_.ai);
         const bool langChanged = (newCfg.uiLanguage != cfg_.uiLanguage);
-        const bool captionBackendChanged = aiChanged || langChanged ||
-                                           (newCfg.captionUseLiveTranslate != cfg_.captionUseLiveTranslate) ||
-                                           (newCfg.targetLanguage != cfg_.targetLanguage) ||
-                                           (newCfg.sourceLanguages != cfg_.sourceLanguages) ||
-                                           (newCfg.captionSource != cfg_.captionSource) ||
-                                           (newCfg.captionDisplayMode != cfg_.captionDisplayMode) ||
-                                           (newCfg.captionTransparent != cfg_.captionTransparent) ||
-                                           (newCfg.captionPosX != cfg_.captionPosX) ||
-                                           (newCfg.captionPosY != cfg_.captionPosY) ||
-                                           (newCfg.captionWidth != cfg_.captionWidth) ||
-                                           (newCfg.captionHeight != cfg_.captionHeight);
+        const bool hotkeysChanged = win_app_detail::hotkeysChanged(cfg_, newCfg);
+        const bool ttsChanged = win_app_detail::ttsChanged(cfg_, newCfg);
+        const bool captionUiChanged = win_app_detail::captionUiChanged(cfg_, newCfg);
+        const bool captionBackendChanged = win_app_detail::captionBackendChanged(cfg_, newCfg);
+        const bool trayChanged = win_app_detail::trayTooltipChanged(cfg_, newCfg);
         const bool startupChanged = (newCfg.launchAtStartup != cfg_.launchAtStartup);
         const bool adminChanged = (newCfg.runAsAdmin != cfg_.runAsAdmin);
         const bool historyChanged = (newCfg.historyEnabled != cfg_.historyEnabled);
@@ -595,16 +612,17 @@ private:
         cfg_ = newCfg;
         if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
 
-        hotkeys_.updateConfig(cfg_);
+        if (hotkeysChanged) hotkeys_.updateConfig(cfg_);
         if (!cfg_.highlightPickedWord) wordHighlight_.hideImmediate();
-        syncTtsFromConfig();
-        tray_.updateTooltip(cfg_, captionWnd_.isVisible());
-        captionWnd_.applyConfig(cfg_);
+        if (ttsChanged) syncTtsFromConfig();
+        if (trayChanged) tray_.updateTooltip(cfg_, captionWnd_.isVisible());
+        if (captionUiChanged) captionWnd_.applyConfig(cfg_);
         if (captionBackendChanged && services_.caption().isActive()) services_.caption().updateConfig(cfg_);
         if (langChanged || aiChanged) {
             auto st = aiChanged ? formatLocalizedAiStatus(cfg_) : services_.formatCurrentAiStatus(cfg_);
             mainWnd_.setAiServerStatus(st.text, st.ready);
         }
+        if (dictMatchChanged) services_.dictMgr().setFirstMatchOnly(cfg_.dictMatchMode == "first");
         mainWnd_.updateConfig(cfg_, services_.totalLoadedEntries());
 
         if (!isQaMode_) services_.saveConfigAsync(configPath_, cfg_);
@@ -618,7 +636,6 @@ private:
                 }
             });
         }
-        services_.dictMgr().setFirstMatchOnly(cfg_.dictMatchMode == "first");
         if (dictsChanged) services_.enqueueBgDictLoad(cfg_.dictionaries, false, cfg_.ttsAccent, cfg_.dictMatchMode == "first");
         if (aiChanged) startManagedAiOrProbe();
         syncIdleUnloadTimer();
@@ -626,6 +643,7 @@ private:
 
     void resetDisplayAndHooks(const char* reason) {
         logInfo(reason);
+        platform::refreshDisplayCache();
         capture_.invalidate();
         popup_.handleDisplayOrDpiChange();
         wordHighlight_.handleDisplayOrDpiChange();
@@ -725,6 +743,7 @@ private:
         switch (msg) {
             case WM_DISPLAYCHANGE:
                 logInfo("Display change detected (resolution/HDR/monitor); resetting capture & surfaces");
+                platform::refreshDisplayCache();
                 capture_.invalidate();
                 popup_.handleDisplayOrDpiChange();
                 wordHighlight_.handleDisplayOrDpiChange();
@@ -735,6 +754,7 @@ private:
                 return 0;
 
             case WM_SETTINGCHANGE:
+                platform::win32::invalidateWinHttpProxyCache();
                 tray_.updateThemeIcon();
                 mainWnd_.handleDisplayOrThemeChange();
                 return 0;
@@ -810,6 +830,17 @@ private:
                     }
                 }
                 return 0;
+            case WM_APP_LLAMA_EXITED:
+                if (!shuttingDown_.load(std::memory_order_acquire)) {
+                    services_.tryRecoverUnexpectedLlamaDeath(cfg_, [this](const std::string& text, bool ready) {
+                        mainWnd_.setAiServerStatus(text, ready);
+                    });
+                    syncIdleUnloadTimer();
+                }
+                return 0;
+            case WM_APP_SYNC_IDLE_TIMER:
+                syncIdleUnloadTimer();
+                return 0;
             case WM_APP_DRAIN_UI:      drainUiEvents(); return 0;
             case WM_APP_DRAIN_HOOKS:   drainHookEvents(); return 0;
 
@@ -820,9 +851,19 @@ private:
 
             case WM_COMMAND:
                 switch (LOWORD(wParam)) {
-                    case IDM_TRAY_OPEN_MAIN:        mainWnd_.showAndFocus(); break;
-                    case IDM_TRAY_TOGGLE_ENABLED:   cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); break;
-                    case IDM_TRAY_TOGGLE_AUTOREAD:  cfg_.autoReadOnHover = !cfg_.autoReadOnHover; applyNewConfig(cfg_); break;
+                    case IDM_TRAY_OPEN_MAIN: mainWnd_.showAndFocus(); break;
+                    case IDM_TRAY_TOGGLE_ENABLED: {
+                        AppConfig next = cfg_;
+                        next.enabled = !cfg_.enabled;
+                        applyNewConfig(next);
+                        break;
+                    }
+                    case IDM_TRAY_TOGGLE_AUTOREAD: {
+                        AppConfig next = cfg_;
+                        next.autoReadOnHover = !cfg_.autoReadOnHover;
+                        applyNewConfig(next);
+                        break;
+                    }
                     case IDM_TRAY_TOGGLE_ADMIN: {
                         AppConfig next = cfg_;
                         next.runAsAdmin = !cfg_.runAsAdmin;
@@ -838,18 +879,8 @@ private:
                         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
                         std::string p = ui::browseForDictionaryFile(owner, resolveUiLanguage(cfg_.uiLanguage));
                         if (!p.empty()) {
-                            std::string stored = toStoredPathUtf8(utf8ToWide(p));
-                            std::replace(stored.begin(), stored.end(), '\\', '/');
-                            std::string low = toLowerAscii(stored);
                             AppConfig next = cfg_;
-                            next.dictionaries.erase(
-                                std::remove_if(next.dictionaries.begin(), next.dictionaries.end(), [&](const std::string& d) {
-                                    std::string dn = toLowerAscii(d);
-                                    std::replace(dn.begin(), dn.end(), '\\', '/');
-                                    return dn == low;
-                                }),
-                                next.dictionaries.end());
-                            next.dictionaries.insert(next.dictionaries.begin(), std::move(stored));
+                            win_app_detail::prependImportedDictPath(next, p);
                             applyNewConfig(next);
                         }
                         break;
@@ -857,7 +888,7 @@ private:
                     case IDM_TRAY_SETUP_GUIDE:   openOnboarding(); break;
                     case IDM_TRAY_SETTINGS:      openSettings(); break;
                     case IDM_TRAY_CHECK_UPDATES: openSettings(4, true); break;
-                    case IDM_TRAY_QUIT:        PostQuitMessage(0); break;
+                    case IDM_TRAY_QUIT:          PostQuitMessage(0); break;
                     default: break;
                 }
                 return 0;
@@ -905,43 +936,6 @@ private:
 
 } // namespace hoverdict
 
-namespace {
-
-bool runQaOnHiddenDesktop(const std::wstring& origCmdLine, int& outExitCode) {
-    wchar_t exePath[MAX_PATH * 2]{};
-    DWORD n = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
-    if (n == 0 || n >= std::size(exePath)) return false;
-
-    std::wstring deskName = L"HoverDict_QA_" + std::to_wstring(GetCurrentProcessId());
-    HDESK hDesk = CreateDesktopW(deskName.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
-    if (!hDesk) return false;
-
-    std::wstring fullDesk = L"winsta0\\" + deskName;
-    std::wstring childCmd = L"\"" + std::wstring(exePath) + L"\" --qa-desktop-child " + origCmdLine;
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.lpDesktop = fullDesk.data();
-    PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(exePath, childCmd.data(), nullptr, nullptr, FALSE,
-                             0, nullptr, nullptr, &si, &pi);
-    if (!ok) {
-        CloseDesktop(hDesk);
-        return false;
-    }
-
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    CloseDesktop(hDesk);
-    outExitCode = static_cast<int>(code);
-    return true;
-}
-
-} // namespace
-
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     int selfUpdateExit = 0;
     if (hoverdict::platform::tryRunSelfUpdateHelperIfRequested(selfUpdateExit)) {
@@ -951,50 +945,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     std::wstring cmdLine = lpCmdLine ? lpCmdLine : L"";
-    hoverdict::LaunchOptions launchOpts;
-    launchOpts.isQaMode = (cmdLine.find(L"--qa-test") != std::wstring::npos);
-    const bool isQaDesktopChild = (cmdLine.find(L"--qa-desktop-child") != std::wstring::npos);
-    const bool isQaVisible = (cmdLine.find(L"--qa-visible") != std::wstring::npos);
-    if (launchOpts.isQaMode && !isQaDesktopChild && !isQaVisible) {
+    const auto boot = hoverdict::win_app_detail::parseWinBootArgs(cmdLine);
+    if (boot.opts.isQaMode && !boot.isQaDesktopChild && !boot.isQaVisible) {
         int bgExit = 0;
-        if (runQaOnHiddenDesktop(cmdLine, bgExit)) return bgExit;
+        if (hoverdict::win_app_detail::runQaOnHiddenDesktop(cmdLine, bgExit)) return bgExit;
     }
-    launchOpts.forceOnboarding = (cmdLine.find(L"--onboarding") != std::wstring::npos);
-    launchOpts.cliMinimized = (cmdLine.find(L"--minimized") != std::wstring::npos ||
-                               cmdLine.find(L"--tray") != std::wstring::npos);
-    launchOpts.cliShow = (cmdLine.find(L"--show") != std::wstring::npos);
-    const bool isElevatedRelaunch = (cmdLine.find(L"--elevated-relaunch") != std::wstring::npos);
-    const bool noAutoElevate = launchOpts.isQaMode || isElevatedRelaunch ||
-                               (cmdLine.find(L"--no-elevate") != std::wstring::npos);
-
-    if (!noAutoElevate &&
-        !hoverdict::platform::win32::isCurrentProcessElevated() &&
-        !hoverdict::platform::win32::hasCurrentProcessUiAccess()) {
-        hoverdict::AppConfig bootCfg;
-        if (hoverdict::loadConfig(hoverdict::getDefaultConfigPath(), bootCfg) && bootCfg.runAsAdmin) {
-            std::wstring extra = L"--elevated-relaunch";
-            if (!cmdLine.empty()) extra += L" " + cmdLine;
-            if (hoverdict::platform::tryRelaunchCurrentProcessElevated(extra)) {
-                return 0;
-            }
-        }
+    if (hoverdict::win_app_detail::tryAutoElevateBootProcessIfNeeded(boot, cmdLine)) {
+        return 0;
     }
 
     HANDLE mutex = nullptr;
-    if (!launchOpts.isQaMode) {
-        mutex = CreateMutexW(nullptr, FALSE, L"Local\\HoverDict_SingleInstance_v1");
-        if (mutex) {
-            const DWORD waitRes = WaitForSingleObject(mutex, isElevatedRelaunch ? 4000 : 0);
-            if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_ABANDONED) {
-                if (!launchOpts.cliMinimized) {
-                    if (HWND existing = FindWindowW(hoverdict::kControllerClass, nullptr)) {
-                        PostMessageW(existing, hoverdict::WM_APP_SHOW_MAIN, 0, 0);
-                    }
-                }
-                CloseHandle(mutex);
-                return 0;
-            }
-        }
+    if (!hoverdict::win_app_detail::tryAcquireSingleInstanceMutex(
+            boot, hoverdict::kControllerClass, hoverdict::WM_APP_SHOW_MAIN, mutex)) {
+        return 0;
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1004,22 +967,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     int exitCode = 0;
     {
         hoverdict::HoverDictApp app;
-        if (app.init(hInst, launchOpts)) {
-            if (launchOpts.isQaMode) {
-                std::wstring outDir = hoverdict::utf8ToWide(hoverdict::getExeDirUtf8()) + L"\\qa_out";
-                size_t p = cmdLine.find(L"--qa-test");
-                std::wstring rest = cmdLine.substr(p + 9);
-                while (!rest.empty() && rest.front() == L' ') rest.erase(rest.begin());
-                if (!rest.empty()) {
-                    if (rest.front() == L'"') {
-                        size_t q = rest.find(L'"', 1);
-                        if (q != std::wstring::npos) outDir = rest.substr(1, q - 1);
-                    } else {
-                        size_t sp = rest.find_first_of(L" \t");
-                        std::wstring tok = (sp != std::wstring::npos) ? rest.substr(0, sp) : rest;
-                        if (!tok.empty() && tok.rfind(L"--", 0) != 0) outDir = tok;
-                    }
-                }
+        if (app.init(hInst, boot.opts)) {
+            if (boot.opts.isQaMode) {
+                const std::wstring defaultOutDir = hoverdict::utf8ToWide(hoverdict::getExeDirUtf8()) + L"\\qa_out";
+                const std::wstring outDir = hoverdict::win_app_detail::extractQaOutputDirW(cmdLine, defaultOutDir);
                 exitCode = app.runQa(outDir);
             } else {
                 exitCode = app.runMessageLoop();

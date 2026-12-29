@@ -204,3 +204,4 @@ void testOpenAiRealtimeSessionInvariants();
 void testCaptionTranslationPoolConcurrencyAndInvariants();
 void testCaptionWorkerLifecycleAndZeroIdleThreads();
 void testLocalSpeechStreamAndFallbackPipeline();
+void testEventDrivenPrimitivesAndScaleDown();

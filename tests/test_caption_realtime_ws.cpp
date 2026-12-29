@@ -296,8 +296,8 @@ void testWebSocketTransportAndSessionLifecycle() {
                 }
             }
         }));
-        hSlow.startGemini(RealtimeStreamKind::GeminiLiveTranscribe, 20, 60, 0, 1);
-        hSlow.pushVoiced(900);
+        hSlow.startGemini(RealtimeStreamKind::GeminiLiveTranscribe, 35, 80, 0, 1);
+        hSlow.pushVoiced(1000);
         EXPECT_TRUE(hSlow.waitForSetups(2));
         hSlow.pushSilence(500);
         EXPECT_TRUE(hSlow.waitForPromotes(1) && hSlow.waitForFinals(1));

@@ -7,6 +7,7 @@
 #include "common/updater.h"
 #include "dict/dict_downloader.h"
 #include "platform/platform.h"
+#include "platform/win/win32_window_utils.h"
 #include "ui/win/d2d_widgets.h"
 #include "ui/win/settings/settings_widgets.h"
 #include "ui/win/tray_icon.h"
@@ -14,6 +15,7 @@
 
 #include <windows.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -167,6 +169,11 @@ private:
     void updateCloudApiKeyCue();
     void destroyEditControls();
     void relayoutAndRepaint();
+    void startAnimPacer();
+    void stopAnimPacer();
+    void tickAnimation();
+    void requestHoverRepaint();
+    void releaseIdleResources();
     void openModelLibraryDialog();
     void onModelsChangedFromLibrary(const std::string& deletedModelId);
     void openDictCatalogDialog();
@@ -332,7 +339,13 @@ private:
     bool dark_ = true;
     bool inDpiChange_ = false;
     float dpiScale_ = 1.0f, clientW_ = 940.0f, clientH_ = 672.0f, sidebarW_ = 204.0f;
-    float scrollY_ = 0.0f, maxScrollY_ = 0.0f, bodyContentH_ = 0.0f;
+    float scrollY_ = 0.0f, targetScrollY_ = 0.0f, maxScrollY_ = 0.0f, bodyContentH_ = 0.0f;
+    POINT lastMouseClientPx_{ -99999, -99999 };
+    platform::win32::VsyncFramePacer vsyncPacer_;
+    bool vsyncReady_ = false;
+    bool animRunning_ = false;
+    bool hoverPaintPending_ = false;
+    std::chrono::steady_clock::time_point lastAnimTick_{};
 
     std::vector<ClickTarget> targets_;
     int hoveredTargetIdx_ = -1;
