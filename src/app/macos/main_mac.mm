@@ -166,10 +166,12 @@ public:
             refreshOverlayWindowNumbersOnMain();
         });
         regionOverlay_.setHiddenCallback([this]() {
+            hotkeys_.setSnipActive(false);
             regionBoxVisible_ = false;
             refreshOverlayWindowNumbersOnMain();
         });
         regionOverlay_.setCommitCallback([this](const RectI& r) {
+            hotkeys_.setSnipActive(false);
             regionBoxVisible_ = false;
             refreshOverlayWindowNumbersOnMain();
             services_.lookup().startParagraphTranslate(r);
@@ -369,6 +371,7 @@ public:
         wordHighlight_.hideImmediate();
         statusMenu_.hide();
         regionOverlay_.startSnipMode(resolveUiLanguage(cfg_.uiLanguage), ui::resolveDarkTheme(cfg_.theme));
+        hotkeys_.setSnipActive(regionOverlay_.isSnipActive());
         refreshOverlayWindowNumbersOnMain();
     }
     void toggleEnabled() {
@@ -757,7 +760,10 @@ private:
             regionOverlay_.hideImmediate();
             services_.lookup().startParagraphTranslate(rect);
         };
-        cbs.onRegionCancel = [this]() { regionOverlay_.hideImmediate(); };
+        cbs.onRegionCancel = [this]() {
+            hotkeys_.setSnipActive(false);
+            regionOverlay_.hideImmediate();
+        };
         cbs.onSnipStart = [this]() { startSnipMode(); };
         cbs.onCaptionToggle = [this]() { toggleLiveCaption(); };
         services_.dispatchHookEvent(ev, cfg_, cbs);

@@ -1,5 +1,6 @@
 #include "ui/win/tray_icon.h"
 #include "ui/win/resource_ids.h"
+#include "platform/win/win32_window_utils.h"
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
@@ -183,6 +184,7 @@ void TrayIcon::showContextMenu(const AppConfig& cfg, bool captionActive) {
                                   std::to_wstring(cfg.holdMs));
     AppendMenuW(menu, MF_STRING | (cfg.enabled ? MF_CHECKED : MF_UNCHECKED), IDM_TRAY_TOGGLE_ENABLED, enLabel.c_str());
     AppendMenuW(menu, MF_STRING | (cfg.autoReadOnHover ? MF_CHECKED : MF_UNCHECKED), IDM_TRAY_TOGGLE_AUTOREAD, trW(lang, StrId::TrayAutoRead).c_str());
+    AppendMenuW(menu, MF_STRING | (cfg.runAsAdmin ? MF_CHECKED : MF_UNCHECKED), IDM_TRAY_TOGGLE_ADMIN, trW(lang, StrId::TrayRunAsAdmin).c_str());
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 

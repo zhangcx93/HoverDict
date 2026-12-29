@@ -81,5 +81,15 @@ bool tryRunSelfUpdateHelperIfRequested(int& outExitCode);
 // Returns true if no temporary helper binaries remain (or none existed).
 bool cleanupSelfUpdateArtifacts();
 
+#ifdef _WIN32
+// Launches a new elevated instance of the current executable via UAC ("runas") with `extraArgs`.
+// Returns true if the elevated child process started (caller should exit cleanly); false if UAC was cancelled.
+bool tryRelaunchCurrentProcessElevated(const std::wstring& extraArgs = L"");
+
+// Launches a new standard (Medium-integrity) instance of the current executable via the interactive
+// desktop shell (`explorer.exe`) when turning off Administrator Mode.
+bool tryRelaunchCurrentProcessDeElevated(const std::wstring& extraArgs = L"");
+#endif
+
 } // namespace platform
 } // namespace hoverdict

@@ -311,7 +311,7 @@ private:
     platform::TouchpadCapabilities touchpadCaps_{};
     std::string trackpadLookupGesture_ = "quicklook";
     std::vector<std::string> sourceLanguages_;
-    bool paraEnabled_ = true, launchAtStartup_ = false, startMinimized_ = false;
+    bool paraEnabled_ = true, launchAtStartup_ = false, startMinimized_ = false, runAsAdmin_ = false;
     bool historyEnabled_ = true, highlightWord_ = true, autoCheckUpdates_ = true;
     bool autoRead_ = false, autoDismiss_ = true;
     std::vector<DictItem> dicts_;

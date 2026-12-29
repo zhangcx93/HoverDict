@@ -34,6 +34,10 @@ struct HotkeyTestHarness {
     int timerSetCount = 0;
     bool dismissTimerActive = false;
     uint32_t lastDismissDelayMs = 0;
+    bool cursorVisible = true;
+    bool fullscreenGameActive = false;
+    bool cursorCenterWarp = false;
+    bool snipActive = false;
     std::vector<HookEvent> events;
     std::vector<int> replayedButtons;
     HotkeyMonitor::TestHooks hooks{};
@@ -68,6 +72,10 @@ struct HotkeyTestHarness {
         hooks.replayMouseClick = [](void* c, int vk) {
             static_cast<HotkeyTestHarness*>(c)->replayedButtons.push_back(vk);
         };
+        hooks.isCursorVisible = [](void* c) -> bool { return static_cast<HotkeyTestHarness*>(c)->cursorVisible; };
+        hooks.isFullscreenGameActive = [](void* c) -> bool { return static_cast<HotkeyTestHarness*>(c)->fullscreenGameActive; };
+        hooks.isCursorCenterWarp = [](void* c, PointI) -> bool { return static_cast<HotkeyTestHarness*>(c)->cursorCenterWarp; };
+        hooks.isSnipActive = [](void* c) -> bool { return static_cast<HotkeyTestHarness*>(c)->snipActive; };
         hm.attachTestHooks(&hooks, cfg);
     }
 
@@ -386,6 +394,37 @@ void testRegionDragAndPopupDismissPolicy() {
         h.hm.updatePopupState(true, pinCard, wordRect, false, false, false);
         h.hm.feedMouseForTest(mouseMove({ 50, 50 }));
         EXPECT_EQ(h.countKind(HookEventKind::Dismiss), 1);
+
+        // Post-collapse / in-card shrink safe corridor: clicking Collapse inside an expanded card
+        // and shrinking cardRect above the cursor must NOT auto-dismiss on rest/jitter or while moving
+        // back into the shrunk card, yet still auto-dismiss when moving further away.
+        h.clear();
+        const RectI expandedCard{ 400, 200, 796, 560 };
+        const RectI collapsedCard{ 400, 200, 796, 360 };
+        const PointI collapseBtnPt{ 750, 535 };
+        h.hm.updatePopupState(true, expandedCard, wordRect, true, false, false);
+        h.hm.feedMouseForTest(mouseMove(collapseBtnPt));
+        h.hm.feedMouseForTest(mouseDown(MouseButton::Left, collapseBtnPt));
+        h.hm.feedMouseForTest(MouseEvent{ MouseEventKind::ButtonUp, MouseButton::Left, collapseBtnPt, 0 });
+        // Card collapses back to 200..360 while cursor remains at y=535 (175px below collapsedCard.bottom!)
+        h.hm.updatePopupState(true, collapsedCard, wordRect, false, false, false);
+        h.hm.feedMouseForTest(mouseMove({ 754, 542 })); // Hand jitter outside shrunk card -> stays open!
+        h.hm.feedMouseForTest(mouseMove({ 745, 460 })); // Moving upward toward shrunk card -> ratchets inward!
+        EXPECT_EQ(h.countKind(HookEventKind::Dismiss), 0);
+        h.hm.feedMouseForTest(mouseMove({ 720, 320 })); // Re-enters shrunk card -> clears post-shrink bridge
+        EXPECT_EQ(h.countKind(HookEventKind::Dismiss), 0);
+        h.hm.feedMouseForTest(mouseMove({ 720, 480 })); // Now leaving shrunk card normally (> 360+44) dismisses!
+        EXPECT_EQ(h.countKind(HookEventKind::Dismiss), 1);
+        EXPECT_EQ(h.events.back().dismissReason, DismissReason::AutoLeave);
+
+        // Moving further away directly after collapsing (without returning to card) also auto-dismisses cleanly
+        h.clear();
+        h.hm.updatePopupState(true, expandedCard, wordRect, true, false, false);
+        h.hm.feedMouseForTest(mouseDown(MouseButton::Left, collapseBtnPt));
+        h.hm.feedMouseForTest(MouseEvent{ MouseEventKind::ButtonUp, MouseButton::Left, collapseBtnPt, 0 });
+        h.hm.updatePopupState(true, collapsedCard, wordRect, false, false, false);
+        h.hm.feedMouseForTest(mouseMove({ 750, 590 })); // > 535 + 44 away from both card and collapse click
+        EXPECT_EQ(h.countKind(HookEventKind::Dismiss), 1);
     }
 
     // 6. Sentence TTS auto-leave hold + 1000ms grace transitions (11a..11f)
@@ -521,6 +560,107 @@ void testStandbyHookPredicatesAndSnapshotStore() {
             sm.handleKey(keyUp(KeyCode::LAlt), noopOps);
             EXPECT_TRUE(!sm.isHoldPending() && !sm.needsMouseHook(row.snap) && !sm.needsMouseMoveTracking(row.snap));
         }
+    }
+
+    // 3. Game-mode invariants: visible-cursor gating, Alt+Grave multi-pickup, pre-held Alt+F8, Mouse5 unhook, center-warp immunity & Snip Esc
+    {
+        AppConfig altGraveCfg;
+        altGraveCfg.shortcutVks = { KeyCode::Alt, KeyCode::Grave };
+        altGraveCfg.captionShortcutVks = { KeyCode::Control, KeyCode::Shift, KeyCode::F1 + 6 };
+        HotkeyTestHarness gh(altGraveCfg);
+        gh.fullscreenGameActive = true;
+        gh.cursorVisible = false;
+
+        // Hidden game cursor suppresses lookup trigger & key swallowing, while CaptionToggle still works
+        EXPECT_FALSE(gh.hm.feedKeyForTest(keyDown(KeyCode::LAlt)));
+        gh.physDown[KeyCode::Alt] = true; gh.nowMs += 20;
+        EXPECT_FALSE(gh.hm.feedKeyForTest(keyDown(KeyCode::Grave)));
+        EXPECT_FALSE(gh.hm.feedKeyForTest(keyUp(KeyCode::Grave)));
+        EXPECT_EQ(gh.countKind(HookEventKind::Trigger), 0);
+
+        // Once game reveals cursor (e.g. holding Left Alt in Genshin), tapping ` fires 0ms multi-word pickups
+        // while keeping Left Alt passed through to the game untouched
+        gh.cursorVisible = true; gh.nowMs += 30;
+        EXPECT_TRUE(gh.hm.feedKeyForTest(keyDown(KeyCode::Grave)));
+        EXPECT_EQ(gh.countKind(HookEventKind::Trigger), 1);
+        EXPECT_TRUE(gh.hm.feedKeyForTest(keyUp(KeyCode::Grave)));
+        gh.nowMs += 50;
+        EXPECT_TRUE(gh.hm.feedKeyForTest(keyDown(KeyCode::Grave)));
+        EXPECT_EQ(gh.countKind(HookEventKind::Trigger), 2);
+        EXPECT_TRUE(gh.hm.feedKeyForTest(keyUp(KeyCode::Grave)));
+        gh.physDown[KeyCode::Alt] = false;
+        EXPECT_FALSE(gh.hm.feedKeyForTest(keyUp(KeyCode::LAlt)));
+
+        // Pre-held game keys (Tab scoreboard / F1 ability overlay) do not block Alt + `
+        gh.clear();
+        gh.physDown[KeyCode::Tab] = true; gh.hm.feedKeyForTest(keyDown(KeyCode::Tab)); gh.nowMs += 30;
+        gh.physDown[KeyCode::Alt] = true; EXPECT_FALSE(gh.hm.feedKeyForTest(keyDown(KeyCode::LAlt))); gh.nowMs += 20;
+        EXPECT_TRUE(gh.hm.feedKeyForTest(keyDown(KeyCode::Grave)));
+        EXPECT_EQ(gh.countKind(HookEventKind::Trigger), 1);
+        EXPECT_TRUE(gh.hm.feedKeyForTest(keyUp(KeyCode::Grave)));
+        gh.physDown[KeyCode::Alt] = false; gh.hm.feedKeyForTest(keyUp(KeyCode::LAlt));
+        gh.physDown[KeyCode::Tab] = false; gh.hm.feedKeyForTest(keyUp(KeyCode::Tab));
+
+        // Pre-held Left Alt cursor-unlock + F8 works in fullscreen games, but Alt+F8 stays untouched on desktop
+        AppConfig f8Cfg;
+        f8Cfg.shortcutVks = { KeyCode::F8 };
+        HotkeyTestHarness f8h(f8Cfg);
+        f8h.fullscreenGameActive = false; f8h.cursorVisible = true;
+        f8h.physDown[KeyCode::Alt] = true; f8h.hm.feedKeyForTest(keyDown(KeyCode::LAlt)); f8h.nowMs += 20;
+        EXPECT_FALSE(f8h.hm.feedKeyForTest(keyDown(KeyCode::F8)));
+        f8h.hm.feedKeyForTest(keyUp(KeyCode::F8));
+        EXPECT_EQ(f8h.countKind(HookEventKind::Trigger), 0);
+
+        f8h.fullscreenGameActive = true; f8h.nowMs += 30;
+        EXPECT_TRUE(f8h.hm.feedKeyForTest(keyDown(KeyCode::F8)));
+        EXPECT_EQ(f8h.countKind(HookEventKind::Trigger), 1);
+        EXPECT_TRUE(f8h.hm.feedKeyForTest(keyUp(KeyCode::F8)));
+        f8h.physDown[KeyCode::Alt] = false; f8h.hm.feedKeyForTest(keyUp(KeyCode::LAlt));
+
+        // Bare Mouse5 drag auto-suspends & unhooks WH_MOUSE_LL in fullscreen games
+        HotkeyStateMachine mSm;
+        mSm.reset(HotkeyStateMachine::buildHookConfig(mouseDrag), true);
+        HotkeyOps gameOps = noopOps;
+        gameOps.isFullscreenGameActive = [](void*) -> bool { return true; };
+        gameOps.isCursorVisible = [](void*) -> bool { return true; };
+        EXPECT_FALSE(mSm.needsMouseHook(hidden, &gameOps));
+        EXPECT_FALSE(mSm.handleMouse(mouseDown(MouseButton::X2, { 400, 400 }), gameOps));
+
+        // Center-warp & hidden-cursor AutoLeave immunity + non-activating Snip Mode Esc cancel
+        f8h.clear();
+        f8h.hm.updatePopupState(true, { 200, 200, 420, 340 }, { 220, 180, 280, 198 }, true, false, false);
+        f8h.cursorVisible = false;
+        f8h.hm.feedMouseForTest(mouseMove({ 960, 540 }));
+        EXPECT_EQ(f8h.countKind(HookEventKind::Dismiss), 0);
+        f8h.cursorVisible = true; f8h.cursorCenterWarp = true;
+        f8h.hm.feedMouseForTest(mouseMove({ 960, 540 }));
+        EXPECT_EQ(f8h.countKind(HookEventKind::Dismiss), 0);
+        f8h.cursorCenterWarp = false;
+        f8h.hm.feedMouseForTest(mouseMove({ 960, 540 }));
+        EXPECT_EQ(f8h.countKind(HookEventKind::Dismiss), 1);
+
+        f8h.snipActive = true;
+        EXPECT_TRUE(f8h.hm.feedKeyForTest(keyDown(KeyCode::Escape)));
+        EXPECT_EQ(f8h.countKind(HookEventKind::RegionCancel), 1);
+
+        // Single-key Hold Alt must NOT arm when pressed from 3D mouselook (hidden cursor) to unlock
+        // Genshin's cursor, while Ctrl+Shift+Q Snip Mode works even with Left Alt pre-held in game
+        AppConfig bareAltCfg;
+        bareAltCfg.shortcutVks = { KeyCode::Alt };
+        HotkeyTestHarness bah(bareAltCfg);
+        bah.fullscreenGameActive = true; bah.cursorVisible = false;
+        bah.physDown[KeyCode::Alt] = true;
+        EXPECT_FALSE(bah.hm.feedKeyForTest(keyDown(KeyCode::LAlt)));
+        EXPECT_FALSE(bah.timerActive);
+        bah.cursorVisible = true; bah.nowMs += 220;
+        bah.hm.fireHoldTimerForTest();
+        EXPECT_EQ(bah.countKind(HookEventKind::Trigger), 0);
+        // Pressing Ctrl+Shift+Q while Left Alt is still held in fullscreen game fires SnipStart
+        bah.physDown[KeyCode::Control] = true; bah.hm.feedKeyForTest(keyDown(KeyCode::LControl));
+        bah.physDown[KeyCode::Shift] = true;   bah.hm.feedKeyForTest(keyDown(KeyCode::LShift));
+        bah.physDown['Q'] = true;
+        EXPECT_TRUE(bah.hm.feedKeyForTest(keyDown('Q')));
+        EXPECT_EQ(bah.countKind(HookEventKind::SnipStart), 1);
     }
 }
 

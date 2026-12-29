@@ -126,6 +126,8 @@ struct MacDragPreset {
 const std::vector<MacShortcutPreset>& macHoldPresets() {
     static const std::vector<MacShortcutPreset> kPresets = {
         { "Option",                { KeyCode::Alt } },
+        { "Option + `",            { KeyCode::Alt, KeyCode::Grave } },
+        { "F8",                    { KeyCode::F8 } },
         { "Option + Shift",        { KeyCode::Alt, KeyCode::Shift } },
         { "Cmd + Option",          { KeyCode::Super, KeyCode::Alt } },
         { "Ctrl + Option",         { KeyCode::Control, KeyCode::Alt } },
@@ -160,6 +162,7 @@ const std::vector<MacShortcutPreset>& macSnipPresets() {
         { "Option + Shift + T",  { KeyCode::Alt, KeyCode::Shift, 'T' } },
         { "Ctrl + Shift + X",    { KeyCode::Control, KeyCode::Shift, 'X' } },
         { "Option + Q",          { KeyCode::Alt, 'Q' } },
+        { "F8",                  { KeyCode::F8 } },
         { "F9",                  { KeyCode::F9 } },
         { "",                    {} }
     };

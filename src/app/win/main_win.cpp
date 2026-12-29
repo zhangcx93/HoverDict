@@ -60,7 +60,7 @@ public:
         configPath_ = getDefaultConfigPath();
         wmTaskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
 
-        Logger::instance().init(utf8ToWide(getExeDirUtf8()) + L"\\hoverdict.log");
+        Logger::instance().init(utf8ToWide(platform::getUserDataDirUtf8()) + L"\\hoverdict.log");
         logInfo("HoverDict starting...");
 
         if (!loadConfig(configPath_, cfg_)) {
@@ -176,6 +176,11 @@ public:
         mcbs.onStopSpeak = [this]() { tts_.cancelPlayback(); };
         mcbs.onOpenSettings = [this]() { openSettings(); };
         mcbs.onOpenOnboarding = [this]() { openOnboarding(); };
+        mcbs.onEnableAdminMode = [this]() {
+            AppConfig next = cfg_;
+            next.runAsAdmin = true;
+            applyNewConfig(next);
+        };
         mcbs.onToggleHoverEnabled = [this]() { cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); };
         mcbs.onStartSnip = [this]() { startRegionSnipMode(); };
         mcbs.onToggleLiveCaption = [this]() { toggleLiveCaption(); };
@@ -237,14 +242,15 @@ public:
 
         services_.enqueueBgDictLoad(cfg_.dictionaries, false, cfg_.ttsAccent, cfg_.dictMatchMode == "first");
         if (!isQaMode_) {
-            bool launchAtStartup = cfg_.launchAtStartup;
-            services_.bgWorker().submit([launchAtStartup](const std::atomic<bool>&) {
+            const bool launchAtStartup = cfg_.launchAtStartup;
+            const bool runAsAdmin = cfg_.runAsAdmin;
+            services_.bgWorker().submit([launchAtStartup, runAsAdmin](const std::atomic<bool>&) {
                 for (int i = 0; i < 6; ++i) {
                     if (platform::cleanupSelfUpdateArtifacts()) break;
                     platform::sleepMs(200);
                 }
                 std::string err;
-                if (!syncStartupRegistration(launchAtStartup, false, &err)) {
+                if (!syncStartupRegistration(launchAtStartup, false, &err, runAsAdmin)) {
                     logWarn("Failed to sync Windows startup registration: " + err);
                 }
             });
@@ -388,11 +394,17 @@ private:
         AppServices::HookDispatchCallbacks cbs;
         cbs.onWheel = [this](int delta) { popup_.handleWheelDelta(delta); };
         cbs.onRegionUpdate = [this](const RectI& rect, bool isDark) {
-            if (regionOverlay_.isSnipActive()) regionOverlay_.hideImmediate();
+            if (regionOverlay_.isSnipActive()) {
+                hotkeys_.setSnipActive(false);
+                regionOverlay_.hideImmediate();
+            }
             regionOverlay_.updateDragRect(rect, isDark);
         };
         cbs.onRegionCommit = [this](const RectI& rect) { triggerParagraphRegion(rect); };
-        cbs.onRegionCancel = [this]() { regionOverlay_.hideImmediate(); };
+        cbs.onRegionCancel = [this]() {
+            hotkeys_.setSnipActive(false);
+            regionOverlay_.hideImmediate();
+        };
         cbs.onSnipStart = [this]() { startRegionSnipMode(); };
         cbs.onCaptionToggle = [this]() { toggleLiveCaption(); };
         for (const auto& ev : batch) {
@@ -538,7 +550,28 @@ private:
                                            (newCfg.captionWidth != cfg_.captionWidth) ||
                                            (newCfg.captionHeight != cfg_.captionHeight);
         const bool startupChanged = (newCfg.launchAtStartup != cfg_.launchAtStartup);
+        const bool adminChanged = (newCfg.runAsAdmin != cfg_.runAsAdmin);
         const bool historyChanged = (newCfg.historyEnabled != cfg_.historyEnabled);
+
+        if (!isQaMode_ && newCfg.runAsAdmin && !cfg_.runAsAdmin &&
+            !platform::win32::isCurrentProcessElevated() &&
+            !platform::win32::hasCurrentProcessUiAccess()) {
+            saveConfig(configPath_, newCfg);
+            const std::wstring relaunchArgs = mainWnd_.isVisible()
+                ? L"--elevated-relaunch --show"
+                : L"--elevated-relaunch --tray";
+            if (platform::tryRelaunchCurrentProcessElevated(relaunchArgs)) {
+                cfg_ = newCfg;
+                PostQuitMessage(0);
+                return;
+            }
+            AppConfig reverted = newCfg;
+            reverted.runAsAdmin = false;
+            saveConfig(configPath_, reverted);
+            applyNewConfig(reverted);
+            return;
+        }
+
         cfg_ = newCfg;
         if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
 
@@ -555,11 +588,12 @@ private:
         mainWnd_.updateConfig(cfg_, services_.totalLoadedEntries());
 
         if (!isQaMode_) services_.saveConfigAsync(configPath_, cfg_);
-        if (startupChanged && !isQaMode_) {
+        if ((startupChanged || adminChanged) && !isQaMode_) {
             const bool launchAtStartup = cfg_.launchAtStartup;
-            services_.bgWorker().submit([launchAtStartup](const std::atomic<bool>&) {
+            const bool runAsAdmin = cfg_.runAsAdmin;
+            services_.bgWorker().submit([launchAtStartup, runAsAdmin](const std::atomic<bool>&) {
                 std::string err;
-                if (!syncStartupRegistration(launchAtStartup, true, &err)) {
+                if (!syncStartupRegistration(launchAtStartup, true, &err, runAsAdmin)) {
                     logWarn("Failed to update Windows startup registration: " + err);
                 }
             });
@@ -583,6 +617,7 @@ private:
     }
 
     void triggerParagraphRegion(const RectI& regionRect) {
+        hotkeys_.setSnipActive(false);
         regionOverlay_.hideImmediate();
         services_.lookup().startParagraphTranslate(regionRect);
     }
@@ -592,6 +627,7 @@ private:
         popup_.hide();
         wordHighlight_.hideImmediate();
         regionOverlay_.startSnipMode(resolveUiLanguage(cfg_.uiLanguage), ui::resolveDarkTheme(cfg_.theme));
+        hotkeys_.setSnipActive(regionOverlay_.isSnipActive());
     }
 
     void persistConfigAsync() {
@@ -687,6 +723,7 @@ private:
                     services_.cancelMainAi();
                     popup_.hide();
                     wordHighlight_.hideImmediate();
+                    hotkeys_.setSnipActive(false);
                     regionOverlay_.hideImmediate();
                     hotkeys_.resetKeyState();
                     tts_.unloadLocalRuntimeAsync();
@@ -721,6 +758,7 @@ private:
                     services_.lookup().cancelActive();
                     popup_.hide();
                     wordHighlight_.hideImmediate();
+                    hotkeys_.setSnipActive(false);
                     regionOverlay_.hideImmediate();
                     hotkeys_.resetKeyState();
                 }
@@ -753,6 +791,12 @@ private:
                     case IDM_TRAY_OPEN_MAIN:        mainWnd_.showAndFocus(); break;
                     case IDM_TRAY_TOGGLE_ENABLED:   cfg_.enabled = !cfg_.enabled; applyNewConfig(cfg_); break;
                     case IDM_TRAY_TOGGLE_AUTOREAD:  cfg_.autoReadOnHover = !cfg_.autoReadOnHover; applyNewConfig(cfg_); break;
+                    case IDM_TRAY_TOGGLE_ADMIN: {
+                        AppConfig next = cfg_;
+                        next.runAsAdmin = !cfg_.runAsAdmin;
+                        applyNewConfig(next);
+                        break;
+                    }
                     case IDM_TRAY_LIVE_CAPTION:
                         if (captionWnd_.isVisible()) stopLiveCaption();
                         else startLiveCaption();
@@ -886,18 +930,37 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     launchOpts.cliMinimized = (cmdLine.find(L"--minimized") != std::wstring::npos ||
                                cmdLine.find(L"--tray") != std::wstring::npos);
     launchOpts.cliShow = (cmdLine.find(L"--show") != std::wstring::npos);
+    const bool isElevatedRelaunch = (cmdLine.find(L"--elevated-relaunch") != std::wstring::npos);
+    const bool noAutoElevate = launchOpts.isQaMode || isElevatedRelaunch ||
+                               (cmdLine.find(L"--no-elevate") != std::wstring::npos);
+
+    if (!noAutoElevate &&
+        !hoverdict::platform::win32::isCurrentProcessElevated() &&
+        !hoverdict::platform::win32::hasCurrentProcessUiAccess()) {
+        hoverdict::AppConfig bootCfg;
+        if (hoverdict::loadConfig(hoverdict::getDefaultConfigPath(), bootCfg) && bootCfg.runAsAdmin) {
+            std::wstring extra = L"--elevated-relaunch";
+            if (!cmdLine.empty()) extra += L" " + cmdLine;
+            if (hoverdict::platform::tryRelaunchCurrentProcessElevated(extra)) {
+                return 0;
+            }
+        }
+    }
 
     HANDLE mutex = nullptr;
     if (!launchOpts.isQaMode) {
-        mutex = CreateMutexW(nullptr, TRUE, L"Local\\HoverDict_SingleInstance_v1");
-        if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
-            if (!launchOpts.cliMinimized) {
-                if (HWND existing = FindWindowW(hoverdict::kControllerClass, nullptr)) {
-                    PostMessageW(existing, hoverdict::WM_APP_SHOW_MAIN, 0, 0);
+        mutex = CreateMutexW(nullptr, FALSE, L"Local\\HoverDict_SingleInstance_v1");
+        if (mutex) {
+            const DWORD waitRes = WaitForSingleObject(mutex, isElevatedRelaunch ? 4000 : 0);
+            if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_ABANDONED) {
+                if (!launchOpts.cliMinimized) {
+                    if (HWND existing = FindWindowW(hoverdict::kControllerClass, nullptr)) {
+                        PostMessageW(existing, hoverdict::WM_APP_SHOW_MAIN, 0, 0);
+                    }
                 }
+                CloseHandle(mutex);
+                return 0;
             }
-            CloseHandle(mutex);
-            return 0;
         }
     }
 
@@ -934,6 +997,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 
     CoUninitialize();
-    if (mutex) CloseHandle(mutex);
+    if (mutex) {
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+    }
     return exitCode;
 }

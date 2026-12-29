@@ -609,6 +609,8 @@ struct AppConfig {
     // Startup behavior
     bool launchAtStartup = false;
     bool startMinimized = false;
+    // Windows opt-in Administrator Mode so global hotkeys & hover pickup cross UIPI into elevated games
+    bool runAsAdmin = false;
 
     // Lookup & search history (false disables history UI, recording, and persistence completely)
     bool historyEnabled = true;
@@ -634,7 +636,7 @@ struct AppConfig {
                             c.dictionaries, c.dictMatchMode, c.useSystemDictionary, c.trackpadLookupGesture,
                             c.uiLanguage, c.sourceLanguages, c.targetLanguage,
                             c.onboardingCompleted, c.onboardingStep,
-                            c.launchAtStartup, c.startMinimized, c.historyEnabled,
+                            c.launchAtStartup, c.startMinimized, c.runAsAdmin, c.historyEnabled,
                             c.autoCheckUpdates, c.ai);
         };
         return tie(*this) == tie(o);

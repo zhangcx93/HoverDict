@@ -437,7 +437,7 @@ void MainWindow::renderToDC(HDC targetDc) {
     rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scrollY_));
 
     lemmaChipRect_ = wordSpeakerRect_ = copyResultRect_ = sentSpeakerRect_ =
-        setupGuideBtnRect_ = generateAiBtnRect_ = {};
+        setupGuideBtnRect_ = adminGameBtnRect_ = generateAiBtnRect_ = {};
     sentenceBoxX_ = sentenceBoxY_ = 0.0f;
 
     float y = bodyTop + 16.0f;
@@ -462,6 +462,26 @@ void MainWindow::renderToDC(HDC targetDc) {
         drawRoundedBox(rt, setupGuideBtnRect_, ui::kRadiusControl,
                        hoveredCtrl_ == CtrlSetupGuide ? br.accentHover.Get() : br.accent.Get());
         drawCenteredText(rt, dw, bBtn, dictFmt_.badge.Get(), kFontBadge, setupGuideBtnRect_, br.onAccent.Get());
+        y = bannerStack.bottom() + 14.0f;
+    }
+
+    if (elevatedGameDetected_ && !platform::win32::isCurrentProcessElevated() &&
+        !platform::win32::hasCurrentProcessUiAccess() && cbs_.onEnableAdminMode) {
+        ui::VStack bannerStack(kPadX, y, contentW, ui::kSpaceMD);
+        std::wstring bTitle = trW(uiLang, StrId::MainAdminGameBannerTitle);
+        std::wstring bBtn = trW(uiLang, StrId::MainEnableAdminBtn);
+        float btnW = std::max(88.0f, ui::measureTextWidth(dw, dictFmt_.badge.Get(), bBtn, 160.0f) + 24.0f);
+
+        ui::CardBuilder card(bannerStack, 16.0f, 11.0f, 4.0f);
+        RectF rowR = card.body().take(30.0f);
+        drawRoundedBox(rt, card.finish(), ui::kRadiusInset, br.accentSoft.Get(), br.accentBd.Get());
+        ui::HStack row(rowR, 12.0f);
+        adminGameBtnRect_ = row.takeRight(btnW, 28.0f, ui::VAlign::Center);
+        drawCenteredText(rt, dw, bTitle, dictFmt_.section.Get(), kFontSection, row.takeRemaining(),
+                         br.accentTxt.Get(), DWRITE_TEXT_ALIGNMENT_LEADING, true);
+        drawRoundedBox(rt, adminGameBtnRect_, ui::kRadiusControl,
+                       hoveredCtrl_ == CtrlEnableAdmin ? br.accentHover.Get() : br.accent.Get());
+        drawCenteredText(rt, dw, bBtn, dictFmt_.badge.Get(), kFontBadge, adminGameBtnRect_, br.onAccent.Get());
         y = bannerStack.bottom() + 14.0f;
     }
 

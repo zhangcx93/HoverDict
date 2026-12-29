@@ -94,6 +94,7 @@ float SettingsWindow::layoutGeneralTab(const LayoutMetrics& m, float y) {
         auto& body = card.body();
         addTarget(ACT_TOGGLE_LAUNCH_STARTUP, body.take(40.0f), false);
         addTarget(ACT_TOGGLE_START_MINIMIZED, body.take(40.0f), false);
+        addTarget(ACT_TOGGLE_RUN_AS_ADMIN, body.take(44.0f), false);
         if (onOpenOnboarding_) {
             RectF row = body.take(ui::kControlH);
             float btnW = measureBtnW(StrId::SetBtnRunSetupGuide, 168.0f, 16.0f);
@@ -192,6 +193,7 @@ void SettingsWindow::renderGeneralTab(const ui::UiPainter& p, const LayoutMetric
         { ACT_TOGGLE_HISTORY,         historyEnabled_,  StrId::SetToggleHistoryTitle,        StrId::SetToggleHistorySub },
         { ACT_TOGGLE_LAUNCH_STARTUP,  launchAtStartup_, StrId::SetToggleLaunchStartupTitle,  StrId::SetToggleLaunchStartupSub },
         { ACT_TOGGLE_START_MINIMIZED, startMinimized_,  StrId::SetToggleStartMinimizedTitle, StrId::SetToggleStartMinimizedSub },
+        { ACT_TOGGLE_RUN_AS_ADMIN,    runAsAdmin_,      StrId::SetToggleRunAsAdminTitle,     StrId::SetToggleRunAsAdminSub },
     };
     for (const auto& t : targets_) {
         if (t.sticky) continue;
@@ -474,6 +476,7 @@ bool SettingsWindow::handleGeneralLangOrDictAction(const ClickTarget& ct) {
         case ACT_TOGGLE_HIGHLIGHT_WORD:  return flipBool(highlightWord_);
         case ACT_TOGGLE_LAUNCH_STARTUP:  return flipBool(launchAtStartup_);
         case ACT_TOGGLE_START_MINIMIZED: return flipBool(startMinimized_);
+        case ACT_TOGGLE_RUN_AS_ADMIN:    return flipBool(runAsAdmin_);
         case ACT_TOGGLE_AUTOREAD:        return flipBool(autoRead_);
         case ACT_TOGGLE_AUTODISMISS:     return flipBool(autoDismiss_);
         case ACT_RUN_SETUP_GUIDE: {

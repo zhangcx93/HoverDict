@@ -43,13 +43,17 @@ public:
     bool autoDismissOnLeave() const { return activeCfg_.autoDismissOnLeave; }
     bool hasMouseTriggerConfigured() const;
     bool needsMouseMoveTracking(const PopupSnapshot& snap) const;
-    bool needsMouseHook(const PopupSnapshot& snap) const;
+    bool needsMouseHook(const PopupSnapshot& snap, const HotkeyOps* ops = nullptr) const;
 
 private:
     bool isTargetVk(int vk) const;
-    bool matchesTargetExact() const;
+    bool targetHasNonModifierKey() const;
+    bool canTolerateGameAltUnlockFor(const uint8_t* vks, uint8_t count, const HotkeyOps& ops) const;
+    bool hasUnassignedModifierDown(const uint8_t* vks, uint8_t count, bool allowGameAltUnlock = false) const;
+    bool isBareMouseDragSuppressed(const HotkeyOps& ops) const;
+    bool matchesTargetExact(const HotkeyOps& ops) const;
     bool isParaShortcutVk(int vk) const;
-    bool matchesParaShortcutExact() const;
+    bool matchesParaShortcutExact(const HotkeyOps& ops) const;
     bool isCaptionShortcutVk(int vk) const;
     bool matchesCaptionShortcutExact() const;
     bool paraDragModifiersDown(const HotkeyOps& ops) const;
@@ -74,6 +78,8 @@ private:
     PointI holdStartCursor_{};
     uint64_t lastDismissedGen_ = 0;
     uint64_t enteredPopupGen_ = 0;
+    uint64_t inCardClickGen_ = 0;
+    PointI inCardClickPt_{};
     uint64_t lastTtsHoldGen_ = 0;
     uint64_t dismissTimerGen_ = 0;
 
@@ -88,7 +94,8 @@ private:
     uint32_t regionDragDpi_ = 96;
     int64_t regionDragMaxDiagSq_ = 0;
 
-    // Keyboard snip & Live Caption shortcut state
+    // Keyboard snip, Live Caption & non-modifier lookup shortcut swallow state
+    int swallowedTargetKeyVk_ = 0;
     bool paraShortcutFired_ = false;
     int swallowedParaKeyVk_ = 0;
     bool captionShortcutFired_ = false;

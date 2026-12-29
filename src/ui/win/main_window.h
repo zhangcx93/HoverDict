@@ -33,6 +33,7 @@ public:
         std::function<void()> onStopSpeak;
         std::function<void()> onOpenSettings;
         std::function<void()> onOpenOnboarding;
+        std::function<void()> onEnableAdminMode;
         std::function<void()> onToggleHoverEnabled;
         std::function<void()> onStartSnip;
         std::function<void()> onToggleLiveCaption;
@@ -94,6 +95,7 @@ private:
         CtrlCopyResult,
         CtrlLemmaChip,
         CtrlSetupGuide,
+        CtrlEnableAdmin,
         CtrlSnipTop,
         CtrlLiveCaptionTop,
         CtrlGenerateAi,
@@ -142,6 +144,7 @@ private:
     bool initD2D();
     void rebuildTextFormats();
     void updateThemeAndTitlebar();
+    void refreshElevatedGameBanner();
     void updateSearchEditFontAndLayout();
     void upsertTooltipRect(UINT_PTR id, const RectF& rDip, const wchar_t* text);
     void updateTooltips();
@@ -270,7 +273,8 @@ private:
     RectF searchBoxRect_{}, clearBtnRect_{}, translateBtnRect_{};
     RectF hoverPillRect_{}, snipBtnRect_{}, captionBtnRect_{}, settingsBtnRect_{};
     bool liveCaptionActive_ = false;
-    RectF setupGuideBtnRect_{};
+    bool elevatedGameDetected_ = false;
+    RectF setupGuideBtnRect_{}, adminGameBtnRect_{};
     RectF lemmaChipRect_{}, wordSpeakerRect_{}, copyResultRect_{}, sentSpeakerRect_{}, generateAiBtnRect_{};
     std::vector<PillSnapshot> pillSnapshots_;
     std::vector<HistPillHit> histPills_;

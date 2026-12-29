@@ -49,9 +49,31 @@ bool isIgnorableAuxVk(int vk) {
     }
 }
 
+bool isMouseButtonVk(int vk) {
+    return vk == KeyCode::LButton || vk == KeyCode::RButton || vk == KeyCode::MButton ||
+           vk == KeyCode::XButton1 || vk == KeyCode::XButton2;
+}
+
 bool isSupportedDragMouseVk(int vk) {
     return vk == KeyCode::XButton2 || vk == KeyCode::XButton1 ||
            vk == KeyCode::MButton  || vk == KeyCode::RButton;
+}
+
+bool isAutoLeaveSuppressedByCursorLock(const HotkeyOps& ops, const PointI* pt) {
+    if (ops.isCursorVisible && !ops.isCursorVisible(ops.ctx)) return true;
+    if (pt && ops.isCursorCenterWarp && ops.isCursorCenterWarp(ops.ctx, *pt)) return true;
+    return false;
+}
+
+bool isLookupSuppressedByHiddenGameCursor(const HotkeyOps& ops) {
+    return (ops.isFullscreenGameActive && ops.isFullscreenGameActive(ops.ctx)) &&
+           (ops.isCursorVisible && !ops.isCursorVisible(ops.ctx));
+}
+
+bool isSystemAltComboConflictVk(int vk) {
+    return vk == KeyCode::Tab || vk == 0x0D /* VK_RETURN */ ||
+           vk == KeyCode::Escape || vk == KeyCode::Space ||
+           vk == (KeyCode::F1 + 3) /* VK_F4 */;
 }
 
 uint64_t safeNow(const HotkeyOps& ops) {
@@ -195,6 +217,8 @@ void HotkeyStateMachine::reset(const HookConfig& cfg, bool resetDismissGen) {
     if (resetDismissGen) {
         lastDismissedGen_ = 0;
         enteredPopupGen_ = 0;
+        inCardClickGen_ = 0;
+        inCardClickPt_ = {};
     }
     lastTtsHoldGen_ = 0;
     dismissTimerGen_ = 0;
@@ -206,6 +230,7 @@ void HotkeyStateMachine::resetKeys() {
     pressedCount_ = 0;
     firedThisHold_ = false;
     contaminated_ = false;
+    swallowedTargetKeyVk_ = 0;
     paraShortcutFired_ = false;
     swallowedParaKeyVk_ = 0;
     captionShortcutFired_ = false;
@@ -233,15 +258,59 @@ bool HotkeyStateMachine::isTargetVk(int vk) const {
     return false;
 }
 
+bool HotkeyStateMachine::targetHasNonModifierKey() const {
+    for (uint8_t i = 0; i < activeCfg_.targetCount; ++i) {
+        const int vk = activeCfg_.targetVks[i];
+        if (modifierGroupIndex(vk) < 0 && !isMouseButtonVk(vk)) return true;
+    }
+    return false;
+}
+
+bool HotkeyStateMachine::canTolerateGameAltUnlockFor(const uint8_t* vks, uint8_t count, const HotkeyOps& ops) const {
+    if (!ops.isFullscreenGameActive || !ops.isFullscreenGameActive(ops.ctx)) return false;
+    if (count == 0) return false;
+    for (uint8_t i = 0; i < count; ++i) {
+        if (vks[i] == static_cast<uint8_t>(KeyCode::Alt)) return false;
+    }
+    if (count == 1 && modifierGroupIndex(vks[0]) >= 0) return false;
+    const uint64_t altDownAt = pressedDownAt_[KeyCode::Alt];
+    if (altDownAt == 0) return false;
+    for (uint8_t i = 0; i < count; ++i) {
+        const int tvk = vks[i];
+        if (isSystemAltComboConflictVk(tvk)) return false;
+        const uint64_t tDown = pressedDownAt_[tvk];
+        if (tDown != 0 && altDownAt > tDown) return false;
+    }
+    return true;
+}
+
+bool HotkeyStateMachine::hasUnassignedModifierDown(const uint8_t* vks, uint8_t count, bool allowGameAltUnlock) const {
+    for (const auto& f : kModFamilies) {
+        if (pressedDownAt_[f.canonical] == 0) continue;
+        if (allowGameAltUnlock && f.canonical == KeyCode::Alt) continue;
+        bool assigned = false;
+        for (uint8_t i = 0; i < count; ++i) {
+            if (vks[i] == static_cast<uint8_t>(f.canonical)) { assigned = true; break; }
+        }
+        if (!assigned) return true;
+    }
+    return false;
+}
+
+bool HotkeyStateMachine::isBareMouseDragSuppressed(const HotkeyOps& ops) const {
+    if (!activeCfg_.paragraphEnabled || activeCfg_.paraDragBtnVk == 0 || activeCfg_.paraDragModCount > 0) {
+        return false;
+    }
+    if (ops.isFullscreenGameActive && ops.isFullscreenGameActive(ops.ctx)) return true;
+    if (ops.isCursorVisible && !ops.isCursorVisible(ops.ctx)) return true;
+    return false;
+}
+
 bool HotkeyStateMachine::hasMouseTriggerConfigured() const {
     if (!activeCfg_.enabled) return false;
     if (activeCfg_.paragraphEnabled && activeCfg_.paraDragBtnVk != 0) return true;
     for (uint8_t i = 0; i < activeCfg_.targetCount; ++i) {
-        const uint8_t vk = activeCfg_.targetVks[i];
-        if (vk == KeyCode::LButton || vk == KeyCode::RButton || vk == KeyCode::MButton ||
-            vk == KeyCode::XButton1 || vk == KeyCode::XButton2) {
-            return true;
-        }
+        if (isMouseButtonVk(activeCfg_.targetVks[i])) return true;
     }
     return false;
 }
@@ -252,13 +321,28 @@ bool HotkeyStateMachine::needsMouseMoveTracking(const PopupSnapshot& snap) const
            (snap.visible && !snap.pinned && activeCfg_.autoDismissOnLeave);
 }
 
-bool HotkeyStateMachine::needsMouseHook(const PopupSnapshot& snap) const {
+bool HotkeyStateMachine::needsMouseHook(const PopupSnapshot& snap, const HotkeyOps* ops) const {
     if (!activeCfg_.enabled) return false;
-    return hasMouseTriggerConfigured() || snap.visible || holdPending_ || regionDragActive_;
+    if (snap.visible || holdPending_ || regionDragActive_) return true;
+    for (uint8_t i = 0; i < activeCfg_.targetCount; ++i) {
+        if (isMouseButtonVk(activeCfg_.targetVks[i])) return true;
+    }
+    if (activeCfg_.paragraphEnabled && activeCfg_.paraDragBtnVk != 0) {
+        if (ops && isBareMouseDragSuppressed(*ops)) return false;
+        return true;
+    }
+    return false;
 }
 
-bool HotkeyStateMachine::matchesTargetExact() const {
-    if (pressedCount_ != static_cast<int>(activeCfg_.targetCount)) return false;
+bool HotkeyStateMachine::matchesTargetExact(const HotkeyOps& ops) const {
+    if (activeCfg_.targetCount == 0) return false;
+    if (activeCfg_.targetCount == 1 && modifierGroupIndex(activeCfg_.targetVks[0]) >= 0) {
+        return pressedCount_ == 1 && pressedDownAt_[activeCfg_.targetVks[0]] != 0;
+    }
+    if (hasUnassignedModifierDown(activeCfg_.targetVks, activeCfg_.targetCount,
+                                  canTolerateGameAltUnlockFor(activeCfg_.targetVks, activeCfg_.targetCount, ops))) {
+        return false;
+    }
     for (uint8_t i = 0; i < activeCfg_.targetCount; ++i) {
         if (pressedDownAt_[activeCfg_.targetVks[i]] == 0) return false;
     }
@@ -273,9 +357,12 @@ bool HotkeyStateMachine::isParaShortcutVk(int vk) const {
     return false;
 }
 
-bool HotkeyStateMachine::matchesParaShortcutExact() const {
+bool HotkeyStateMachine::matchesParaShortcutExact(const HotkeyOps& ops) const {
     if (!activeCfg_.enabled || !activeCfg_.paragraphEnabled || activeCfg_.paraShortcutCount == 0) return false;
-    if (pressedCount_ != static_cast<int>(activeCfg_.paraShortcutCount)) return false;
+    if (hasUnassignedModifierDown(activeCfg_.paraShortcutVks, activeCfg_.paraShortcutCount,
+                                  canTolerateGameAltUnlockFor(activeCfg_.paraShortcutVks, activeCfg_.paraShortcutCount, ops))) {
+        return false;
+    }
     for (uint8_t i = 0; i < activeCfg_.paraShortcutCount; ++i) {
         if (pressedDownAt_[activeCfg_.paraShortcutVks[i]] == 0) return false;
     }
@@ -292,7 +379,7 @@ bool HotkeyStateMachine::isCaptionShortcutVk(int vk) const {
 
 bool HotkeyStateMachine::matchesCaptionShortcutExact() const {
     if (!activeCfg_.enabled || activeCfg_.captionShortcutCount == 0) return false;
-    if (pressedCount_ != static_cast<int>(activeCfg_.captionShortcutCount)) return false;
+    if (hasUnassignedModifierDown(activeCfg_.captionShortcutVks, activeCfg_.captionShortcutCount)) return false;
     for (uint8_t i = 0; i < activeCfg_.captionShortcutCount; ++i) {
         if (pressedDownAt_[activeCfg_.captionShortcutVks[i]] == 0) return false;
     }
@@ -349,17 +436,22 @@ void HotkeyStateMachine::clearIfNonePressed(const HotkeyOps& ops) {
 bool HotkeyStateMachine::isCursorInsideAutoLeaveZone(const PopupSnapshot& snap, const PointI& pt) const {
     if (snap.cardRect.empty()) return true;
     constexpr int kGrace = 44;
+    RectI zone = snap.cardRect;
     if (snap.requireEnterBeforeAutoLeave) {
         if (enteredPopupGen_ != snap.showGeneration) return true;
-        return snap.cardRect.contains(pt.x, pt.y, kGrace, kGrace);
+    } else if (!snap.anchorWordRect.empty()) {
+        zone.left   = std::min(zone.left,   snap.anchorWordRect.left);
+        zone.top    = std::min(zone.top,    snap.anchorWordRect.top);
+        zone.right  = std::max(zone.right,  snap.anchorWordRect.right);
+        zone.bottom = std::max(zone.bottom, snap.anchorWordRect.bottom);
     }
-    RectI corridor{
-        std::min(snap.cardRect.left, snap.anchorWordRect.left) - kGrace,
-        std::min(snap.cardRect.top, snap.anchorWordRect.top) - kGrace,
-        std::max(snap.cardRect.right, snap.anchorWordRect.right) + kGrace,
-        std::max(snap.cardRect.bottom, snap.anchorWordRect.bottom) + kGrace
-    };
-    return corridor.contains(pt.x, pt.y);
+    if (inCardClickGen_ == snap.showGeneration) {
+        zone.left   = std::min(zone.left,   inCardClickPt_.x);
+        zone.top    = std::min(zone.top,    inCardClickPt_.y);
+        zone.right  = std::max(zone.right,  inCardClickPt_.x);
+        zone.bottom = std::max(zone.bottom, inCardClickPt_.y);
+    }
+    return zone.contains(pt.x, pt.y, kGrace, kGrace);
 }
 
 void HotkeyStateMachine::onPopupStateChanged(const HotkeyOps& ops) {
@@ -414,7 +506,7 @@ void HotkeyStateMachine::onDismissTimer(const HotkeyOps& ops) {
         return;
     }
     const PointI cur = ops.getCursorPos ? ops.getCursorPos(ops.ctx) : PointI{};
-    if (isCursorInsideAutoLeaveZone(snap, cur)) return;
+    if (isCursorInsideAutoLeaveZone(snap, cur) || isAutoLeaveSuppressedByCursorLock(ops, &cur)) return;
 
     lastDismissedGen_ = snap.showGeneration;
     HookEvent ev{};
@@ -440,6 +532,13 @@ void HotkeyStateMachine::tryDismissPopup(DismissReason reason, const HotkeyOps& 
     }
     if (pt && !snap.cardRect.empty() && snap.cardRect.contains(pt->x, pt->y)) {
         enteredPopupGen_ = snap.showGeneration;
+        if (autoLeave && inCardClickGen_ == snap.showGeneration) inCardClickGen_ = 0;
+    } else if (autoLeave && pt && !snap.cardRect.empty() && inCardClickGen_ == snap.showGeneration) {
+        // Ratchet post-click bridge toward shrunk card: safe on rest/jitter, clears on re-entry, dismisses on move-away.
+        if (inCardClickPt_.x < snap.cardRect.left && pt->x > inCardClickPt_.x) inCardClickPt_.x = std::min(snap.cardRect.left, pt->x);
+        else if (inCardClickPt_.x > snap.cardRect.right && pt->x < inCardClickPt_.x) inCardClickPt_.x = std::max(snap.cardRect.right, pt->x);
+        if (inCardClickPt_.y < snap.cardRect.top && pt->y > inCardClickPt_.y) inCardClickPt_.y = std::min(snap.cardRect.top, pt->y);
+        else if (inCardClickPt_.y > snap.cardRect.bottom && pt->y < inCardClickPt_.y) inCardClickPt_.y = std::max(snap.cardRect.bottom, pt->y);
     }
     if (snap.pinned) {
         cancelDeferredAutoLeave(ops);
@@ -456,6 +555,9 @@ void HotkeyStateMachine::tryDismissPopup(DismissReason reason, const HotkeyOps& 
             }
             return;
         }
+        if (isAutoLeaveSuppressedByCursorLock(ops, pt)) {
+            return;
+        }
         if (snap.ttsHoldAutoLeave) {
             // Sentence TTS is still reading -> hold popup visible until it finishes (+1s grace delay).
             if (dismissTimerGen_ != 0) {
@@ -470,6 +572,10 @@ void HotkeyStateMachine::tryDismissPopup(DismissReason reason, const HotkeyOps& 
             return;
         }
     } else if (pt && snap.cardRect.contains(pt->x, pt->y, 2, 2)) {
+        if (reason == DismissReason::ClickOutside) {
+            inCardClickGen_ = snap.showGeneration;
+            inCardClickPt_ = *pt;
+        }
         if (dismissTimerGen_ != 0) {
             if (ops.killDismissTimer) ops.killDismissTimer(ops.ctx);
             dismissTimerGen_ = 0;
@@ -503,12 +609,20 @@ void HotkeyStateMachine::evaluateHoldState(int justPressedVk, const HotkeyOps& o
     pruneStaleKeys(safeNow(ops), justPressedVk, ops);
     if (pressedCount_ <= 0) { clearIfNonePressed(ops); return; }
 
-    if (!contaminated_ && !firedThisHold_ && matchesTargetExact()) {
+    if (!contaminated_ && !firedThisHold_ && matchesTargetExact(ops)) {
+        const bool hiddenGameCursor = isLookupSuppressedByHiddenGameCursor(ops);
+        // Only allow arming a hold timer while the game cursor is currently hidden for multi-key Alt
+        // chords (e.g. Ctrl+Shift+Alt in Genshin where Alt reveals the cursor ~30ms after keydown);
+        // single-key Hold Alt must not arm from 3D mouselook so unlocking Genshin's cursor never misfires.
+        if (hiddenGameCursor && !(isTargetVk(KeyCode::Alt) && activeCfg_.targetCount >= 2)) {
+            cancelPendingHold(ops);
+            return;
+        }
         if (!holdPending_) {
             holdStartCursor_ = ops.getCursorPos ? ops.getCursorPos(ops.ctx) : PointI{};
             holdPending_ = true;
             if (ops.setHoldTimer) ops.setHoldTimer(ops.ctx, static_cast<uint32_t>(activeCfg_.holdMs));
-            if (activeCfg_.prefetchOnPress && !prefetchActive_) {
+            if (activeCfg_.prefetchOnPress && !prefetchActive_ && !hiddenGameCursor) {
                 prefetchActive_ = true;
                 HookEvent ev{};
                 ev.kind = HookEventKind::Prefetch;
@@ -522,14 +636,23 @@ void HotkeyStateMachine::evaluateHoldState(int justPressedVk, const HotkeyOps& o
 }
 
 void HotkeyStateMachine::onHoldTimer(const HotkeyOps& ops) {
+    const bool wasPending = holdPending_;
     if (holdPending_) {
         if (ops.killHoldTimer) ops.killHoldTimer(ops.ctx);
         holdPending_ = false;
     }
-    if (!activeCfg_.enabled || contaminated_ || firedThisHold_) { cancelPrefetch(ops); return; }
+    if (!wasPending || !activeCfg_.enabled || contaminated_ || firedThisHold_ || isLookupSuppressedByHiddenGameCursor(ops)) {
+        cancelPrefetch(ops);
+        return;
+    }
 
     pruneStaleKeys(safeNow(ops), 0, ops);
-    bool exactMatch = (pressedCount_ == static_cast<int>(activeCfg_.targetCount));
+    const bool singleModTarget =
+        (activeCfg_.targetCount == 1 && modifierGroupIndex(activeCfg_.targetVks[0]) >= 0);
+    bool exactMatch = singleModTarget
+        ? (pressedCount_ == 1)
+        : !hasUnassignedModifierDown(activeCfg_.targetVks, activeCfg_.targetCount,
+                                     canTolerateGameAltUnlockFor(activeCfg_.targetVks, activeCfg_.targetCount, ops));
     for (uint8_t i = 0; i < activeCfg_.targetCount; ++i) {
         int vk = activeCfg_.targetVks[i];
         if (pressedDownAt_[vk] == 0 || (ops.isVkPhysicallyDown && !ops.isVkPhysicallyDown(ops.ctx, vk))) {
@@ -572,6 +695,10 @@ bool HotkeyStateMachine::handleKey(const KeyEvent& ev, const HotkeyOps& ops) {
                 }
                 return true;
             }
+            if (ops.isSnipActive && ops.isSnipActive(ops.ctx)) {
+                emitSimpleEvent(ops, HookEventKind::RegionCancel);
+                return true;
+            }
             tryDismissPopup(DismissReason::Escape, ops);
         }
         const uint64_t now = safeNow(ops);
@@ -588,13 +715,23 @@ bool HotkeyStateMachine::handleKey(const KeyEvent& ev, const HotkeyOps& ops) {
             clearIfNonePressed(ops);
         }
 
-        if (!isTargetVk(vk)) { contaminated_ = true; cancelPendingHold(ops); }
+        const bool wasAlreadyDown = (pressedDownAt_[vk] != 0);
+        const bool singleModTarget =
+            (activeCfg_.targetCount == 1 && modifierGroupIndex(activeCfg_.targetVks[0]) >= 0);
+        if (!isTargetVk(vk)) {
+            if (singleModTarget || (!wasAlreadyDown && (holdPending_ || matchesTargetExact(ops)))) {
+                contaminated_ = true;
+                cancelPendingHold(ops);
+            }
+        } else if (!singleModTarget && !wasAlreadyDown) {
+            contaminated_ = false;
+        }
         if (grp >= 0) modSideMask_[grp] |= sideBit;
-        if (pressedDownAt_[vk] == 0) ++pressedCount_;
+        if (!wasAlreadyDown) ++pressedCount_;
         pressedDownAt_[vk] = now;
 
         // Instant keyboard snip shortcut (0ms delay, independent of holdMs)
-        if (matchesParaShortcutExact()) {
+        if (matchesParaShortcutExact(ops)) {
             const bool swallowKey = (modifierGroupIndex(vk) < 0);
             if (!paraShortcutFired_) {
                 paraShortcutFired_ = true;
@@ -619,6 +756,24 @@ bool HotkeyStateMachine::handleKey(const KeyEvent& ev, const HotkeyOps& ops) {
             return swallowKey;
         }
 
+        // Instant non-modifier lookup shortcut (0ms delay, e.g. F8 or Alt + `):
+        // swallows ONLY the terminal non-modifier key so modifiers (e.g. Left Alt in Genshin) pass through cleanly.
+        if (activeCfg_.enabled && targetHasNonModifierKey() && matchesTargetExact(ops) &&
+            !isLookupSuppressedByHiddenGameCursor(ops)) {
+            const bool swallowKey = (modifierGroupIndex(vk) < 0);
+            if (!firedThisHold_) {
+                firedThisHold_ = true;
+                cancelPendingHold(ops);
+                if (swallowKey) swallowedTargetKeyVk_ = vk;
+                if (regionDragActive_ && !regionDragOverlayShown_) regionDragCancelled_ = true;
+                HookEvent trig{};
+                trig.kind = HookEventKind::Trigger;
+                trig.point = ops.getCursorPos ? ops.getCursorPos(ops.ctx) : PointI{};
+                emitEvent(ops, trig);
+            }
+            return swallowKey;
+        }
+
         evaluateHoldState(vk, ops);
     } else {
         bool stillDownOtherSide = false;
@@ -637,6 +792,10 @@ bool HotkeyStateMachine::handleKey(const KeyEvent& ev, const HotkeyOps& ops) {
             pressedCount_ = std::max(0, pressedCount_ - 1);
         }
         bool swallowUp = false;
+        if (!stillDownOtherSide && isTargetVk(vk) && swallowedTargetKeyVk_ == vk) {
+            swallowedTargetKeyVk_ = 0;
+            swallowUp = true;
+        }
         if (!stillDownOtherSide && isParaShortcutVk(vk)) {
             paraShortcutFired_ = false;
             if (swallowedParaKeyVk_ == vk) {
@@ -651,8 +810,15 @@ bool HotkeyStateMachine::handleKey(const KeyEvent& ev, const HotkeyOps& ops) {
                 swallowUp = true;
             }
         }
-        if (pressedCount_ == 0) { firedThisHold_ = false; contaminated_ = false; paraShortcutFired_ = false; captionShortcutFired_ = false; }
-        else if (!stillDownOtherSide && isTargetVk(vk)) firedThisHold_ = false;
+        if (pressedCount_ == 0) {
+            firedThisHold_ = false;
+            contaminated_ = false;
+            swallowedTargetKeyVk_ = 0;
+            paraShortcutFired_ = false;
+            captionShortcutFired_ = false;
+        } else if (!stillDownOtherSide && isTargetVk(vk)) {
+            firedThisHold_ = false;
+        }
         evaluateHoldState(0, ops);
         if (swallowUp) return true;
     }
@@ -687,7 +853,8 @@ bool HotkeyStateMachine::handleRegionDragBtn(int vk, bool down, PointI pt, const
     const uint64_t now = safeNow(ops);
     if (down) {
         if (!activeCfg_.enabled || !activeCfg_.paragraphEnabled ||
-            activeCfg_.paraDragBtnVk != static_cast<uint8_t>(vk)) {
+            activeCfg_.paraDragBtnVk != static_cast<uint8_t>(vk) ||
+            isBareMouseDragSuppressed(ops)) {
             return false;
         }
         pruneStaleKeys(now, 0, ops);
@@ -834,6 +1001,12 @@ bool HotkeyStateMachine::handleMouse(const MouseEvent& ev, const HotkeyOps& ops)
         if (down) {
             cancelPendingHold(ops);
             tryDismissPopup(DismissReason::ClickOutside, ops, &pt, false);
+        } else if (inCardClickGen_ != 0 && ops.readPopupSnapshot) {
+            PopupSnapshot snap;
+            if (ops.readPopupSnapshot(ops.ctx, snap) && snap.visible &&
+                snap.showGeneration == inCardClickGen_ && snap.cardRect.contains(pt.x, pt.y, 6, 6)) {
+                inCardClickPt_ = pt;
+            }
         }
     } else if (ev.button == MouseButton::Left) {
         if (handleRegionDragBtn(KeyCode::LButton, down, pt, ops)) return true;
@@ -848,6 +1021,12 @@ bool HotkeyStateMachine::handleMouse(const MouseEvent& ev, const HotkeyOps& ops)
             }
             cancelPendingHold(ops);
             tryDismissPopup(DismissReason::ClickOutside, ops, &pt, false);
+        } else if (inCardClickGen_ != 0 && ops.readPopupSnapshot) {
+            PopupSnapshot snap;
+            if (ops.readPopupSnapshot(ops.ctx, snap) && snap.visible &&
+                snap.showGeneration == inCardClickGen_ && snap.cardRect.contains(pt.x, pt.y, 6, 6)) {
+                inCardClickPt_ = pt;
+            }
         }
     }
     return false;

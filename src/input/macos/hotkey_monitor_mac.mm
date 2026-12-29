@@ -183,6 +183,7 @@ struct HotkeyMonitor::Impl {
     const TestHooks* testHooks = nullptr;
     std::atomic<bool> running{ false };
     std::atomic<bool> appEnabled{ true };
+    std::atomic<bool> snipActive{ false };
     std::atomic<int> trackpadGestureMode{ 1 }; // 0=off, 1=quicklook, 2=force_click
     bool hasGestureTapMask = false;
     std::atomic<uint64_t> threadId{ 0 };
@@ -224,6 +225,7 @@ struct HotkeyMonitor::Impl {
     }
 
     void tryEmitTrackpadLookup(const char* sourceTag, PointI pt, uint64_t cooldownMs) {
+        if (CGCursorIsVisible() == 0) return;
         const uint64_t now = platform::monotonicMs();
         uint64_t prev = lastGestureTriggerMs.load(std::memory_order_acquire);
         while (true) {
@@ -259,7 +261,7 @@ struct HotkeyMonitor::Impl {
             rawSelf->globalPressureMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskPressure
                 handler:^(NSEvent* ev) {
                     if (!alive->load(std::memory_order_acquire)) return;
-                    if (!rawSelf->appEnabled.load(std::memory_order_acquire)) return;
+                    if (!rawSelf->appEnabled.load(std::memory_order_acquire) || CGCursorIsVisible() == 0) return;
                     const int mode = rawSelf->trackpadGestureMode.load(std::memory_order_acquire);
                     if (mode != 1 && mode != 2) return;
                     const int stage = static_cast<int>(ev.stage);
@@ -282,7 +284,7 @@ struct HotkeyMonitor::Impl {
             rawSelf->localPressureMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskPressure
                 handler:^NSEvent*(NSEvent* ev) {
                     if (!alive->load(std::memory_order_acquire)) return ev;
-                    if (!rawSelf->appEnabled.load(std::memory_order_acquire)) return ev;
+                    if (!rawSelf->appEnabled.load(std::memory_order_acquire) || CGCursorIsVisible() == 0) return ev;
                     const int mode = rawSelf->trackpadGestureMode.load(std::memory_order_acquire);
                     if (mode != 1 && mode != 2) return ev;
                     const int stage = static_cast<int>(ev.stage);
@@ -450,7 +452,7 @@ struct HotkeyMonitor::Impl {
             }
             return event;
         }
-        if (!self->appEnabled.load(std::memory_order_acquire)) {
+        if (!self->appEnabled.load(std::memory_order_acquire) || CGCursorIsVisible() == 0) {
             return event;
         }
         const int mode = self->trackpadGestureMode.load(std::memory_order_acquire);
@@ -676,7 +678,27 @@ struct HotkeyMonitor::Impl {
                     CFRelease(up);
                 }
             },
-            this
+            this,
+            [](void* ctx) -> bool {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->isCursorVisible) return s->testHooks->isCursorVisible(s->testHooks->ctx);
+                return CGCursorIsVisible() != 0;
+            },
+            [](void* ctx) -> bool {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->isFullscreenGameActive) return s->testHooks->isFullscreenGameActive(s->testHooks->ctx);
+                return CGCursorIsVisible() == 0;
+            },
+            [](void* ctx, PointI pt) -> bool {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->isCursorCenterWarp) return s->testHooks->isCursorCenterWarp(s->testHooks->ctx, pt);
+                return false;
+            },
+            [](void* ctx) -> bool {
+                auto* s = static_cast<Impl*>(ctx);
+                if (s->testHooks && s->testHooks->isSnipActive) return s->testHooks->isSnipActive(s->testHooks->ctx);
+                return s->snipActive.load(std::memory_order_acquire);
+            }
         };
     }
 
@@ -1031,6 +1053,10 @@ void HotkeyMonitor::updatePopupState(bool visible, const RectI& cardRect, const 
             CFRunLoopWakeUp(impl_->runLoop);
         }
     }
+}
+
+void HotkeyMonitor::setSnipActive(bool active) {
+    if (impl_) impl_->snipActive.store(active, std::memory_order_release);
 }
 
 uint64_t HotkeyMonitor::hookThreadId() const {

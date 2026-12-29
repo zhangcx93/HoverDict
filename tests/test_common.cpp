@@ -303,7 +303,7 @@ void testConfigSerializationAndMigration() {
     out.holdMs = 245; out.uiLanguage = "tr"; out.targetLanguage = "Turkish";
     out.sourceLanguages = { "en", "zh", "tr" };
     out.onboardingCompleted = true; out.historyEnabled = false;
-    out.launchAtStartup = true; out.startMinimized = true;
+    out.launchAtStartup = true; out.startMinimized = true; out.runAsAdmin = true;
     out.autoCheckUpdates = false; out.highlightPickedWord = false;
     out.trackpadLookupGesture = "three_finger_tap";
     out.paragraphTranslateEnabled = true;
@@ -316,7 +316,7 @@ void testConfigSerializationAndMigration() {
     EXPECT_TRUE(loadConfig(cfgPath, in));
     EXPECT_TRUE(in.holdMs == 245 && in.uiLanguage == "tr" && in.targetLanguage == "Turkish");
     EXPECT_EQ(in.sourceLanguages, (std::vector<std::string>{ "en", "zh", "tr" }));
-    EXPECT_TRUE(in.onboardingCompleted && in.launchAtStartup && in.startMinimized && in.paragraphTranslateEnabled);
+    EXPECT_TRUE(in.onboardingCompleted && in.launchAtStartup && in.startMinimized && in.runAsAdmin && in.paragraphTranslateEnabled);
     EXPECT_FALSE(in.historyEnabled || in.autoCheckUpdates || in.highlightPickedWord);
     EXPECT_EQ(in.trackpadLookupGesture, std::string("quicklook"));
     EXPECT_EQ(in.paragraphDragVks, (std::vector<int>{ KeyCode::Alt, KeyCode::RButton }));
@@ -325,7 +325,7 @@ void testConfigSerializationAndMigration() {
 
     out.holdMs = 315; out.targetLanguage = "Japanese";
     out.historyEnabled = true; out.highlightPickedWord = true;
-    out.launchAtStartup = false; out.startMinimized = false;
+    out.launchAtStartup = false; out.startMinimized = false; out.runAsAdmin = false;
     out.paragraphTranslateEnabled = false;
     out.paragraphDragVks.clear(); out.paragraphShortcutVks.clear();
     EXPECT_TRUE(saveConfig(cfgPath, out) && !fileExistsW(cfgPath + L".tmp"));
@@ -334,7 +334,7 @@ void testConfigSerializationAndMigration() {
     EXPECT_TRUE(loadConfig(cfgPath, in2));
     EXPECT_TRUE(in2.holdMs == 315 && in2.targetLanguage == "Japanese");
     EXPECT_TRUE(in2.historyEnabled && in2.highlightPickedWord);
-    EXPECT_FALSE(in2.launchAtStartup || in2.startMinimized || in2.paragraphTranslateEnabled);
+    EXPECT_FALSE(in2.launchAtStartup || in2.startMinimized || in2.runAsAdmin || in2.paragraphTranslateEnabled);
     EXPECT_TRUE(in2.paragraphDragVks.empty() && in2.paragraphShortcutVks.empty());
     removeFileIfExistsW(cfgPath);
 
@@ -457,6 +457,17 @@ void testStartupRegistration() {
     EXPECT_TRUE(syncStartupRegistrationInReg(testRunKey, testAppKey, testVal, L"", false, true, &err));
     EXPECT_FALSE(readStartupCommandFromReg(testRunKey, testVal, readCmd));
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\HoverDict_UnitTest_Startup");
+
+    const std::wstring taskXml = buildElevatedStartupTaskXml(
+        L"C:\\Games & Apps\\HoverDict\\HoverDict.exe", L"S-1-5-21-100-200-300-1001");
+    EXPECT_TRUE(taskXml.find(L"<RunLevel>HighestAvailable</RunLevel>") != std::wstring::npos);
+    EXPECT_TRUE(taskXml.find(L"<LogonType>InteractiveToken</LogonType>") != std::wstring::npos);
+    EXPECT_TRUE(taskXml.find(L"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>") != std::wstring::npos);
+    EXPECT_TRUE(taskXml.find(L"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>") != std::wstring::npos);
+    EXPECT_TRUE(taskXml.find(L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") != std::wstring::npos);
+    EXPECT_TRUE(taskXml.find(L"<Priority>4</Priority>") != std::wstring::npos);
+    EXPECT_TRUE(taskXml.find(L"C:\\Games &amp; Apps\\HoverDict\\HoverDict.exe") != std::wstring::npos);
+    EXPECT_TRUE(taskXml.find(L"<UserId>S-1-5-21-100-200-300-1001</UserId>") != std::wstring::npos);
 #elif defined(__APPLE__)
     const std::string plist = buildMacLaunchAgentPlist("com.hoverdict.app", "/Applications/HoverDict.app/Contents/MacOS/HoverDict");
     EXPECT_TRUE(plist.find("<string>com.hoverdict.app</string>") != std::string::npos);

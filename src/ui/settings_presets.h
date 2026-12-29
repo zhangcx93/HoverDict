@@ -87,6 +87,7 @@ enum ActionKind : int {
     ACT_TOGGLE_HIGHLIGHT_WORD,
     ACT_TOGGLE_LAUNCH_STARTUP,
     ACT_TOGGLE_START_MINIMIZED,
+    ACT_TOGGLE_RUN_AS_ADMIN,
     ACT_TOGGLE_AUTOREAD,
     ACT_TOGGLE_AUTODISMISS,
     ACT_RUN_SETUP_GUIDE,
@@ -123,6 +124,8 @@ struct ShortcutPreset {
 inline const std::vector<ShortcutPreset>& shortcutPresets() {
     static const std::vector<ShortcutPreset> kPresets = {
         { L"Ctrl + Shift + Alt", { KeyCode::Control, KeyCode::Shift, KeyCode::Alt } },
+        { L"Alt + `",            { KeyCode::Alt, KeyCode::Grave } },
+        { L"F8",                 { KeyCode::F8 } },
         { L"Ctrl + Shift",       { KeyCode::Control, KeyCode::Shift } },
         { L"Ctrl + Alt",         { KeyCode::Control, KeyCode::Alt } },
         { L"Alt + Shift",        { KeyCode::Alt, KeyCode::Shift } },

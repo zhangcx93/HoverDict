@@ -617,5 +617,22 @@ bool launchDetachedSelfUpdate(const std::string& stagedDirUtf8,
     return true;
 }
 
+bool tryRelaunchCurrentProcessElevated(const std::wstring& extraArgs) {
+    std::wstring selfExeW = utf8ToWide(getCurrentExePathUtf8());
+    if (selfExeW.empty() || GetFileAttributesW(selfExeW.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    std::wstring workDirW = utf8ToWide(getExeDirUtf8());
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = selfExeW.c_str();
+    sei.lpParameters = extraArgs.empty() ? nullptr : extraArgs.c_str();
+    sei.lpDirectory = workDirW.empty() ? nullptr : workDirW.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&sei) != FALSE;
+}
+
 } // namespace platform
 } // namespace hoverdict

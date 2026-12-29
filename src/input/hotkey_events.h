@@ -154,6 +154,10 @@ struct HotkeyOps {
     uint32_t (*getDpiAtPoint)(void* ctx, PointI pt) = nullptr;
     void (*replayMouseClick)(void* ctx, int mouseVk) = nullptr;
     void* ctx = nullptr;
+    bool (*isCursorVisible)(void* ctx) = nullptr;
+    bool (*isFullscreenGameActive)(void* ctx) = nullptr;
+    bool (*isCursorCenterWarp)(void* ctx, PointI pt) = nullptr;
+    bool (*isSnipActive)(void* ctx) = nullptr;
 };
 
 } // namespace hoverdict

@@ -196,6 +196,7 @@ void SettingsWindow::populateFromConfig(const AppConfig& cfg) {
     ui::setEditTextUtf8(edHoldMs_, std::to_string(cfg.holdMs));
     launchAtStartup_ = cfg.launchAtStartup;
     startMinimized_ = cfg.startMinimized;
+    runAsAdmin_ = cfg.runAsAdmin;
     historyEnabled_ = cfg.historyEnabled;
     highlightWord_ = cfg.highlightPickedWord;
     autoCheckUpdates_ = cfg.autoCheckUpdates;
@@ -398,6 +399,7 @@ AppConfig SettingsWindow::buildDraftConfig() const {
     cfg.ttsCloudVoice = readEditOr(edTtsCloudVoice_, cfg.ttsCloudVoice);
     cfg.launchAtStartup = launchAtStartup_;
     cfg.startMinimized = startMinimized_;
+    cfg.runAsAdmin = runAsAdmin_;
     cfg.historyEnabled = historyEnabled_;
     cfg.highlightPickedWord = highlightWord_;
     cfg.autoCheckUpdates = autoCheckUpdates_;
@@ -614,6 +616,7 @@ bool SettingsWindow::computeHasPendingChanges(const AppConfig& d, bool pendingAi
            d.holdMs != clampHoldMs(savedCfg_.holdMs) ||
            launchAtStartup_ != savedCfg_.launchAtStartup ||
            startMinimized_ != savedCfg_.startMinimized ||
+           runAsAdmin_ != savedCfg_.runAsAdmin ||
            historyEnabled_ != savedCfg_.historyEnabled ||
            highlightWord_ != savedCfg_.highlightPickedWord ||
            trackpadLookupGesture_ != savedCfg_.trackpadLookupGesture ||

@@ -15,6 +15,7 @@ struct LaunchOptions {
     bool forceOnboarding = false;
     bool cliMinimized = false;
     bool cliShow = false;
+    bool uacDeclinedAtBoot = false;
 };
 
 struct OfflinePayload {

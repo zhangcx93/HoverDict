@@ -38,8 +38,9 @@ bool resolveStartMinimized(bool cfgStartMinimized, bool cliMinimized,
     return cfgStartMinimized;
 }
 
-bool syncStartupRegistration(bool enable, bool clearDisabledApproval, std::string* outErr) {
-    return platform::syncStartupRegistrationPlatform(enable, clearDisabledApproval, outErr);
+bool syncStartupRegistration(bool enable, bool clearDisabledApproval,
+                             std::string* outErr, bool runAsAdmin) {
+    return platform::syncStartupRegistrationPlatform(enable, clearDisabledApproval, outErr, runAsAdmin);
 }
 
 } // namespace hoverdict

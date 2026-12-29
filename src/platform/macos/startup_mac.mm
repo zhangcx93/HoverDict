@@ -59,7 +59,8 @@ std::string buildMacLaunchAgentPlist(const std::string& label, const std::string
 
 namespace platform {
 
-bool syncStartupRegistrationPlatform(bool enable, bool /*clearDisabledApproval*/, std::string* outErr) {
+bool syncStartupRegistrationPlatform(bool enable, bool /*clearDisabledApproval*/,
+                                     std::string* outErr, bool /*runAsAdmin*/) {
     @autoreleasepool {
         // Always clean up any legacy LaunchAgent plist so macOS does not display duplicate
         // "Background Items Added" entries alongside SMAppService.

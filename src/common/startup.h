@@ -40,6 +40,11 @@ bool syncStartupRegistrationInReg(const wchar_t* runSubkey,
                                   bool enable,
                                   bool clearDisabledApproval,
                                   std::string* outErr = nullptr);
+
+// Builds a Windows Task Scheduler v1.2 XML definition for zero-UAC ONLOGON interactive startup
+// at Normal desktop priority without battery/72-hour termination limits.
+std::wstring buildElevatedStartupTaskXml(const std::wstring& exePath,
+                                         const std::wstring& userSid);
 #endif
 
 #ifdef __APPLE__
@@ -47,9 +52,10 @@ bool syncStartupRegistrationInReg(const wchar_t* runSubkey,
 std::string buildMacLaunchAgentPlist(const std::string& label, const std::string& exePath);
 #endif
 
-// Cross-platform login startup sync (Windows HKCU Run / macOS LaunchAgent plist).
+// Cross-platform login startup sync (Windows HKCU Run or ONLOGON Scheduled Task; macOS SMAppService / LaunchAgent).
 bool syncStartupRegistration(bool enable,
                              bool clearDisabledApproval = false,
-                             std::string* outErr = nullptr);
+                             std::string* outErr = nullptr,
+                             bool runAsAdmin = false);
 
 } // namespace hoverdict

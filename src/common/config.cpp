@@ -90,6 +90,7 @@ void visitAppScalarFields(Cfg& c, const F& f) {
     f.enumField("trackpad_lookup_gesture", c.trackpadLookupGesture, { "quicklook", "three_finger_tap", "force_click", "off" });
     f.field("launch_at_startup", c.launchAtStartup);
     f.field("start_minimized", c.startMinimized);
+    f.field("run_as_admin", c.runAsAdmin);
     f.field("auto_check_updates", c.autoCheckUpdates);
     f.enumField("caption_source", c.captionSource, { "system", "mic", "both" });
     f.enumField("caption_display_mode", c.captionDisplayMode, { "orig", "trans", "bilingual" });

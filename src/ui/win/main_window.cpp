@@ -37,6 +37,17 @@ bool MainWindow::initD2D() {
     return surf_.ensureRenderTarget();
 }
 
+void MainWindow::refreshElevatedGameBanner() {
+    if (platform::win32::isCurrentProcessElevated() ||
+        platform::win32::hasCurrentProcessUiAccess()) {
+        elevatedGameDetected_ = false;
+        return;
+    }
+    if (!elevatedGameDetected_ && platform::win32::hasRunningElevatedGameWindow()) {
+        elevatedGameDetected_ = true;
+    }
+}
+
 void MainWindow::updateThemeAndTitlebar() {
     dark_ = ui::resolveDarkTheme(cfg_.theme);
     const auto pal = ui::getPalette(dark_);
@@ -188,6 +199,7 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
     cfg_ = cfg;
     totalDictEntries_ = totalDictEntries;
     hasTouchpad_ = platform::detectTouchpadCapabilities().hasTouchpad;
+    refreshElevatedGameBanner();
     history_ = history;
     cbs_ = std::move(cbs);
     if (!initD2D()) return false;
@@ -216,6 +228,7 @@ bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictE
     appIcons_.applyTo(hwnd_);
     chrome_.attach(hwnd_);
     syncHistoryPills();
+    refreshElevatedGameBanner();
     updateThemeAndTitlebar();
     updateSearchEditFontAndLayout();
     rebuildContentLayouts();
@@ -236,6 +249,7 @@ void MainWindow::destroy() {
 
 void MainWindow::showAndFocus() {
     if (!hwnd_) return;
+    refreshElevatedGameBanner();
     if (!isVisible()) {
         clearSearchEditSilently();
         clearDisplayState();
@@ -265,6 +279,7 @@ void MainWindow::updateConfig(const AppConfig& cfg, size_t totalDictEntries) {
     cfg_ = cfg;
     totalDictEntries_ = totalDictEntries;
     hasTouchpad_ = platform::detectTouchpadCapabilities().hasTouchpad;
+    refreshElevatedGameBanner();
     if (!cfg_.historyEnabled && selectedHistoryId_ != 0) {
         clearDisplayState();
     }
@@ -474,6 +489,7 @@ void MainWindow::hitTest(float x, float y, int& outCtrl, int& outPillIdx, bool& 
     float ys = y + scrollY_;
     const HitEntry bodyHits[] = {
         { &setupGuideBtnRect_,   CtrlSetupGuide,      !setupGuideBtnRect_.empty() },
+        { &adminGameBtnRect_,    CtrlEnableAdmin,     !adminGameBtnRect_.empty() },
         { &wordSpeakerRect_,     CtrlWordSpeaker,     !wordSpeakerRect_.empty() },
         { &sentSpeakerRect_,     CtrlSentSpeaker,     !sentSpeakerRect_.empty() },
         { &copyResultRect_,      CtrlCopyResult,      !copyResultRect_.empty() },
@@ -764,6 +780,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (ctrl == CtrlSnipTop) { if (cbs_.onStartSnip) cbs_.onStartSnip(); }
             else if (ctrl == CtrlLiveCaptionTop) { if (cbs_.onToggleLiveCaption) cbs_.onToggleLiveCaption(); }
             else if (ctrl == CtrlSetupGuide) { if (cbs_.onOpenOnboarding) cbs_.onOpenOnboarding(); }
+            else if (ctrl == CtrlEnableAdmin) { if (cbs_.onEnableAdminMode) cbs_.onEnableAdminMode(); }
             else if (ctrl == CtrlGenerateAi) requestOnDemandAi();
             else if (ctrl == CtrlWordSpeaker && cbs_.onSpeak) {
                 activeEncounterSpeakerIdx_ = -1;
