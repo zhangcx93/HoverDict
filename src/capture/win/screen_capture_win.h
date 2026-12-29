@@ -38,15 +38,19 @@ public:
 
 private:
     bool isMonitorHdr(const std::wstring& deviceName);
+    float queryMonitorSdrWhiteScale(const std::wstring& deviceName);
+    bool ensureDeviceForMonitor(const std::wstring& deviceName, RectI& outDesktopRect);
     bool ensureDuplicatorForMonitor(HMONITOR hMon, const std::wstring& deviceName);
     void releaseDuplicator(bool resetDevice = false);
-    bool copyTextureRoiToImage(ID3D11Texture2D* srcTex, const RectI& roi, CapturedImage& outImg);
+    bool copyTextureRoiToImage(ID3D11Texture2D* srcTex, const RectI& roi, float sdrWhiteScale, CapturedImage& outImg);
     bool acquireFreshDxgiFrame(int maxAttempts, uint64_t maxBudgetMs, UINT firstTimeoutMs,
                                Microsoft::WRL::ComPtr<ID3D11Texture2D>& outTex, bool& outTimedOut);
-    void updateCachedFrame(ID3D11Texture2D* srcTex, bool allowCreate, bool isFullscreen);
-    bool tryCaptureDxgi(const RectI& roi, CapturedImage& outImg);
-    bool tryCopyRecentCachedFullscreenFrame(const RectI& roi, CapturedImage& outImg);
-    bool captureBitBlt(const RectI& roi, CapturedImage& outImg);
+    void updateCachedFrame(ID3D11Texture2D* srcTex, bool allowCreate, HWND cacheOwnerHwnd);
+    bool tryCaptureWgc(HMONITOR hMon, const std::wstring& deviceName, const RectI& roi,
+                       bool isHdr, float sdrWhiteScale, HWND cacheOwnerHwnd, CapturedImage& outImg);
+    bool tryCaptureDxgi(const RectI& roi, float sdrWhiteScale, HWND cacheOwnerHwnd, CapturedImage& outImg);
+    bool tryCopyRecentCachedFullscreenFrame(const RectI& roi, float sdrWhiteScale, HWND expectedHwnd, CapturedImage& outImg);
+    bool captureBitBlt(const RectI& roi, CapturedImage& outImg, bool allowCaptureBlt = true);
     bool captureWindowFallback(int cursorX, int cursorY, const RectI& roi, CapturedImage& outImg);
     bool captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
                            const RectI* explicitRegion, CapturedImage& outImg,
@@ -58,6 +62,7 @@ private:
     std::atomic<uint64_t> invalidGen_{ 0 };
     uint64_t appliedGen_ = 0;
     std::map<std::wstring, bool> monitorHdrCache_;
+    std::map<std::wstring, float> monitorSdrWhiteCache_;
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;

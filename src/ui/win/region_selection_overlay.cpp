@@ -66,7 +66,7 @@ bool RegionSelectionOverlay::create(HINSTANCE hInst) {
         kBoxClassName, L"HoverDictRegionBox", WS_POPUP,
         0, 0, 1, 1, nullptr, nullptr, hInst, this);
     veilHwnd_ = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         kVeilClassName, L"HoverDictSnipVeil", WS_POPUP,
         0, 0, 1, 1, nullptr, nullptr, hInst, this);
     hintHwnd_ = CreateWindowExW(
@@ -333,9 +333,7 @@ void RegionSelectionOverlay::startSnipMode(UiLang uiLang, bool dark) {
     const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
 
-    SetWindowPos(veilHwnd_, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
-    SetForegroundWindow(veilHwnd_);
-    SetFocus(veilHwnd_);
+    SetWindowPos(veilHwnd_, HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     showHintPill(uiLang, dark);
 }
 
@@ -369,6 +367,8 @@ LRESULT RegionSelectionOverlay::handleHintMessage(UINT msg, WPARAM wParam, LPARA
 
 LRESULT RegionSelectionOverlay::handleVeilMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
         case WM_SETCURSOR:
             SetCursor(LoadCursorW(nullptr, IDC_CROSS));
             return TRUE;

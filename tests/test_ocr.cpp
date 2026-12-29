@@ -5,7 +5,11 @@
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
 #include "ocr/cjk_glyph_matcher.h"
+#include "ocr/ocr_game_preprocess.h"
 #include "ocr/ocr_internal.h"
+#ifdef _WIN32
+#include "ocr/win/winrt_ocr.h"
+#endif
 #include "ocr/selectable_text_picker.h"
 #include "ocr/sentence_extractor.h"
 
@@ -691,4 +695,71 @@ void testCjkGlyphMatcherAndLookAlikes() {
     blank.cursorX = 60; blank.cursorY = 50;
     blank.bgra.assign(static_cast<size_t>(120) * 100 * 4, 240);
     EXPECT_FALSE(cachedMatcher.matchAtCursor(blank).valid);
+
+    // Outlined game subtitle fill-isolation over bright textured 3D background
+    CapturedImage noisySky = blank;
+    noisySky.width = 320; noisySky.height = 96; noisySky.cursorX = 160; noisySky.cursorY = 48;
+    noisySky.bgra.resize(static_cast<size_t>(320) * 96 * 4);
+    for (int y = 0; y < 96; ++y) {
+        for (int x = 0; x < 320; ++x) {
+            const uint8_t v = static_cast<uint8_t>(192 + ((x * 13 + y * 29) % 48));
+            uint8_t* p = noisySky.bgra.data() + (static_cast<size_t>(y) * 320 + x) * 4;
+            p[0] = static_cast<uint8_t>(v - 10); p[1] = v; p[2] = std::min<int>(255, v + 8); p[3] = 255;
+        }
+    }
+    CapturedImage isolated;
+    EXPECT_FALSE(tryBuildOutlinedSubtitleStrip(noisySky, isolated));
+
+    // Stamp synthetic white-fill + dark-outline glyph bars across cursor neighborhood
+    auto putPx = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+        if (x < 0 || x >= 320 || y < 0 || y >= 96) return;
+        uint8_t* p = noisySky.bgra.data() + (static_cast<size_t>(y) * 320 + x) * 4;
+        p[0] = b; p[1] = g; p[2] = r; p[3] = 255;
+    };
+    for (int gx = 120; gx <= 200; gx += 16) {
+        for (int y = 34; y <= 62; ++y) {
+            for (int x = gx - 3; x <= gx + 3; ++x) putPx(x, y, 22, 22, 28);
+        }
+        for (int y = 36; y <= 60; ++y) {
+            for (int x = gx - 1; x <= gx + 1; ++x) putPx(x, y, 248, 248, 250);
+        }
+    }
+    EXPECT_TRUE(tryBuildOutlinedSubtitleStrip(noisySky, isolated) && isolated.valid());
+    const uint8_t* corePx = isolated.bgra.data() + (static_cast<size_t>(48 - isolated.screenY) * isolated.width + (152 - isolated.screenX)) * 4;
+    const uint8_t* bgPx   = isolated.bgra.data() + (static_cast<size_t>(12) * isolated.width + 12) * 4;
+    EXPECT_TRUE(corePx[0] <= 40 && bgPx[0] == 255);
+
+#ifdef _WIN32
+    {
+        CapturedImage subImg = renderTestTextBitmap(520, 120, RGB(218, 214, 202), RGB(250, 250, 252),
+                                                    L"Segoe UI", 24, FW_SEMIBOLD, L"Traveler adventure awaits", true, 96);
+        subImg.cursorX = 255; subImg.cursorY = 60;
+        CapturedImage subStrip;
+        EXPECT_TRUE(tryBuildOutlinedSubtitleStrip(subImg, subStrip) && subStrip.valid());
+        WinrtOcrEngine ocrEng;
+        OcrPickupOptions ocrOpts;
+        ocrOpts.sourceLanguages = { "en" };
+        OcrHit ocrHit = ocrEng.recognizeAtCursor(subImg, [](const std::string& w) { return w == "adventure" || w == "traveler"; }, ocrOpts);
+        EXPECT_TRUE(ocrHit.found && !ocrHit.word.empty());
+
+        // White outlined subtitle over pure white snowfield must still isolate cleanly
+        CapturedImage snowImg = renderTestTextBitmap(520, 120, RGB(248, 250, 252), RGB(250, 250, 252),
+                                                     L"Segoe UI", 24, FW_SEMIBOLD, L"Traveler adventure awaits", true, 96);
+        snowImg.cursorX = 255; snowImg.cursorY = 60;
+        CapturedImage snowStrip;
+        EXPECT_TRUE(tryBuildOutlinedSubtitleStrip(snowImg, snowStrip) && snowStrip.valid());
+
+        // Dark non-outlined foreign-script ink on white paper must NOT trigger outlined-subtitle
+        // counter-space inversion (must defer cleanly to Vision Fallback)
+        CapturedImage arPaper = renderTestTextBitmap(520, 120, RGB(255, 255, 255), RGB(22, 22, 26),
+                                                     L"Segoe UI", 24, FW_NORMAL,
+                                                     L"\x0627\x0644\x0630\x0643\x0627\x0621 \x0627\x0644\x0627\x0635\x0637\x0646\x0627\x0639\x064A",
+                                                     false, 96);
+        arPaper.cursorX = 260; arPaper.cursorY = 60;
+        CapturedImage arStrip;
+        EXPECT_FALSE(tryBuildOutlinedSubtitleStrip(arPaper, arStrip));
+        OcrHit arHit = ocrEng.recognizeAtCursor(arPaper, [](const std::string&) { return false; }, ocrOpts);
+        EXPECT_FALSE(arHit.found);
+    }
+#endif
 }

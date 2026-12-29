@@ -1,10 +1,13 @@
 #include "platform/platform.h"
+#include "platform/win/win32_window_utils.h"
 #include "common/utf8.h"
 
 #include <windows.h>
 #include <objbase.h>
+#include <exdisp.h>
 #include <setupapi.h>
 #include <shellapi.h>
+#include <shldisp.h>
 #include <shlobj.h>
 
 #include <chrono>
@@ -92,7 +95,42 @@ std::string getResourceDirUtf8() {
 }
 
 std::string getUserDataDirUtf8() {
-    return getExeDirUtf8();
+    static std::once_flag sOnce;
+    static std::string sCachedDir;
+    std::call_once(sOnce, []() {
+        const std::string exeDir = getExeDirUtf8();
+        const std::wstring exeDirW = utf8ToWide(exeDir);
+        const std::wstring cfgW = exeDirW + L"\\config.json";
+        if (GetFileAttributesW(cfgW.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            HANDLE hCfg = CreateFileW(cfgW.c_str(), GENERIC_WRITE,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hCfg != INVALID_HANDLE_VALUE) {
+                CloseHandle(hCfg);
+                sCachedDir = exeDir;
+                return;
+            }
+        } else {
+            const std::wstring probeW = exeDirW + L"\\.hd_write_probe_" + std::to_wstring(GetCurrentProcessId());
+            HANDLE hProbe = CreateFileW(probeW.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (hProbe != INVALID_HANDLE_VALUE) {
+                CloseHandle(hProbe);
+                sCachedDir = exeDir;
+                return;
+            }
+        }
+        wchar_t appData[MAX_PATH]{};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appData)) &&
+            appData[0] != 0) {
+            std::wstring userW = std::wstring(appData) + L"\\HoverDict";
+            CreateDirectoryW(userW.c_str(), nullptr);
+            sCachedDir = wideToUtf8(userW);
+            return;
+        }
+        sCachedDir = exeDir;
+    });
+    return sCachedDir;
 }
 
 std::string getAppCacheDirUtf8() {
@@ -130,9 +168,92 @@ bool isSystemDarkMode() {
     return true;
 }
 
+bool isCursorVisible() {
+    return win32::isHardwareCursorVisible();
+}
+
+bool tryShellOpenViaDesktopExplorer(const std::wstring& targetW,
+                                    const std::wstring& argsW = L"",
+                                    const std::wstring& dirW = L"") {
+    if (!win32::isCurrentProcessElevated() || targetW.empty()) return false;
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool needUninit = (hrCo == S_OK || hrCo == S_FALSE);
+    bool launched = false;
+
+    IShellWindows* psw = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&psw))) && psw) {
+        VARIANT vEmpty{};
+        VariantInit(&vEmpty);
+        long hwndShell = 0;
+        IDispatch* dispDesktop = nullptr;
+        if (psw->FindWindowSW(&vEmpty, &vEmpty, SWC_DESKTOP, &hwndShell, SWFO_NEEDDISPATCH, &dispDesktop) == S_OK &&
+            dispDesktop) {
+            IShellBrowser* psb = nullptr;
+            IServiceProvider* psp = nullptr;
+            if (SUCCEEDED(dispDesktop->QueryInterface(IID_PPV_ARGS(&psp))) && psp) {
+                psp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&psb));
+                psp->Release();
+            }
+            if (psb) {
+                IShellView* psv = nullptr;
+                if (SUCCEEDED(psb->QueryActiveShellView(&psv)) && psv) {
+                    IDispatch* dispView = nullptr;
+                    if (SUCCEEDED(psv->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&dispView))) && dispView) {
+                        IShellFolderViewDual* psfvd = nullptr;
+                        if (SUCCEEDED(dispView->QueryInterface(IID_PPV_ARGS(&psfvd))) && psfvd) {
+                            IDispatch* dispApp = nullptr;
+                            if (SUCCEEDED(psfvd->get_Application(&dispApp)) && dispApp) {
+                                IShellDispatch2* psd = nullptr;
+                                if (SUCCEEDED(dispApp->QueryInterface(IID_PPV_ARGS(&psd))) && psd) {
+                                    BSTR bTarget = SysAllocString(targetW.c_str());
+                                    BSTR bArgs = argsW.empty() ? nullptr : SysAllocString(argsW.c_str());
+                                    BSTR bDir = dirW.empty() ? nullptr : SysAllocString(dirW.c_str());
+                                    BSTR bVerb = SysAllocString(L"open");
+                                    VARIANT vArgs{}, vDir{}, vVerb{}, vShow{};
+                                    VariantInit(&vArgs); VariantInit(&vDir);
+                                    if (bArgs) { vArgs.vt = VT_BSTR; vArgs.bstrVal = bArgs; }
+                                    if (bDir)  { vDir.vt = VT_BSTR;  vDir.bstrVal = bDir; }
+                                    vVerb.vt = VT_BSTR; vVerb.bstrVal = bVerb;
+                                    vShow.vt = VT_INT;  vShow.intVal = SW_SHOWNORMAL;
+                                    if (bTarget && bVerb && SUCCEEDED(psd->ShellExecute(bTarget, vArgs, vDir, vVerb, vShow))) {
+                                        launched = true;
+                                    }
+                                    if (bVerb) SysFreeString(bVerb);
+                                    if (bDir) SysFreeString(bDir);
+                                    if (bArgs) SysFreeString(bArgs);
+                                    if (bTarget) SysFreeString(bTarget);
+                                    psd->Release();
+                                }
+                                dispApp->Release();
+                            }
+                            psfvd->Release();
+                        }
+                        dispView->Release();
+                    }
+                    psv->Release();
+                }
+                psb->Release();
+            }
+            dispDesktop->Release();
+        }
+        psw->Release();
+    }
+    if (needUninit) CoUninitialize();
+    return launched;
+}
+
+bool tryRelaunchCurrentProcessDeElevated(const std::wstring& extraArgs) {
+    const std::wstring selfExeW = getCurrentExePathWinW();
+    if (selfExeW.empty() || GetFileAttributesW(selfExeW.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    return tryShellOpenViaDesktopExplorer(selfExeW, extraArgs, utf8ToWide(getExeDirUtf8()));
+}
+
 bool openPathInFileManager(const std::string& pathUtf8) {
     if (pathUtf8.empty()) return false;
     std::wstring w = utf8ToWide(pathUtf8);
+    if (tryShellOpenViaDesktopExplorer(w)) return true;
     HINSTANCE res = ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<intptr_t>(res) > 32;
 }
@@ -141,6 +262,7 @@ bool openUrlInBrowser(const std::string& urlUtf8) {
     std::string low = toLowerAscii(trimAscii(urlUtf8));
     if (low.rfind("https://", 0) != 0 && low.rfind("http://", 0) != 0) return false;
     std::wstring w = utf8ToWide(trimAscii(urlUtf8));
+    if (tryShellOpenViaDesktopExplorer(w)) return true;
     HINSTANCE res = ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<intptr_t>(res) > 32;
 }

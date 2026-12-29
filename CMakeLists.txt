@@ -147,6 +147,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/input/touchpad_gesture.cpp
     src/ocr/ocr_tokenizer.cpp
     src/ocr/ocr_quality.cpp
+    src/ocr/ocr_game_preprocess.cpp
     src/ocr/ocr_sentence_boundary.cpp
     src/ocr/ocr_paragraph.cpp
     src/ocr/sentence_extractor.cpp
@@ -329,6 +330,7 @@ if(HOVERDICT_BUILD_APP)
             src/qa/win/qa_ui_runner.cpp
             src/capture/win/screen_context_win.cpp
             src/capture/win/screen_capture_win.cpp
+            src/capture/win/wgc_capture_win.cpp
             src/ocr/win/winrt_ocr.cpp
             src/audio/win/tts_engine_win.cpp
             src/ui/win/design_system.cpp
@@ -402,6 +404,7 @@ if(HOVERDICT_BUILD_APP)
             endif()
 
             set_source_files_properties(
+                src/capture/win/wgc_capture_win.cpp
                 src/ocr/win/winrt_ocr.cpp
                 src/audio/win/tts_engine_win.cpp
                 PROPERTIES

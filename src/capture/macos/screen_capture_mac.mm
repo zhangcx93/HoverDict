@@ -181,7 +181,9 @@ void populateWindowContextAtPoint(int x, int y, const RectI& monitorRect,
 
                 NSNumber* layerNum = info[(__bridge NSString*)kCGWindowLayer];
                 int layer = layerNum ? [layerNum intValue] : 0;
-                if (layer != 0) continue;
+                // Native macOS apps use layer 0; SDL2/Unity/Unreal/CrossOver/GPTK borderless fullscreen
+                // games commonly raise their active window up to NSStatusWindowLevel (25).
+                if (layer < 0 || layer > 25) continue;
 
                 NSNumber* alphaNum = info[(__bridge NSString*)kCGWindowAlpha];
                 if (alphaNum && [alphaNum doubleValue] <= 0.01) continue;
@@ -200,6 +202,18 @@ void populateWindowContextAtPoint(int x, int y, const RectI& monitorRect,
                     static_cast<int>(std::lround(b.origin.y + b.size.height))
                 };
                 if (!wr.contains(x, y)) continue;
+                if (layer > 0) {
+                    NSString* ow = info[(__bridge NSString*)kCGWindowOwnerName];
+                    if ([ow isEqualToString:@"Dock"] || [ow isEqualToString:@"WindowManager"] ||
+                        [ow isEqualToString:@"SystemUIServer"] || [ow isEqualToString:@"Control Center"] ||
+                        [ow isEqualToString:@"Notification Center"]) {
+                        continue;
+                    }
+                    const bool covers90 = !monitorRect.empty() &&
+                        wr.width() >= (monitorRect.width() * 9) / 10 &&
+                        wr.height() >= (monitorRect.height() * 9) / 10;
+                    if (!covers90) continue;
+                }
 
                 if (winIdNum) outImg.targetRootHwnd = static_cast<uintptr_t>(wid);
                 outImg.foregroundHwnd = static_cast<uintptr_t>([pidNum intValue]);

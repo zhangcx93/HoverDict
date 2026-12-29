@@ -11,8 +11,8 @@
 
 namespace hoverdict {
 
-// Exact IEEE-754 binary16 -> linear HDR shoulder -> sRGB8 reference conversion.
-inline uint8_t fp16BitsToSrgb8Reference(uint16_t h) {
+// Exact IEEE-754 binary16 -> linear float decoder.
+inline float decodeFp16ToLinearFloat(uint16_t h) {
     uint32_t s = (h >> 15) & 0x1u, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu, f = 0;
     if (e == 0) {
         if (m == 0) f = s << 31;
@@ -28,10 +28,39 @@ inline uint8_t fp16BitsToSrgb8Reference(uint16_t h) {
     }
     float v = 0.0f;
     std::memcpy(&v, &f, 4);
+    return v;
+}
+
+inline uint8_t linearFloatToSrgb8(float v) {
+    if (!(v > 0.0f)) return 0;
+    v = std::min(1.0f, v);
+    const float sr = (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(sr * 255.0f)), 0, 255));
+}
+
+// Exact IEEE-754 binary16 -> linear HDR shoulder -> sRGB8 reference conversion (1.0 == 80 nits SDR paper white).
+inline uint8_t fp16BitsToSrgb8Reference(uint16_t h) {
+    float v = decodeFp16ToLinearFloat(h);
     if (!(v > 0.0f)) return 0;
     if (v > 1.0f) v = std::min(1.0f, v / (1.0f + (v - 1.0f) * 0.5f));
-    float sr = (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
-    return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(sr * 255.0f)), 0, 255));
+    return linearFloatToSrgb8(v);
+}
+
+// Per-monitor SDR-white-normalized scRGB FP16 -> sRGB8 conversion (`sdrWhiteScale = SDRWhiteLevel / 1000.0f`,
+// e.g. 2.5-4.0 for 200-320 nit Windows HDR desktops/games). Preserves exact `fp16BitsToSrgb8Reference` at 1.0f,
+// while preventing 80-300 nit HDR game scenes from clipping into 240-nit white dialogue subtitles.
+inline uint8_t fp16BitsToSrgb8Hdr(uint16_t h, float sdrWhiteScale) {
+    if (!(sdrWhiteScale > 1.02f)) return fp16BitsToSrgb8Reference(h);
+    const float v = decodeFp16ToLinearFloat(h);
+    if (!(v > 0.0f)) return 0;
+    if (!std::isfinite(v)) return 255;
+    const float x = v / std::clamp(sdrWhiteScale, 1.0f, 12.5f);
+    constexpr float kKnee = 0.82f;
+    constexpr float kHead = 1.0f - kKnee;
+    const float mapped = (x <= kKnee)
+        ? x
+        : (kKnee + kHead * ((x - kKnee) / (kHead + (x - kKnee))));
+    return linearFloatToSrgb8(mapped);
 }
 
 // O(1) 64 KB lookup table mapping every 16-bit FP16 channel directly to sRGB8 (eliminates ~19.3M std::pow calls on 4K HDR).
@@ -44,6 +73,24 @@ inline const uint8_t* fp16ToSrgb8Lut() {
         }
     });
     return sLut;
+}
+
+// Cached 64 KB LUT for the active monitor's `DISPLAYCONFIG_SDR_WHITE_LEVEL` scale (rebuilt only when slider scale changes).
+inline const uint8_t* fp16ToSrgb8HdrLut(float sdrWhiteScale) {
+    if (!(sdrWhiteScale > 1.02f)) return fp16ToSrgb8Lut();
+    const int quantKey = static_cast<int>(std::lround(std::clamp(sdrWhiteScale, 1.0f, 12.5f) * 20.0f));
+    static std::mutex sMu;
+    static int sCachedKey = -1;
+    static uint8_t sHdrLut[65536];
+    std::lock_guard<std::mutex> lk(sMu);
+    if (sCachedKey != quantKey) {
+        const float qScale = static_cast<float>(quantKey) / 20.0f;
+        for (uint32_t i = 0; i < 65536u; ++i) {
+            sHdrLut[i] = fp16BitsToSrgb8Hdr(static_cast<uint16_t>(i), qScale);
+        }
+        sCachedKey = quantKey;
+    }
+    return sHdrLut;
 }
 
 inline uint8_t fp16BitsToSrgb8(uint16_t h) {

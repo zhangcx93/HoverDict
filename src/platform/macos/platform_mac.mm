@@ -283,6 +283,10 @@ void setCurrentThreadLowPriority() {
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 }
 
+bool isCursorVisible() {
+    return CGCursorIsVisible() != 0;
+}
+
 ScopedThreadInit::ScopedThreadInit(bool /*comMta*/) : initialized_(false) {}
 ScopedThreadInit::~ScopedThreadInit() = default;
 

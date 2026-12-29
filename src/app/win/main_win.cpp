@@ -704,7 +704,7 @@ private:
                     });
                     tts_.checkLocalIdleUnload(platform::monotonicMs());
                     if (!wordHighlight_.isVisible()) {
-                        capture_.releaseIdleDuplicator(30000ULL);
+                        capture_.releaseIdleDuplicator(8000ULL);
                     }
                 }
                 return 0;

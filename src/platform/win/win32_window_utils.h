@@ -47,47 +47,283 @@ inline bool isDesktopOrTaskbarClass(const wchar_t* cls) {
                    wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0);
 }
 
-// Returns true when a system or third-party screenshot/snip overlay currently owns the foreground
-// so HoverDict never fights it for topmost Z-order or captures its dimmed freeze-frame veil.
-inline bool isSystemScreenshotForeground() {
-    HWND fg = GetForegroundWindow();
-    if (!fg) return false;
+inline bool isKnownGameEngineWindowClass(const wchar_t* cls) {
+    if (!cls || !*cls) return false;
+    static constexpr const wchar_t* kExactClasses[] = {
+        L"UnityWndClass", L"TankWindowClass", L"UnrealWindow", L"SDL_app",
+        L"GLFW30", L"CryENGINE", L"Valve001", L"Source2WndClass",
+        L"RiotWindowClass", L"grcWindow", L"Creation Kit", L"Skyrim Special Edition"
+    };
+    for (const wchar_t* c : kExactClasses) {
+        if (_wcsicmp(cls, c) == 0) return true;
+    }
+    return _wcsnicmp(cls, L"Anvil", 5) == 0 || _wcsnicmp(cls, L"REEngine", 8) == 0;
+}
+
+inline bool containsInsensitiveW(const wchar_t* hay, const wchar_t* needle) {
+    if (!hay || !needle || !*needle) return false;
+    const size_t nLen = wcslen(needle);
+    for (const wchar_t* p = hay; *p; ++p) {
+        if (_wcsnicmp(p, needle, nLen) == 0) return true;
+    }
+    return false;
+}
+
+inline bool isScreenshotOverlayClass(const wchar_t* cls) {
+    if (!cls || !*cls || isHoverDictOverlayClass(cls) || isDesktopOrTaskbarClass(cls)) return false;
+    return containsInsensitiveW(cls, L"SnapshotWnd") ||
+           containsInsensitiveW(cls, L"ScreenCapture") ||
+           containsInsensitiveW(cls, L"ScreenClip") ||
+           containsInsensitiveW(cls, L"Snipaste") ||
+           containsInsensitiveW(cls, L"PixPin");
+}
+
+inline bool windowCoversItsMonitor(HWND hwnd, RECT* outWr = nullptr) {
+    if (!hwnd) return false;
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return false;
+    if (outWr) *outWr = wr;
+    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    if (!hMon || !GetMonitorInfoW(hMon, &mi)) return false;
+    return wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
+           wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
+}
+
+inline bool isHardwareCursorVisible() {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    return !GetCursorInfo(&ci) || ((ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr);
+}
+
+inline bool isCursorPinnedNearWindowCenter(HWND hwnd, POINT pt, int tolPx = 14) {
+    if (!hwnd || isHardwareCursorVisible()) return false;
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return false;
+    const int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    if (w < 320 || h < 240) return false;
+    const int midX = wr.left + w / 2;
+    const int midY = wr.top + h / 2;
+    return (pt.x >= midX - tolPx && pt.x <= midX + tolPx &&
+            pt.y >= midY - tolPx && pt.y <= midY + tolPx);
+}
+
+inline bool isScreenshotProcessWindow(HWND hwnd, bool& outIsDedicatedSnipProc, bool& outIsImWithSnip) {
+    outIsDedicatedSnipProc = false;
+    outIsImWithSnip = false;
+    if (!hwnd) return false;
     DWORD pid = 0;
-    GetWindowThreadProcessId(fg, &pid);
+    GetWindowThreadProcessId(hwnd, &pid);
     if (pid == 0 || pid == GetCurrentProcessId()) return false;
 
-    struct CachedFgProbe {
-        HWND hwnd = nullptr;
+    struct CachedProcProbe {
         DWORD pid = 0;
-        bool matched = false;
+        bool dedicated = false;
+        bool imSnip = false;
     };
-    thread_local CachedFgProbe sCache{};
-    if (sCache.hwnd == fg && sCache.pid == pid) return sCache.matched;
+    thread_local CachedProcProbe sCache{};
+    if (sCache.pid == pid) {
+        outIsDedicatedSnipProc = sCache.dedicated;
+        outIsImWithSnip = sCache.imSnip;
+        return outIsDedicatedSnipProc || outIsImWithSnip;
+    }
 
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) {
-        sCache = { fg, pid, false };
+        sCache = { pid, false, false };
         return false;
     }
     wchar_t pathBuf[MAX_PATH * 2]{};
     DWORD len = static_cast<DWORD>(std::size(pathBuf));
-    bool matched = false;
+    bool dedicated = false, imSnip = false;
     if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &len) && len > 0) {
         const wchar_t* base = pathBuf;
         for (DWORD i = 0; i < len; ++i) {
             if (pathBuf[i] == L'\\' || pathBuf[i] == L'/') base = pathBuf + i + 1;
         }
-        static constexpr const wchar_t* kSnipTools[] = {
+        static constexpr const wchar_t* kDedicatedSnipTools[] = {
             L"ScreenClippingHost.exe", L"SnippingTool.exe", L"Snipaste.exe",
-            L"PixPin.exe", L"ShareX.exe", L"Flameshot.exe", L"Greenshot.exe"
+            L"PixPin.exe", L"ShareX.exe", L"Flameshot.exe", L"Greenshot.exe",
+            L"Lightshot.exe", L"PicPick.exe", L"FSCapture.exe"
         };
-        for (const wchar_t* name : kSnipTools) {
-            if (_wcsicmp(base, name) == 0) { matched = true; break; }
+        for (const wchar_t* name : kDedicatedSnipTools) {
+            if (_wcsicmp(base, name) == 0) { dedicated = true; break; }
+        }
+        if (!dedicated) {
+            static constexpr const wchar_t* kImWithSnipTools[] = {
+                L"WeChat.exe", L"Weixin.exe", L"WeChatAppEx.exe", L"WXWork.exe",
+                L"QQ.exe", L"TIM.exe", L"Feishu.exe", L"Lark.exe", L"DingTalk.exe", L"Telegram.exe"
+            };
+            for (const wchar_t* name : kImWithSnipTools) {
+                if (_wcsicmp(base, name) == 0) { imSnip = true; break; }
+            }
         }
     }
     CloseHandle(hProc);
-    sCache = { fg, pid, matched };
-    return matched;
+    sCache = { pid, dedicated, imSnip };
+    outIsDedicatedSnipProc = dedicated;
+    outIsImWithSnip = imSnip;
+    return dedicated || imSnip;
+}
+
+inline bool isActiveScreenshotOverlayWindow(HWND hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd) || isWindowCloaked(hwnd)) return false;
+    wchar_t cls[96]{};
+    GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    if (isHoverDictOverlayClass(cls) || isDesktopOrTaskbarClass(cls) || isKnownGameEngineWindowClass(cls)) {
+        return false;
+    }
+    if (isScreenshotOverlayClass(cls)) return true;
+
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const bool borderless = ((style & WS_CAPTION) == 0);
+    const bool topmost = ((ex & WS_EX_TOPMOST) != 0);
+    const bool coversMon = windowCoversItsMonitor(hwnd);
+
+    bool dedicatedSnip = false, imSnip = false;
+    isScreenshotProcessWindow(hwnd, dedicatedSnip, imSnip);
+    if (dedicatedSnip && (topmost || coversMon || borderless)) return true;
+    if (imSnip && borderless && (topmost || coversMon)) return true;
+
+    // Universal structural detector for fullscreen topmost snipping veils (e.g. WS_EX_TOOLWINDOW / WS_EX_LAYERED)
+    if (topmost && borderless && coversMon && ((ex & (WS_EX_TOOLWINDOW | WS_EX_LAYERED)) != 0)) {
+        // Ignore pure click-through passive HUDs (like screen color filters) so they don't pause capture forever.
+        const bool passiveClickThrough = ((ex & WS_EX_TRANSPARENT) != 0) && ((ex & WS_EX_LAYERED) != 0);
+        if (!passiveClickThrough) return true;
+    }
+    return false;
+}
+
+// Returns true when a system or third-party screenshot/snip overlay (including WeChat/Weixin, QQ,
+// Snipaste, Win+Shift+S, or non-activating snip canvases) is currently active above the desktop.
+inline bool isSystemScreenshotForeground() {
+    if (HWND fg = GetForegroundWindow()) {
+        if (isActiveScreenshotOverlayWindow(fg)) return true;
+    }
+    // Check top few visible topmost windows in ZBID_DESKTOP for non-activating screenshot overlays.
+    int checked = 0;
+    for (HWND h = GetTopWindow(nullptr); h && checked < 8; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(h)) continue;
+        if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) break;
+        ++checked;
+        if (isHoverDictOverlayWindow(h)) continue;
+        if (isActiveScreenshotOverlayWindow(h)) return true;
+    }
+    return false;
+}
+
+// Returns true when `hwnd` is an unowned, opaque, single-monitor fullscreen application/game window
+// (never a layered/tool/non-activating utility or screenshot overlay).
+inline bool isOpaqueFullscreenForegroundApp(HWND hwnd) {
+    if (!hwnd || hwnd == GetDesktopWindow() || hwnd == GetShellWindow()) return false;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || isWindowCloaked(hwnd)) return false;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) return false;
+    wchar_t cls[96]{};
+    GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    if (isHoverDictOverlayClass(cls) || isDesktopOrTaskbarClass(cls) || isScreenshotOverlayClass(cls)) {
+        return false;
+    }
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex & (WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0) {
+        return false;
+    }
+    bool dedicatedSnip = false, imSnip = false;
+    if (isScreenshotProcessWindow(hwnd, dedicatedSnip, imSnip) &&
+        (dedicatedSnip || (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == 0)) {
+        return false;
+    }
+    return windowCoversItsMonitor(hwnd);
+}
+
+// Returns true only when `fgHwnd` is an unowned opaque single-monitor fullscreen application/game
+// that explicitly claimed `WS_EX_TOPMOST` and sits above `selfHwnd`. Never matches screenshot tools
+// (WeChat/Weixin, Snipaste, QQ, Win+Shift+S), context menus, tooltips, or layered utility overlays.
+inline bool isFullscreenTopmostAppAbove(HWND selfHwnd, HWND fgHwnd) {
+    if (!selfHwnd || !fgHwnd || fgHwnd == selfHwnd) return false;
+    if (!isOpaqueFullscreenForegroundApp(fgHwnd)) return false;
+    if ((GetWindowLongPtrW(fgHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return false;
+    for (HWND above = GetWindow(selfHwnd, GW_HWNDPREV); above != nullptr; above = GetWindow(above, GW_HWNDPREV)) {
+        if (above == fgHwnd) return true;
+    }
+    return false;
+}
+
+// Returns true when `fg` is either a known game-engine window (even windowed) or an opaque fullscreen app.
+inline bool isGameOrFullscreenForeground(HWND fg = GetForegroundWindow()) {
+    if (!fg || fg == GetDesktopWindow() || fg == GetShellWindow()) return false;
+    if (!IsWindowVisible(fg) || IsIconic(fg)) return false;
+    wchar_t cls[96]{};
+    GetClassNameW(fg, cls, static_cast<int>(std::size(cls)));
+    if (isKnownGameEngineWindowClass(cls)) return true;
+    return isOpaqueFullscreenForegroundApp(fg);
+}
+
+inline bool isCurrentProcessElevated() {
+    static const bool sElevated = []() {
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) || !tok) return false;
+        TOKEN_ELEVATION elev{};
+        DWORD cb = 0;
+        const bool ok = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &cb) && elev.TokenIsElevated != 0;
+        CloseHandle(tok);
+        return ok;
+    }();
+    return sElevated;
+}
+
+inline bool hasCurrentProcessUiAccess() {
+    static const bool sUiAccess = []() {
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) || !tok) return false;
+        DWORD uiAccess = 0, cb = 0;
+        const bool ok = GetTokenInformation(tok, TokenUIAccess, &uiAccess, sizeof(uiAccess), &cb) && uiAccess != 0;
+        CloseHandle(tok);
+        return ok;
+    }();
+    return sUiAccess;
+}
+
+inline bool isWindowProcessElevated(HWND hwnd) {
+    if (!hwnd) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    HANDLE tok = nullptr;
+    bool elevated = false;
+    if (OpenProcessToken(hProc, TOKEN_QUERY, &tok) && tok) {
+        TOKEN_ELEVATION elev{};
+        DWORD cb = 0;
+        if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &cb)) {
+            elevated = (elev.TokenIsElevated != 0);
+        }
+        CloseHandle(tok);
+    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+        elevated = true;
+    }
+    CloseHandle(hProc);
+    return elevated;
+}
+
+inline bool hasRunningElevatedGameWindow() {
+    if (isCurrentProcessElevated() || hasCurrentProcessUiAccess()) return false;
+    int checked = 0;
+    for (HWND h = GetTopWindow(nullptr); h && checked < 64; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(h) || IsIconic(h) || isWindowCloaked(h)) continue;
+        ++checked;
+        wchar_t cls[96]{};
+        GetClassNameW(h, cls, static_cast<int>(std::size(cls)));
+        if (isHoverDictOverlayClass(cls) || isDesktopOrTaskbarClass(cls) || isScreenshotOverlayClass(cls)) continue;
+        if ((isKnownGameEngineWindowClass(cls) || isOpaqueFullscreenForegroundApp(h)) &&
+            isWindowProcessElevated(h)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline HWND findWindowBelowHoverDict(HWND startRoot, POINT pt,

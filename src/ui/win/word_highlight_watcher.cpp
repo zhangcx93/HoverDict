@@ -238,7 +238,10 @@ void WordContentWatcher::workerLoop() {
                 }
             }
         }
-        if (!haveSample && job.targetRootHwnd && IsWindow(job.targetRootHwnd)) {
+        if (!haveSample && !job.isFullscreenApp && job.targetRootHwnd && IsWindow(job.targetRootHwnd)) {
+            wchar_t targetCls[96]{};
+            GetClassNameW(job.targetRootHwnd, targetCls, static_cast<int>(std::size(targetCls)));
+            if (platform::win32::isKnownGameEngineWindowClass(targetCls)) continue;
             DWORD winPid = 0;
             GetWindowThreadProcessId(job.targetRootHwnd, &winPid);
             if (winPid == GetCurrentProcessId()) {

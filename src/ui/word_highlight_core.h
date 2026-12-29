@@ -88,6 +88,7 @@ struct WordHighlightAnchor {
     uintptr_t initialForegroundHandle = 0;
     bool preferDxgiWatch = false;
     bool enableContentWatch = true;
+    bool disablePixelWatch = false;
 };
 
 // Deterministic organic chisel-tip highlighter marker geometry in local surface DIPs.

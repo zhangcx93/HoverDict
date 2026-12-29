@@ -18,18 +18,6 @@ constexpr wchar_t kCaptionClassName[] = L"HoverDict_LiveCaptionWnd";
 
 CaptionWindow* gActiveTopmostCaptionWnd = nullptr;
 
-// Skips `OpenProcess` and `SetWindowPos(HWND_TOPMOST)` whenever `selfHwnd` already sits above all
-// visible non-HoverDict topmost windows on the desktop.
-bool hasExternalTopmostWindowAbove(HWND selfHwnd) {
-    if (!selfHwnd) return false;
-    if ((GetWindowLongPtrW(selfHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return true;
-    for (HWND above = GetWindow(selfHwnd, GW_HWNDPREV); above != nullptr; above = GetWindow(above, GW_HWNDPREV)) {
-        if (!IsWindowVisible(above) || platform::win32::isHoverDictOverlayWindow(above)) continue;
-        if ((GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) return true;
-    }
-    return false;
-}
-
 } // namespace
 
 CaptionWindow::CaptionWindow() = default;
@@ -71,7 +59,6 @@ void CaptionWindow::destroy() {
     cancelCaretFadeTimer();
     if (hwnd_) {
         KillTimer(hwnd_, kLockHoverTimerId);
-        KillTimer(hwnd_, kTopmostGuardTimer);
         KillTimer(hwnd_, kMeterWakeTimerId);
         meterWakeTimerRunning_ = false;
     }
@@ -98,21 +85,22 @@ void CaptionWindow::syncTopmostPolicy(bool raiseNormalToTop) {
     if (!hwnd_) return;
     if (!visible_ || minimized_) {
         uninstallForegroundTopmostHook();
-        KillTimer(hwnd_, kTopmostGuardTimer);
+        syncLockHoverMonitorTimer();
         return;
     }
+    const bool fullscreenFg = platform::win32::isOpaqueFullscreenForegroundApp(GetForegroundWindow());
+    const bool wantTopmost = shouldKeepTopmost() || fullscreenFg;
+    syncNoActivateStyle(wantTopmost);
+    installForegroundTopmostHook();
     constexpr UINT kSwpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
-    if (shouldKeepTopmost()) {
+    if (wantTopmost) {
         if (!isTopmostApplied()) SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, kSwpFlags);
-        installForegroundTopmostHook();
-        SetTimer(hwnd_, kTopmostGuardTimer, 1200, nullptr);
-        reassertTopmostInternal(/*forceOverlaySync=*/true);
+        if (cbs_.onEnsureOverlaysAbove) cbs_.onEnsureOverlaysAbove(hwnd_);
     } else {
-        uninstallForegroundTopmostHook();
-        KillTimer(hwnd_, kTopmostGuardTimer);
         if (isTopmostApplied()) SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, kSwpFlags);
         if (raiseNormalToTop) SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, kSwpFlags);
     }
+    syncLockHoverMonitorTimer();
 }
 
 bool CaptionWindow::initFactories() {
@@ -166,7 +154,9 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
             ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
         }
     }
-    const bool wantTopmost = shouldKeepTopmost();
+    const bool fullscreenFg = platform::win32::isOpaqueFullscreenForegroundApp(GetForegroundWindow());
+    const bool wantTopmost = shouldKeepTopmost() || fullscreenFg;
+    syncNoActivateStyle(wantTopmost);
     if (!wantTopmost && isTopmostApplied()) {
         SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     }
@@ -178,7 +168,6 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
 
     syncTopmostPolicy(/*raiseNormalToTop=*/!wantTopmost);
     if (!wantTopmost) SetForegroundWindow(hwnd_);
-    if (state_.locked) SetTimer(hwnd_, kLockHoverTimerId, 90, nullptr);
 
     renderFrame();
     startAnimTimer();
@@ -198,6 +187,7 @@ void CaptionWindow::hide() {
     stopAnimTimer();
     cancelCaretFadeTimer();
     syncLayeredClickThroughStyle(false);
+    syncNoActivateStyle(false);
     lineBitmapCache_.clear();
     for (auto& slot : activeLineSurfs_) slot.reset();
     scratchMaskRt_.Reset();
@@ -207,7 +197,6 @@ void CaptionWindow::hide() {
     scratchMaskScale_ = 0.0f;
     glassSurface_.releaseBakedBitmaps();
     KillTimer(hwnd_, kLockHoverTimerId);
-    KillTimer(hwnd_, kTopmostGuardTimer);
     KillTimer(hwnd_, kMeterWakeTimerId);
     meterWakeTimerRunning_ = false;
     if (GetCapture() == hwnd_) ReleaseCapture();
@@ -222,10 +211,12 @@ void CaptionWindow::minimize() {
 
 void CaptionWindow::restore() {
     if (!visible_ || !hwnd_) return;
-    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    const bool fullscreenFg = platform::win32::isOpaqueFullscreenForegroundApp(GetForegroundWindow());
+    const bool noAct = shouldKeepTopmost() || fullscreenFg;
+    if (IsIconic(hwnd_)) ShowWindow(hwnd_, noAct ? SW_SHOWNOACTIVATE : SW_RESTORE);
     syncMinimizedFromOsState();
-    syncTopmostPolicy(/*raiseNormalToTop=*/!shouldKeepTopmost());
-    SetForegroundWindow(hwnd_);
+    syncTopmostPolicy(/*raiseNormalToTop=*/!noAct);
+    if (!noAct) SetForegroundWindow(hwnd_);
 }
 
 void CaptionWindow::syncMinimizedFromOsState() {
@@ -255,7 +246,6 @@ void CaptionWindow::handleMinimizedStateChanged(bool nowMinimized) {
         cancelCaretFadeTimer();
         if (hwnd_) {
             KillTimer(hwnd_, kLockHoverTimerId);
-            KillTimer(hwnd_, kTopmostGuardTimer);
             KillTimer(hwnd_, kMeterWakeTimerId);
             meterWakeTimerRunning_ = false;
         }
@@ -278,7 +268,9 @@ void CaptionWindow::handleMinimizedStateChanged(bool nowMinimized) {
     }
 
     if (!visible_ || !hwnd_) return;
-    const bool wantTopmost = shouldKeepTopmost();
+    const bool fullscreenFg = platform::win32::isOpaqueFullscreenForegroundApp(GetForegroundWindow());
+    const bool wantTopmost = shouldKeepTopmost() || fullscreenFg;
+    syncNoActivateStyle(wantTopmost);
     if (!wantTopmost && isTopmostApplied()) {
         SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
     }
@@ -288,7 +280,6 @@ void CaptionWindow::handleMinimizedStateChanged(bool nowMinimized) {
     if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
 
     syncTopmostPolicy(/*raiseNormalToTop=*/!wantTopmost);
-    if (state_.locked) SetTimer(hwnd_, kLockHoverTimerId, 55, nullptr);
 
     layoutDirty_ = pendingResizeLayout_ = false;
     rebuildChromeAndTextLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/state_.pinnedToLive);
@@ -369,13 +360,8 @@ void CaptionWindow::setClickThroughLocked(bool locked) {
     hoveredControl_ = pressedControl_ = ui::CaptionControlHit::None;
     hoverResizeKind_ = DragKind::None;
     if (hwnd_) {
-        if (state_.locked && visible_ && !minimized_) {
-            SetTimer(hwnd_, kLockHoverTimerId, 55, nullptr);
-            syncLayeredClickThroughStyle(true);
-        } else {
-            KillTimer(hwnd_, kLockHoverTimerId);
-            syncLayeredClickThroughStyle(state_.locked && visible_);
-        }
+        syncLockHoverMonitorTimer();
+        syncLayeredClickThroughStyle(state_.locked && visible_);
     }
     syncTopmostPolicy();
     syncMeterWakeTimer();
@@ -395,8 +381,34 @@ void CaptionWindow::syncLayeredClickThroughStyle(bool passThrough) {
     SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
 }
 
+void CaptionWindow::syncNoActivateStyle(bool noActivate) {
+    if (!hwnd_ || exNoActivateApplied_ == noActivate) return;
+    exNoActivateApplied_ = noActivate;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (noActivate) ex |= WS_EX_NOACTIVATE;
+    else            ex &= ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE);
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+}
+
+void CaptionWindow::syncLockHoverMonitorTimer() {
+    if (!hwnd_) return;
+    const bool need = visible_ && !minimized_ && state_.transparentMode && state_.locked;
+    if (need) SetTimer(hwnd_, kLockHoverTimerId, 75, nullptr);
+    else      KillTimer(hwnd_, kLockHoverTimerId);
+}
+
 void CaptionWindow::tickLockUnlockHover() {
-    if (!visible_ || minimized_ || !state_.locked || !hwnd_) return;
+    if (!visible_ || minimized_ || !state_.transparentMode || !state_.locked || !hwnd_) return;
+    const bool cursorVisible = platform::win32::isHardwareCursorVisible();
+    if (!cursorVisible) {
+        bool changed = (state_.unlockPillHovered || state_.unlockZoneHovered);
+        state_.unlockPillHovered = state_.unlockZoneHovered = false;
+        hoveredControl_ = ui::CaptionControlHit::None;
+        syncLayeredClickThroughStyle(true);
+        if (changed) { startAnimTimer(); requestVsyncRepaint(); }
+        return;
+    }
+
     POINT pt{};
     if (!GetCursorPos(&pt)) return;
     const float sc = std::max(1.0f, dpiScale_);
@@ -416,7 +428,7 @@ void CaptionWindow::tickLockUnlockHover() {
 
 void CALLBACK CaptionWindow::winEventHookProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
                                               LONG idObject, LONG, DWORD, DWORD) {
-    if (event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MOVESIZEEND) return;
+    if (event != EVENT_SYSTEM_FOREGROUND) return;
     if (idObject != OBJID_WINDOW || !gActiveTopmostCaptionWnd || !gActiveTopmostCaptionWnd->isVisible()) return;
     if (hwnd == gActiveTopmostCaptionWnd->hwnd()) return;
     gActiveTopmostCaptionWnd->reassertTopmostZOrder();
@@ -424,26 +436,37 @@ void CALLBACK CaptionWindow::winEventHookProc(HWINEVENTHOOK, DWORD event, HWND h
 
 void CaptionWindow::installForegroundTopmostHook() {
     gActiveTopmostCaptionWnd = this;
-    const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     if (!fgEventHook_) {
-        fgEventHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, &CaptionWindow::winEventHookProc, 0, 0, flags);
-    }
-    if (!moveSizeEventHook_) {
-        moveSizeEventHook_ = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, &CaptionWindow::winEventHookProc, 0, 0, flags);
+        fgEventHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                                       &CaptionWindow::winEventHookProc, 0, 0,
+                                       WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
 }
 
 void CaptionWindow::uninstallForegroundTopmostHook() {
     if (fgEventHook_) { UnhookWinEvent(fgEventHook_); fgEventHook_ = nullptr; }
-    if (moveSizeEventHook_) { UnhookWinEvent(moveSizeEventHook_); moveSizeEventHook_ = nullptr; }
     if (gActiveTopmostCaptionWnd == this) gActiveTopmostCaptionWnd = nullptr;
 }
 
 void CaptionWindow::reassertTopmostInternal(bool forceOverlaySync) {
-    if (!visible_ || minimized_ || !shouldKeepTopmost() || !hwnd_ || activeDrag_ != DragKind::None) return;
-    if (!forceOverlaySync && !hasExternalTopmostWindowAbove(hwnd_)) return;
+    if (!visible_ || minimized_ || !hwnd_ || activeDrag_ != DragKind::None) return;
     if (platform::win32::isSystemScreenshotForeground()) return;
-    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+
+    HWND fg = GetForegroundWindow();
+    const bool fullscreenFg = platform::win32::isOpaqueFullscreenForegroundApp(fg);
+    const bool wantTopmost = shouldKeepTopmost() || fullscreenFg;
+    syncNoActivateStyle(wantTopmost);
+    syncLockHoverMonitorTimer();
+    if (state_.transparentMode && state_.locked) tickLockUnlockHover();
+
+    constexpr UINT kSwpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
+    if (!wantTopmost) {
+        if (isTopmostApplied()) SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, kSwpFlags);
+        return;
+    }
+    if (isTopmostApplied() && !forceOverlaySync && !platform::win32::isFullscreenTopmostAppAbove(hwnd_, fg)) return;
+
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, kSwpFlags);
     if (cbs_.onEnsureOverlaysAbove) cbs_.onEnsureOverlaysAbove(hwnd_);
 }
 
@@ -778,7 +801,11 @@ void CaptionWindow::finishAnimationsNow() {
 
 LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-        case WM_MOUSEACTIVATE: return state_.locked ? MA_NOACTIVATE : MA_ACTIVATE;
+        case WM_MOUSEACTIVATE:
+            return (state_.locked || shouldKeepTopmost() || exNoActivateApplied_ ||
+                    platform::win32::isOpaqueFullscreenForegroundApp(GetForegroundWindow()))
+                ? MA_NOACTIVATE
+                : MA_ACTIVATE;
         case WM_NCHITTEST:     return HTCLIENT;
 
         case WM_CLOSE: if (cbs_.onCloseRequested) cbs_.onCloseRequested(); else hide(); return 0;
@@ -811,7 +838,6 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_TIMER:
             if (wParam == kAnimTimerId)       { tickAnimation(); return 0; }
             if (wParam == kLockHoverTimerId)  { tickLockUnlockHover(); return 0; }
-            if (wParam == kTopmostGuardTimer) { reassertTopmostZOrder(); return 0; }
             if (wParam == kMeterWakeTimerId)  { tickMeterWakeCheck(); return 0; }
             if (wParam == kCaretFadeTimerId) {
                 cancelCaretFadeTimer();

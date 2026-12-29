@@ -347,11 +347,19 @@ WordHighlightAnchor captureWordHighlightAnchor(const CapturedImage& capInfo, con
     }
     if (root && IsWindow(root)) {
         a.targetRootHandle = reinterpret_cast<uintptr_t>(root);
+        wchar_t cls[96]{};
+        GetClassNameW(root, cls, static_cast<int>(std::size(cls)));
+        if (win32::isKnownGameEngineWindowClass(cls)) {
+            a.disablePixelWatch = true;
+        }
         RECT rc{};
         if (win32::queryExtendedWindowRect(root, rc)) {
             a.initialWindowRect = { rc.left, rc.top, rc.right, rc.bottom };
             a.hasInitialWindowRect = true;
         }
+    }
+    if (a.isFullscreenApp) {
+        a.disablePixelWatch = true;
     }
     return a;
 }

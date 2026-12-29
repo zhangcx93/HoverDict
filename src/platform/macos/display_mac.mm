@@ -180,6 +180,7 @@ WordHighlightAnchor captureWordHighlightAnchor(const CapturedImage& capInfo, con
     a.hasInitialWindowRect = !a.initialWindowRect.empty();
     a.preferDxgiWatch = false;
     a.enableContentWatch = true;
+    a.disablePixelWatch = a.isFullscreenApp;
 
     @autoreleasepool {
         if (a.initialForegroundHandle == 0) {

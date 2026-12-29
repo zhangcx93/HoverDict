@@ -1,5 +1,6 @@
 #include "ocr/win/winrt_ocr.h"
 #include "ocr/win/uia_word_picker.h"
+#include "ocr/ocr_game_preprocess.h"
 #include "ocr/ocr_internal.h"
 #include "ocr/sentence_extractor.h"
 #include "common/i18n.h"
@@ -365,13 +366,15 @@ struct WinrtOcrEngine::Impl {
         return lines;
     }
 
-    static bool hasGarbledLineNearCursor(const std::vector<OcrLineBox>& lines,
-                                         int cursorX,
-                                         int cursorY,
-                                         uint32_t dpi) {
+    static bool hasGarbledLineInRadius(const std::vector<OcrLineBox>& lines,
+                                       int cursorX,
+                                       int cursorY,
+                                       uint32_t dpi,
+                                       float dipRadiusX,
+                                       float dipRadiusY) {
         const float scale = static_cast<float>(dpi) / 96.0f;
-        const int radiusY = static_cast<int>(std::round(140.0f * scale));
-        const int radiusX = static_cast<int>(std::round(360.0f * scale));
+        const int radiusY = static_cast<int>(std::round(dipRadiusY * scale));
+        const int radiusX = static_cast<int>(std::round(dipRadiusX * scale));
         for (const auto& line : lines) {
             if (line.screenRect.bottom < cursorY - radiusY ||
                 line.screenRect.top > cursorY + radiusY) {
@@ -384,6 +387,20 @@ struct WinrtOcrEngine::Impl {
             if (isGarbledOcrLine(line)) return true;
         }
         return false;
+    }
+
+    static bool hasGarbledLineNearCursor(const std::vector<OcrLineBox>& lines,
+                                         int cursorX,
+                                         int cursorY,
+                                         uint32_t dpi) {
+        return hasGarbledLineInRadius(lines, cursorX, cursorY, dpi, 360.0f, 140.0f);
+    }
+
+    static bool hasGarbledLineAtCursorRow(const std::vector<OcrLineBox>& lines,
+                                          int cursorX,
+                                          int cursorY,
+                                          uint32_t dpi) {
+        return hasGarbledLineInRadius(lines, cursorX, cursorY, dpi, 180.0f, 36.0f);
     }
 
     static OcrHit runEngineOnBitmap(const CachedEngine& ce,
@@ -412,6 +429,7 @@ struct WinrtOcrEngine::Impl {
     struct PassDiagnostics {
         bool sawBoxAtCursor = false;
         bool sawGarbledNearCursor = false;
+        bool sawGarbledAtCursorRow = false;
         bool sawAnyLines = false;
     };
 
@@ -477,6 +495,7 @@ struct WinrtOcrEngine::Impl {
             const bool primarySawGarbled = hasGarbledLineNearCursor(primaryLines, img.cursorX, img.cursorY, img.dpi);
             bool activeSawGarbled = primarySawGarbled;
             if (primarySawGarbled) diag.sawGarbledNearCursor = true;
+            if (hasGarbledLineAtCursorRow(primaryLines, img.cursorX, img.cursorY, img.dpi)) diag.sawGarbledAtCursorRow = true;
             if (hasWordBoxAtCursor(primaryLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
 
             for (size_t k = 1; k < order.size(); ++k) {
@@ -526,6 +545,7 @@ struct WinrtOcrEngine::Impl {
                 if (!nextLines.empty()) diag.sawAnyLines = true;
                 const bool nextSawGarbled = hasGarbledLineNearCursor(nextLines, img.cursorX, img.cursorY, img.dpi);
                 if (nextSawGarbled) diag.sawGarbledNearCursor = true;
+                if (hasGarbledLineAtCursorRow(nextLines, img.cursorX, img.cursorY, img.dpi)) diag.sawGarbledAtCursorRow = true;
                 if (hasWordBoxAtCursor(nextLines, img.cursorX, img.cursorY, img.dpi)) diag.sawBoxAtCursor = true;
 
                 if (!hit.found && nextHit.found &&
@@ -630,15 +650,18 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
     Impl::PassDiagnostics pass1Diag;
     hit = Impl::runPass(engSnap, maxDim, img, subRect, scale, false, isKnownWord, opts, order, &pass1Diag);
 
-    // On HiDPI screens (scale == 1), small fonts (<=18 DIPs) can suffer interior-stroke collapse
-    // on CJK glyphs (e.g. 闻->闫) or miss entirely at 1x. Retry on a tight cursor strip at 2x.
+    // On HiDPI screens (scale == 1, including 120 DPI / 125% and 144 DPI / 150% 4K), small fonts
+    // (<=18 DIPs) can suffer interior-stroke collapse on CJK glyphs (e.g. 闻->闫) or miss entirely at 1x.
+    // Do not let distant HUD garble outside the cursor box block the tight 2x cursor strip retry.
     if (scale == 1 && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
         const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
         const int smallGlyphMaxPx = std::max(20, static_cast<int>(std::round(18.0f * dpiScale)));
         const bool needSmallGlyph2x =
             hit.found && !hit.wordRect.empty() && hit.wordRect.height() <= smallGlyphMaxPx &&
             (hit.isProvisionalCjkChar || (isKnownWord && !isKnownWord(hit.word)));
-        const bool needMiss2x = !hit.found && !pass1Diag.sawBoxAtCursor && !pass1Diag.sawGarbledNearCursor;
+        // Allow tight 2x cursor strip when distant HUD elements were garbled, while still skipping 2x
+        // when the cursor's own text row already produced uninstalled-script mojibake (e.g. Arabic/Thai).
+        const bool needMiss2x = !hit.found && !pass1Diag.sawBoxAtCursor && !pass1Diag.sawGarbledAtCursorRow;
         if (needSmallGlyph2x || needMiss2x) {
             const RectI focusRect = clampAndRebalanceRect(
                 img.cursorX - img.screenX, img.cursorY - img.screenY,
@@ -656,6 +679,20 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
                         hit = chooseBetterOcrHit(hit, hiHit, isKnownWord);
                     }
                 }
+            }
+        }
+    }
+
+    // Outlined game subtitle / HUD rescue: isolate bright/colored strokes enclosed by dark outlines
+    // over bright or busy 3D backgrounds onto clean white paper and run a fast 2x strip pass.
+    if (!hit.found && !pass1Diag.sawGarbledAtCursorRow &&
+        !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+        CapturedImage outlinedStrip;
+        if (tryBuildOutlinedSubtitleStrip(img, outlinedStrip)) {
+            const RectI stripLocal{ 0, 0, outlinedStrip.width, outlinedStrip.height };
+            OcrHit outHit = Impl::runPass(engSnap, maxDim, outlinedStrip, stripLocal, 2, false, isKnownWord, opts, order);
+            if (outHit.found) {
+                hit = std::move(outHit);
             }
         }
     }

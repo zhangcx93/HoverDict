@@ -253,7 +253,6 @@ private:
 
     static constexpr UINT_PTR kAnimTimerId       = 4201;
     static constexpr UINT_PTR kLockHoverTimerId  = 4202;
-    static constexpr UINT_PTR kTopmostGuardTimer = 4203;
     static constexpr UINT_PTR kMeterWakeTimerId  = 4204;
     static constexpr UINT_PTR kCaretFadeTimerId  = 4205;
     static constexpr UINT WM_APP_CAPTION_VSYNC   = WM_APP + 188;
@@ -294,6 +293,8 @@ private:
     void handleControlClick(ui::CaptionControlHit ctrl);
     void handleWheel(int wheelDelta, bool ctrlDown);
     void syncLayeredClickThroughStyle(bool passThrough);
+    void syncNoActivateStyle(bool noActivate);
+    void syncLockHoverMonitorTimer();
     void tickLockUnlockHover();
     void tickMeterWakeCheck();
 
@@ -331,6 +332,7 @@ private:
     ui::CaptionTransStyle transStyle_{};
 
     bool exTransparentApplied_ = false;
+    bool exNoActivateApplied_ = false;
     bool trackingMouseLeave_ = false;
     bool pendingResizeLayout_ = false;
     bool layoutDirty_ = false;
@@ -395,7 +397,6 @@ private:
     bool animTimerRunning_ = false;
     std::chrono::steady_clock::time_point lastTick_;
     HWINEVENTHOOK fgEventHook_ = nullptr;
-    HWINEVENTHOOK moveSizeEventHook_ = nullptr;
     FocalPointTelemetry telemetry_;
 };
 

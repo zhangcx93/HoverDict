@@ -51,6 +51,9 @@ std::string detectSystemUiLanguageCode();
 // Returns true if the OS prefers dark appearance.
 bool isSystemDarkMode();
 
+// Returns true if the OS hardware pointer cursor is currently visible (false during 3D game mouselook).
+bool isCursorVisible();
+
 // Opens a directory or file in Windows Explorer / macOS Finder.
 bool openPathInFileManager(const std::string& pathUtf8);
 

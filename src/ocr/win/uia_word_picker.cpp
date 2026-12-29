@@ -587,6 +587,16 @@ bool tryWin32EditPickup(HWND hEdit,
     return outHit.found;
 }
 
+bool isNonGameRichUiRootClass(const wchar_t* cls) {
+    if (!cls || !*cls) return false;
+    return wcscmp(cls, L"Chrome_WidgetWin_1") == 0 ||
+           wcscmp(cls, L"MozillaWindowClass") == 0 ||
+           wcscmp(cls, L"ApplicationFrameWindow") == 0 ||
+           wcsncmp(cls, L"HwndWrapper[", 12) == 0 ||
+           wcsncmp(cls, L"WinUIDesktop", 12) == 0 ||
+           wcsncmp(cls, L"Qt", 2) == 0;
+}
+
 } // namespace
 
 OcrHit tryUiaWordPickupAtPoint(int cursorX,
@@ -606,7 +616,27 @@ OcrHit tryUiaWordPickupAtPoint(int cursorX,
         return hit;
     }
 
+    wchar_t rootCls[96]{};
+    GetClassNameW(hRoot, rootCls, static_cast<int>(std::size(rootCls)));
+    // Fast-skip 3D game engines & cross-UIPI elevated windows so we never send synchronous
+    // WM_GETOBJECT / UIA IPC into game render threads or hit 150ms cross-integrity timeouts.
+    if (platform::win32::isKnownGameEngineWindowClass(rootCls)) {
+        return hit;
+    }
+    if (!platform::win32::isCurrentProcessElevated() &&
+        !platform::win32::hasCurrentProcessUiAccess() &&
+        platform::win32::isWindowProcessElevated(hRoot)) {
+        return hit;
+    }
+
     HWND hChild = findDeepestChildAtScreenPoint(hRoot, pt);
+    if (hChild == hRoot &&
+        platform::win32::isOpaqueFullscreenForegroundApp(hRoot) &&
+        !isNonGameRichUiRootClass(rootCls) &&
+        GetMenu(hRoot) == nullptr &&
+        (GetWindowLongPtrW(hRoot, GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME)) == 0) {
+        return hit;
+    }
 
     thread_local UiaThreadContext sUiaCtx;
     if (sUiaCtx.ensure()) {

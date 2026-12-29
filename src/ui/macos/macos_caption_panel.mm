@@ -396,7 +396,7 @@ using MacDragKind = ui::CaptionDragKind;
 
 } // namespace hoverdict
 
-@interface HoverDictCaptionPanelWindow : NSWindow
+@interface HoverDictCaptionPanelWindow : NSPanel
 @property(nonatomic, assign) hoverdict::MacCaptionPanel::Impl* captionOwner;
 @end
 
@@ -570,10 +570,19 @@ struct MacCaptionPanel::Impl {
     void syncTopmostPolicy() {
         if (!panel) return;
         if (shouldKeepTopmost()) {
-            panel.level = NSStatusWindowLevel + 1;
+            // Use NSFloatingWindowLevel (3) rather than NSStatusWindowLevel + 1 (26) so third-party
+            // screenshot overlays (e.g. WeChat for Mac at NSStatusWindowLevel = 25) and macOS menus
+            // always layer naturally above Live Caption while still floating over Full-Screen Spaces.
+            panel.floatingPanel = YES;
+            panel.becomesKeyOnlyIfNeeded = YES;
+            panel.level = NSFloatingWindowLevel;
             panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                       NSWindowCollectionBehaviorFullScreenAuxiliary;
+                                       NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                       NSWindowCollectionBehaviorStationary |
+                                       NSWindowCollectionBehaviorIgnoresCycle;
         } else {
+            panel.floatingPanel = NO;
+            panel.becomesKeyOnlyIfNeeded = NO;
             panel.level = NSNormalWindowLevel;
             panel.collectionBehavior = NSWindowCollectionBehaviorDefault;
         }
@@ -598,7 +607,8 @@ struct MacCaptionPanel::Impl {
         NSRect initRect = NSMakeRect(120, 120, winWPts, winHPts);
         panel = [[HoverDictCaptionPanelWindow alloc]
             initWithContentRect:initRect
-                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskMiniaturizable)
+                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskMiniaturizable |
+                                 NSWindowStyleMaskNonactivatingPanel)
                         backing:NSBackingStoreBuffered
                           defer:NO];
         panel.captionOwner = this;
@@ -2655,8 +2665,12 @@ struct MacCaptionPanel::Impl {
 @end
 
 @implementation HoverDictCaptionPanelWindow
-- (BOOL)canBecomeKeyWindow { return !self.ignoresMouseEvents; }
-- (BOOL)canBecomeMainWindow { return !self.ignoresMouseEvents; }
+- (BOOL)canBecomeKeyWindow {
+    return !self.ignoresMouseEvents && (!_captionOwner || !_captionOwner->shouldKeepTopmost());
+}
+- (BOOL)canBecomeMainWindow {
+    return !self.ignoresMouseEvents && (!_captionOwner || !_captionOwner->shouldKeepTopmost());
+}
 - (void)performMiniaturize:(id)sender {
     (void)sender;
     if (!self.isMiniaturized) [self miniaturize:nil];
@@ -3072,10 +3086,10 @@ void MacCaptionPanel::restore() {
         } else if (impl_->minimized) {
             impl_->handleMinimizedStateChanged(false);
         }
-        [NSApp activateIgnoringOtherApps:YES];
         if (impl_->shouldKeepTopmost()) {
             [impl_->panel orderFrontRegardless];
         } else {
+            [NSApp activateIgnoringOtherApps:YES];
             [impl_->panel makeKeyAndOrderFront:nil];
         }
     }
@@ -3088,10 +3102,10 @@ void MacCaptionPanel::bringToFront() {
             restore();
             return;
         }
-        [NSApp activateIgnoringOtherApps:YES];
         if (impl_->shouldKeepTopmost()) {
             [impl_->panel orderFrontRegardless];
         } else {
+            [NSApp activateIgnoringOtherApps:YES];
             [impl_->panel makeKeyAndOrderFront:nil];
         }
     }

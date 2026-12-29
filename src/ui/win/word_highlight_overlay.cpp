@@ -111,8 +111,11 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
 
     if (anchor_.enableContentWatch) {
         startWatchTimer();
-        if (excludedFromCapture_ && signature.valid) watcher_.startSession(sessionId, signature, anchor_);
-        else watcher_.stopSession();
+        if (!anchor_.disablePixelWatch && excludedFromCapture_ && signature.valid) {
+            watcher_.startSession(sessionId, signature, anchor_);
+        } else {
+            watcher_.stopSession();
+        }
     } else {
         stopWatchTimer();
         watcher_.stopSession();

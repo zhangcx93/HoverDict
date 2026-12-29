@@ -170,10 +170,10 @@ struct MacWordHighlightPresenter::Impl {
         window.hidesOnDeactivate = NO;
         window.canHide = NO;
         window.worksWhenModal = YES;
-        window.level = NSPopUpMenuWindowLevel;
+        window.level = NSFloatingWindowLevel;
         window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                                     NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                    NSWindowCollectionBehaviorTransient |
+                                    NSWindowCollectionBehaviorStationary |
                                     NSWindowCollectionBehaviorIgnoresCycle;
         window.opaque = NO;
         window.hasShadow = NO;
