@@ -71,6 +71,7 @@ struct LocalAsrDecodeTask {
     size_t windowFramesAtSnap = 0;
     uint64_t totalVoicedAtSnap = 0;
     size_t trailingSilenceFrames = 0;
+    size_t maxSilenceFramesSinceSnap = 0;
     bool isFinal = false;
     bool reuseCachedTranscript = false;
     std::string cachedFinalTranscript;
@@ -130,6 +131,7 @@ private:
     size_t activeVoicedCount_ = 0;
     size_t consecutiveVoice_ = 0;
     size_t consecutiveSilence_ = 0;
+    size_t maxSilenceSinceSnap_ = 0;
 
     uint64_t lastSnapUttId_ = 0;
     uint64_t lastSnapTotalFrames_ = 0;

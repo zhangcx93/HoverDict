@@ -349,6 +349,23 @@ void testAiPayloadBuildersAndResponseParsers() {
         EXPECT_EQ(pOlLow.get("think").asString(), std::string("low"));
         EXPECT_EQ(pOlLow.get("format").asString(), std::string("json"));
         EXPECT_TRUE(pOlLow.get("options").get("num_predict").asInt(0) >= 1536);
+
+        // Streaming Ollama omits `format` for general lookups, but emits structured `format` for Live Caption lines
+        EXPECT_FALSE(buildOllamaNativePayload(olReq, true, true, nullptr, false, false, 0).has("format"));
+        olReq.jpegImage = nullptr;
+        olReq.schema = AiJsonSchemaKind::CaptionLocalLines;
+        JsonValue pOlCapStream = buildOllamaNativePayload(olReq, true, true, nullptr, false, false, 0);
+        EXPECT_TRUE(pOlCapStream.get("stream").asBool(false));
+        EXPECT_TRUE(pOlCapStream.get("format").isObject() &&
+                    pOlCapStream.get("format").get("properties").has("lines"));
+
+        // LAN GenericOpenAi (`192.168.x.x`) still emits strict `json_schema` for `CaptionLocalLines`
+        genReq.endpoint = "http://192.168.1.50:8080/v1/chat/completions";
+        genReq.schema = AiJsonSchemaKind::CaptionLocalLines;
+        JsonValue pLanCap = buildOpenAiCompatiblePayload(genReq, CloudConnectorKind::GenericOpenAi);
+        EXPECT_EQ(pLanCap.get("response_format").get("type").asString(), std::string("json_schema"));
+        EXPECT_EQ(pLanCap.get("response_format").get("json_schema").get("name").asString(),
+                  std::string("caption_local_lines"));
     }
 
     // 3. Gemini Native, OpenAI, and Ollama response parsers

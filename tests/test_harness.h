@@ -178,6 +178,7 @@ void testLocalEndpointProbeAndIdlePredicates();
 // Live Caption Protocol, Reconciler, Format/VAD, Context, UI & Realtime WS (test_caption_*.cpp)
 void testRealtimeWireProtocolsAndUpsampler();
 void testCaptionDeltaParsersAndLanguageRouting();
+void testCaptionStage2AdapterAndPostParseParity();
 void testCaptionReconcilerTurnLifecycleInvariants();
 void testCaptionReconcilerModelSplitAndMergePrev();
 void testCaptionReconcilerSameLanguageAndPauseMerge();

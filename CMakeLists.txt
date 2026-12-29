@@ -186,6 +186,8 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/caption/realtime_caption_loop.cpp
     src/caption/caption_context.cpp
     src/caption/caption_context_format.cpp
+    src/caption/caption_stage2_adapter.cpp
+    src/caption/caption_stage2_postparse.cpp
     src/caption/caption_translator.cpp
     src/caption/caption_client.cpp
     src/caption/caption_fallback_pipeline.cpp

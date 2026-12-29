@@ -328,10 +328,12 @@ void LocalSpeechAudioWindow::reset() {
     activeVoicedCount_ = 0;
     consecutiveVoice_ = 0;
     consecutiveSilence_ = 0;
+    maxSilenceSinceSnap_ = 0;
     lastSnapUttId_ = 0;
     lastSnapTotalFrames_ = 0;
     lastSnapVoicedFrames_ = 0;
     lastSnapTrailSilence_ = 0;
+    maxSilenceSinceSnap_ = consecutiveSilence_;
     hasCachedInterim_ = false;
     cachedInterimUttId_ = 0;
     cachedInterimVoiced_ = 0;
@@ -409,6 +411,7 @@ void LocalSpeechAudioWindow::finalizeActiveUtterance() {
         activeVoicedCount_ = 0;
         consecutiveVoice_ = 0;
         consecutiveSilence_ = 0;
+        maxSilenceSinceSnap_ = 0;
         return;
     }
 
@@ -429,6 +432,7 @@ void LocalSpeechAudioWindow::finalizeActiveUtterance() {
         task.totalFramesAtSnap = totalFramesInUtt_;
         task.totalVoicedAtSnap = totalVoicedInUtt_;
         task.trailingSilenceFrames = consecutiveSilence_;
+        task.maxSilenceFramesSinceSnap = std::max(maxSilenceSinceSnap_, consecutiveSilence_);
         task.isFinal = true;
         if (canReuseZeroCost) {
             task.reuseCachedTranscript = true;
@@ -450,6 +454,7 @@ void LocalSpeechAudioWindow::finalizeActiveUtterance() {
     activeVoicedCount_ = 0;
     consecutiveVoice_ = 0;
     consecutiveSilence_ = 0;
+    maxSilenceSinceSnap_ = 0;
     inUtterance_ = false;
     hasCachedInterim_ = false;
     cachedInterimText_.clear();
@@ -582,6 +587,7 @@ void LocalSpeechAudioWindow::cutActiveWindowAtValley(bool triggeredByBreathPause
     lastSnapTotalFrames_ = 0;
     lastSnapVoicedFrames_ = 0;
     lastSnapTrailSilence_ = 0;
+    maxSilenceSinceSnap_ = consecutiveSilence_;
     hasCachedInterim_ = false;
     cachedInterimText_.clear();
     cachedInterimLangHeader_.clear();
@@ -610,6 +616,7 @@ void LocalSpeechAudioWindow::processSingleFrame(const int16_t* frame) {
                 totalVoicedInUtt_ = 0;
                 activeVoicedCount_ = 0;
                 consecutiveSilence_ = 0;
+                maxSilenceSinceSnap_ = 0;
                 activeFrames_.clear();
                 for (auto& pr : preRoll_) {
                     ++totalFramesInUtt_;
@@ -639,6 +646,9 @@ void LocalSpeechAudioWindow::processSingleFrame(const int16_t* frame) {
         consecutiveSilence_ = 0;
     } else {
         ++consecutiveSilence_;
+        if (consecutiveSilence_ > maxSilenceSinceSnap_) {
+            maxSilenceSinceSnap_ = consecutiveSilence_;
+        }
     }
     activeFrames_.push_back(std::move(meta));
 
@@ -689,6 +699,7 @@ void LocalSpeechAudioWindow::flush() {
     preRoll_.clear();
     consecutiveVoice_ = 0;
     consecutiveSilence_ = 0;
+    maxSilenceSinceSnap_ = 0;
 }
 
 bool LocalSpeechAudioWindow::hasPendingWork() const {
@@ -727,6 +738,7 @@ bool LocalSpeechAudioWindow::tryPopNextTask(LocalAsrDecodeTask& outTask) {
         lastSnapTotalFrames_ = totalFramesInUtt_;
         lastSnapVoicedFrames_ = totalVoicedInUtt_;
         lastSnapTrailSilence_ = consecutiveSilence_;
+        maxSilenceSinceSnap_ = consecutiveSilence_;
         return false;
     }
 
@@ -737,12 +749,14 @@ bool LocalSpeechAudioWindow::tryPopNextTask(LocalAsrDecodeTask& outTask) {
     outTask.windowFramesAtSnap = trimmedEnd;
     outTask.totalVoicedAtSnap = totalVoicedInUtt_;
     outTask.trailingSilenceFrames = consecutiveSilence_;
+    outTask.maxSilenceFramesSinceSnap = std::max(maxSilenceSinceSnap_, consecutiveSilence_);
     outTask.isFinal = false;
 
     lastSnapUttId_ = utteranceId_;
     lastSnapTotalFrames_ = totalFramesInUtt_;
     lastSnapVoicedFrames_ = totalVoicedInUtt_;
     lastSnapTrailSilence_ = consecutiveSilence_;
+    maxSilenceSinceSnap_ = consecutiveSilence_;
     return true;
 }
 

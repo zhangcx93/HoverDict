@@ -145,10 +145,7 @@ CaptionTranslateTarget buildCaptionTranslateTarget(const AppConfig& cfg, const R
                       ai_detail::isLocalEndpointUrl(route.translateEndpoint) ||
                       (ai_detail::detectCloudConnector(route.translateEndpoint) ==
                        ai_detail::CloudConnectorKind::OllamaNative);
-    t.useLocalLinesSchema = isLocalProvider && !route.translateIsDedicatedMt &&
-                            ai_detail::isLocalEndpointUrl(route.translateEndpoint) &&
-                            (ai_detail::detectCloudConnector(route.translateEndpoint) !=
-                             ai_detail::CloudConnectorKind::OllamaNative);
+    t.useLocalLinesSchema = isLocalProvider && !route.translateIsDedicatedMt;
     t.targetLanguage = cfg.targetLanguage;
     t.sourceLanguages = cfg.sourceLanguages;
     return t;

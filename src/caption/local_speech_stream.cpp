@@ -849,7 +849,7 @@ void LocalSpeechStream::workerLoop() {
                 upd.isFinal = false;
                 upd.atomicTurnRow = true;
                 upd.detectedLanguageCode = filterLocalAsrDetectedLang(cacheLangHeader, transcript);
-                upd.speakerPaused = (task.trailingSilenceFrames >= 6u);
+                upd.speakerPaused = (task.trailingSilenceFrames >= 6u || task.maxSilenceFramesSinceSnap >= 9u);
                 emitTurn(upd);
             }
         }

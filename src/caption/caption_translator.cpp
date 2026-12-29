@@ -2,8 +2,8 @@
 #include "ai/ai_chat_transport.h"
 #include "caption/caption_context.h"
 #include "caption/caption_reconciler.h"
+#include "caption/caption_stage2_adapter.h"
 #include "caption/caption_stream_align.h"
-#include "common/json_lite.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
@@ -42,14 +42,6 @@ bool isModelUnavailableError(const std::string& err) {
            lo.find("unavailable") != std::string::npos;
 }
 
-bool mightStillBeSameSentinelPrefix(const std::string& raw) {
-    const std::string t = trimAscii(raw);
-    if (t.empty()) return true;
-    if (t[0] != '[') return false;
-    const std::string lo = toLowerAscii(t);
-    return lo.size() <= 6 && std::string("[same]").compare(0, lo.size(), lo) == 0;
-}
-
 // UTF-8 codepoint-safe continuation check (never slices multi-byte CJK/Hangul/Cyrillic codepoints).
 bool isMinorEditContinuation(const std::string& prevNorm, const std::string& nextNorm) {
     if (prevNorm.empty() || nextNorm.size() <= prevNorm.size()) return false;
@@ -65,26 +57,6 @@ bool isMinorEditContinuation(const std::string& prevNorm, const std::string& nex
         if (nextNorm.find(prevNorm.data() + pos[i], 0, pos[i + 3u] - pos[i]) != std::string::npos) ++matched;
     }
     return total > 0 && (matched * 100u >= total * 70u);
-}
-
-bool looksLikeUnparsedJsonOrProtocolLeak(const std::string& s) {
-    const std::string t = trimAscii(s);
-    if (t.empty()) return false;
-    if (t.compare(0, 3, "```") == 0) return true;
-    if (t.find('{') != std::string::npos &&
-        (t.find("\"c\"") != std::string::npos || t.find("\"completed\"") != std::string::npos ||
-         t.find("\"lines\"") != std::string::npos || t.find("\"live_op\"") != std::string::npos ||
-         t.find("\"live_t\"") != std::string::npos || t.find("\"merge_prev\"") != std::string::npos ||
-         t.find("\"op\"") != std::string::npos || t.find("\"same_lang\"") != std::string::npos)) return true;
-    const std::string lo = toLowerAscii(t);
-    if (lo == "p" || lo == "p:" || lo == "k" || lo == "k:" || lo == "s" || lo == "s:" ||
-        lo == "o" || lo == "o:" || lo == "a" || lo == "a:" || lo == "r" || lo == "r:" ||
-        lo == "t" || lo == "t:") return true;
-    if (t.size() >= 2 && (t[1] == ':' || (t.size() >= 4 && t.compare(1, 3, "\xEF\xBC\x9A") == 0))) {
-        const char ch = static_cast<char>(std::toupper(static_cast<unsigned char>(t[0])));
-        if (ch == 'O' || ch == 'P' || ch == 'K' || ch == 'S' || ch == 'A' || ch == 'R' || ch == 'T') return true;
-    }
-    return t.size() >= 2 && (t[0] == 'P' || t[0] == 'p') && (t[1] == '\n' || t[1] == '\r');
 }
 
 bool isTrailingSentencePunctCp(uint32_t cp) {
@@ -392,9 +364,8 @@ bool CaptionTranslationPool::popNextJob(QueuedEntry& outEntry,
             outPromotedFinal = std::make_shared<std::atomic<bool>>(outEntry.job.isFinal);
             const std::string effLang = effectiveTargetLanguage(outEntry.job.target);
             const std::string slotModel = resolveEffectiveModelLocked(outEntry.job.target.endpoint, outEntry.job.target.model);
-            const bool isStructSeg = !outEntry.job.target.isDedicatedMt &&
-                (outEntry.job.target.useLocalLinesSchema ||
-                 ai_detail::detectCloudConnector(outEntry.job.target.endpoint) == ai_detail::CloudConnectorKind::GeminiNative);
+            const bool isStructSeg = isStructuredStage2Adapter(
+                selectCaptionStage2Adapter(outEntry.job.target, slotModel));
             inFlight_.push_back(InFlightSlot{
                 outEntry.job.segId, outEntry.revision, outEntry.job.isFinal, isStructSeg,
                 outEntry.job.prevMergeSegId, trimAscii(outEntry.job.originalText),
@@ -421,20 +392,18 @@ void CaptionTranslationPool::workerMain() {
         const bool isLocal = isLocalTranslateTarget(entry.job.target);
         const std::string targetLang = effectiveTargetLanguage(entry.job.target);
         const std::string normKey = normalizeCaptionCompareKey(entry.job.originalText);
-        const auto connectorKind = ai_detail::detectCloudConnector(entry.job.target.endpoint);
-        const bool isGeminiDelta = (connectorKind == ai_detail::CloudConnectorKind::GeminiNative) &&
-                                   !entry.job.target.isDedicatedMt;
-        const bool isLocalLines = entry.job.target.useLocalLinesSchema && !entry.job.target.isDedicatedMt;
         AppConfig cfg;
         CaptionTranslateCallbacks cbs;
         bool hasCompletedMatch = false, needFinalSplit = false;
         std::string cachedTrans, prevOrigForDelta, prevTransForDelta, activeModel;
+        CaptionStage2AdapterKind adapter = CaptionStage2AdapterKind::GenericCloudPlain;
         const std::string fallbackKey = entry.job.target.endpoint + "|" + entry.job.target.model;
         {
             std::lock_guard<std::mutex> lk(mu_);
             cfg = cfgSnap_;
             cbs = cbs_;
             activeModel = resolveEffectiveModelLocked(entry.job.target.endpoint, entry.job.target.model);
+            adapter = selectCaptionStage2Adapter(entry.job.target, activeModel);
             auto cit = completedBySeg_.find(entry.job.segId);
             const bool compValid = (cit != completedBySeg_.end() &&
                                     cit->second.targetLang == targetLang && cit->second.model == activeModel);
@@ -442,7 +411,7 @@ void CaptionTranslationPool::workerMain() {
                 const bool prevMergeChanged = (entry.job.prevMergeSegId != 0 &&
                                                cit->second.prevMergeSegId != entry.job.prevMergeSegId);
                 needFinalSplit = entry.job.isFinal && cit->second.fromHeldMultiLine;
-                const bool exactSegMatch = !(isGeminiDelta || isLocalLines) ||
+                const bool exactSegMatch = !isStructuredStage2Adapter(adapter) ||
                     stripTrailingSentencePunctKey(cit->second.origText) ==
                     stripTrailingSentencePunctKey(entry.job.originalText);
                 if (cit->second.origNormKey == normKey && exactSegMatch && !prevMergeChanged && !needFinalSplit) {
@@ -562,14 +531,27 @@ void CaptionTranslationPool::workerMain() {
         }
         const std::string& destLang = targetLang;
         // Keep `allowSameSentinel` constant (`true`) on local plain-text endpoints to preserve llama-server KV cache.
-        const bool allowSameSentinel = !isGeminiDelta && !isLocalLines &&
+        const bool allowSameSentinel = !isStructuredStage2Adapter(adapter) &&
                                        (isLocal || captionTextCanPlausiblyBeTargetLang(entry.job.originalText, destLang));
+
+        CaptionStage2RequestInput reqIn;
+        reqIn.originalText = entry.job.originalText;
+        reqIn.priorContextSentence = entry.job.priorContextSentence;
+        reqIn.priorDialoguePairs = entry.job.priorDialoguePairs;
+        reqIn.sceneContextBlock = entry.job.sceneContextBlock;
+        reqIn.prevMergeSegId = entry.job.prevMergeSegId;
+        reqIn.prevMergeOriginal = entry.job.prevMergeOriginal;
+        reqIn.prevOrigForDelta = prevOrigForDelta;
+        reqIn.prevTransForDelta = prevTransForDelta;
+        reqIn.existingTranslationDraft = entry.job.existingTranslationDraft;
+        reqIn.destLang = destLang;
+        reqIn.activeModel = activeModel;
+        reqIn.needFinalSplit = needFinalSplit;
 
         ai_detail::ChatCallRequest req;
         req.endpoint = entry.job.target.endpoint;
         req.model = activeModel;
         req.apiKey = entry.job.target.apiKey;
-        req.maxTokens = (isGeminiDelta || isLocalLines) ? 512 : 320;
         req.timeoutMs = isLocal ? 9000 : (entry.job.isFinal ? 7500 : 6500);
         req.cancelFlag = cancel.get();
         req.allowLocalTransientRetry = isLocal;
@@ -577,81 +559,10 @@ void CaptionTranslationPool::workerMain() {
 
         bool sentDraftInReq = false;
         auto configureRequestBody = [&](bool includeDraft, bool permitSame) {
-            req.systemPrompt.clear(); req.userText.clear(); req.historyTurns.clear();
-            req.model = activeModel;
-            const bool isHelium = isGeminiDelta && ai_detail::isGeminiHeliumModel(activeModel);
-            req.schema = isGeminiDelta
-                ? (isHelium ? ai_detail::AiJsonSchemaKind::None : ai_detail::AiJsonSchemaKind::CaptionLiveDelta)
-                : (isLocalLines ? ai_detail::AiJsonSchemaKind::CaptionLocalLines : ai_detail::AiJsonSchemaKind::None);
-
-            sentDraftInReq = false;
-            if (isGeminiDelta) {
-                req.systemPrompt = isHelium
-                    ? buildGeminiHeliumDeltaSystemPrompt(destLang, entry.job.sceneContextBlock)
-                    : buildGeminiLiveDeltaSystemPrompt(destLang, entry.job.sceneContextBlock);
-                if (!entry.job.priorContextSentence.empty())
-                    req.userText += "<ctx>\n" + neutralizeCaptionPromptTags(entry.job.priorContextSentence) + "\n</ctx>\n";
-                if (!entry.job.prevMergeOriginal.empty())
-                    req.userText += "<prev>\n" + neutralizeCaptionPromptTags(entry.job.prevMergeOriginal) + "\n</prev>\n";
-                if (includeDraft && !needFinalSplit && !prevOrigForDelta.empty() && !prevTransForDelta.empty()) {
-                    req.userText += "Previous speech: " + neutralizeCaptionPromptTags(prevOrigForDelta) + "\n";
-                    req.userText += "Already on screen: " + neutralizeCaptionPromptTags(prevTransForDelta) + "\n";
-                    sentDraftInReq = true;
-                }
-                req.userText += "Current speech: " + neutralizeCaptionPromptTags(entry.job.originalText);
-            } else if (isLocalLines) {
-                req.systemPrompt = buildLocalCaptionLinesSystemPrompt(destLang, entry.job.sceneContextBlock);
-                const size_t nHist = entry.job.priorDialoguePairs.size();
-                for (size_t hi = (nHist > 2u ? nHist - 2u : 0u); hi < nHist; ++hi) {
-                    const auto& p = entry.job.priorDialoguePairs[hi];
-                    if (p.orig.empty() || p.trans.empty()) continue;
-                    JsonValue ln = JsonValue::object(), arr = JsonValue::array(), hObj = JsonValue::object();
-                    ln["o"] = p.orig; ln["t"] = p.trans;
-                    arr.asArrayMut().push_back(std::move(ln));
-                    hObj["same_lang"] = false; hObj["merge_prev"] = false; hObj["lines"] = std::move(arr);
-                    req.historyTurns.emplace_back(
-                        "<speech>\n" + neutralizeCaptionPromptTags(p.orig) + "\n</speech>", hObj.dump());
-                }
-                if (!entry.job.prevMergeOriginal.empty())
-                    req.userText += "<prev>\n" + neutralizeCaptionPromptTags(entry.job.prevMergeOriginal) + "\n</prev>\n";
-                req.userText += "<speech>\n" + neutralizeCaptionPromptTags(entry.job.originalText) + "\n</speech>";
-            } else if (entry.job.target.isDedicatedMt) {
-                const bool barePromptOnly = (toLowerAscii(activeModel).find("translategemma") != std::string::npos);
-                if (!barePromptOnly) {
-                    if (!entry.job.sceneContextBlock.empty()) req.userText += entry.job.sceneContextBlock + "\n";
-                    if (!entry.job.priorDialoguePairs.empty()) {
-                        for (const auto& p : entry.job.priorDialoguePairs)
-                            if (!p.orig.empty() && !p.trans.empty()) req.historyTurns.emplace_back(p.orig, p.trans);
-                    } else if (!entry.job.priorContextSentence.empty()) {
-                        req.userText += "<ctx>\n" + neutralizeCaptionPromptTags(entry.job.priorContextSentence) + "\n</ctx>\n";
-                    }
-                }
-                std::string notes;
-                if (!req.userText.empty()) notes += "use <scene>/<ctx> for terminology and pronouns only; never repeat them";
-                if (permitSame) {
-                    if (!notes.empty()) notes += "; ";
-                    notes += "if already completely in " + destLang + ", output [SAME]; keep any " + destLang + " words as-is";
-                }
-                if (!barePromptOnly) {
-                    if (!notes.empty()) notes += "; ";
-                    notes += "omit a trailing period if the sentence is unfinished";
-                }
-                req.userText += "Translate ONLY the following spoken subtitle into natural " + destLang +
-                                (notes.empty() ? "" : (" (" + notes + ")")) + ":\n" + entry.job.originalText;
-            } else {
-                req.systemPrompt = buildFastCaptionTranslateSystemPrompt(destLang, permitSame, entry.job.sceneContextBlock);
-                if (!entry.job.priorDialoguePairs.empty()) {
-                    for (const auto& p : entry.job.priorDialoguePairs)
-                        if (!p.orig.empty() && !p.trans.empty()) req.historyTurns.emplace_back(p.orig, p.trans);
-                } else if (!entry.job.priorContextSentence.empty()) {
-                    req.userText += "<ctx>\n" + neutralizeCaptionPromptTags(entry.job.priorContextSentence) + "\n</ctx>\n";
-                }
-                if (includeDraft && !entry.job.existingTranslationDraft.empty()) {
-                    req.userText += "<draft>" + neutralizeCaptionPromptTags(entry.job.existingTranslationDraft) + "</draft>\n";
-                    sentDraftInReq = true;
-                }
-                req.userText += "<text>" + neutralizeCaptionPromptTags(entry.job.originalText) + "</text>";
-            }
+            reqIn.activeModel = activeModel;
+            adapter = selectCaptionStage2Adapter(entry.job.target, activeModel);
+            req.maxTokens = isStructuredStage2Adapter(adapter) ? 512 : 320;
+            buildCaptionStage2AdapterRequest(adapter, reqIn, includeDraft, permitSame, req, sentDraftInReq);
         };
         configureRequestBody(/*includeDraft=*/true, /*permitSame=*/allowSameSentinel);
 
@@ -686,17 +597,6 @@ void CaptionTranslationPool::workerMain() {
             if (okCur) cbs.onPartial(entry.job.sessionGen, entry.job.segId, partialText, effFinal);
         };
 
-        auto isVerbatimNormMatch = [](const std::string& src, const std::string& tr) {
-            if (src.empty() || tr.empty()) return false;
-            const std::string ns = normalizeCaptionCompareKey(src);
-            return ns.size() >= 2u && ns == normalizeCaptionCompareKey(tr);
-        };
-        auto isStreamingVerbatimPrefix = [](const std::string& src, const std::string& partialTr) {
-            if (src.empty() || partialTr.empty()) return false;
-            const std::string ns = normalizeCaptionCompareKey(src), np = normalizeCaptionCompareKey(partialTr);
-            return !np.empty() && ns.size() >= np.size() && ns.compare(0, np.size(), np) == 0;
-        };
-
         auto runAttempt = [&]() -> ai_detail::ChatCallResponse {
             acc.clear();
             lastEmitMs = 0;
@@ -705,35 +605,10 @@ void CaptionTranslationPool::workerMain() {
                 if (!isStillCurrent()) { cancel->store(true, std::memory_order_release); return; }
                 const uint64_t now = platform::monotonicMs();
                 if (lastEmitMs != 0 && now - lastEmitMs < 16ULL) return;
-
-                if (isGeminiDelta) {
-                    std::string pOp, pTxt;
-                    if (tryExtractCaptionLiveDeltaPartial(acc, pOp, pTxt)) {
-                        if (pOp == "append" && sentDraftInReq && !prevTransForDelta.empty()) {
-                            lastEmitMs = now;
-                            emitPartialChecked(prevTransForDelta + pTxt);
-                        } else if (pOp == "replace" && !isStreamingVerbatimPrefix(entry.job.originalText, pTxt)) {
-                            lastEmitMs = now;
-                            emitPartialChecked(pTxt);
-                        }
-                    }
-                    return;
-                }
-                if (isLocalLines) {
-                    std::string pTxt;
-                    if (acc.find('{') != std::string::npos &&
-                        tryExtractCaptionLocalLinesPartial(acc, entry.job.originalText, pTxt) &&
-                        !isStreamingVerbatimPrefix(entry.job.originalText, pTxt)) {
-                        lastEmitMs = now;
-                        emitPartialChecked(pTxt);
-                    }
-                    return;
-                }
-                if (mightStillBeSameSentinelPrefix(acc)) return;
-                const std::string clean = cleanTranslatedCaptionOutput(acc, /*streamingPartial=*/true);
-                if (!clean.empty() && !isUntranslatedCaptionEcho(entry.job.originalText, clean, destLang)) {
+                std::string partialOut;
+                if (tryExtractCaptionStage2StreamingPartial(adapter, acc, reqIn, sentDraftInReq, partialOut)) {
                     lastEmitMs = now;
-                    emitPartialChecked(clean);
+                    emitPartialChecked(partialOut);
                 }
             });
         };
@@ -755,181 +630,84 @@ void CaptionTranslationPool::workerMain() {
         }
 
         std::string rawResult = ai_detail::stripThinkBlocks(acc.empty() ? resp.assistantText : acc);
-        bool isSameLang = false, isHoldNoop = false, suppressedEcho = false;
-        bool liveTailSameLang = false, didMergePrev = false;
-        std::string finalTrans;
-        std::vector<CaptionCommittedLine> committedSplit;
+        CaptionStage2Decision dec;
+        if (resp.ok) {
+            bool canRetryDraftSame = !isStructuredStage2Adapter(adapter);
+            bool canRetryForeignEcho = true;
+            while (true) {
+                const bool reqIsFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
+                const bool isStruct = isStructuredStage2Adapter(adapter);
+                CaptionStage2WireParsed wireParsed;
+                parseCaptionStage2WireOutput(adapter, rawResult, reqIn, reqIsFinal, wireParsed);
+                dec = resolveCaptionStage2Decision(
+                    wireParsed, reqIn, sentDraftInReq, allowSameSentinel, reqIsFinal,
+                    canRetryDraftSame && !cancel->load(std::memory_order_acquire),
+                    canRetryForeignEcho && !cancel->load(std::memory_order_acquire),
+                    /*allowVerbatimEchoRetry=*/!isStruct);
 
-        auto foldVerbatimTargetEcho = [&](const std::string& src, std::string& tr, bool& outSame, bool& outSupp) {
-            if (tr.empty() || !isVerbatimNormMatch(src, tr)) return;
-            if (captionTextCanBeUnmarkedSameLanguage(src, destLang)) { tr.clear(); outSame = true; }
-            else if (isUntranslatedCaptionEcho(src, tr, destLang)) { tr.clear(); outSupp = true; }
-        };
-
-        if (isGeminiDelta && resp.ok) {
-            const bool reqIsFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
-            CaptionLiveDeltaParsed delta;
-            if (parseCaptionLiveDeltaJson(rawResult, delta, entry.job.originalText, entry.job.prevMergeOriginal, reqIsFinal)) {
-                for (auto& ln : delta.completed) {
-                    if (!ln.trans.empty() && isVerbatimNormMatch(ln.orig, ln.trans) &&
-                        captionTextCanBeUnmarkedSameLanguage(ln.orig, destLang)) ln.trans.clear();
+                if (dec.action == CaptionStage2Decision::Action::RetryWithoutDraft) {
+                    canRetryDraftSame = false;
+                    logWarn("LiveCaption [Translate] rejected spurious [SAME] on seg=" +
+                            std::to_string(entry.job.segId) + " — retrying cleanly without <draft>");
+                    configureRequestBody(/*includeDraft=*/false, /*permitSame=*/false);
+                    resp = runAttempt();
+                    rawResult = ai_detail::stripThinkBlocks(acc.empty() ? resp.assistantText : acc);
+                    if (!resp.ok) { dec = CaptionStage2Decision{}; break; }
+                    continue;
                 }
-                if (!delta.completed.empty()) {
-                    didMergePrev = delta.mergePrev && entry.job.prevMergeSegId != 0 && !entry.job.prevMergeOriginal.empty();
-                    liveTailSameLang = (delta.liveOp == "already_target_lang");
-                    finalTrans = (liveTailSameLang || delta.liveOp == "keep") ? std::string{} : trimAscii(delta.liveText);
-                    if (!didMergePrev && delta.completed.size() == 1u && delta.completed[0].trans.empty() && finalTrans.empty())
-                        isSameLang = true;
-                    else
-                        committedSplit = std::move(delta.completed);
-                } else if (delta.mergePrev && delta.liveOp == "append" && entry.job.prevMergeSegId != 0 &&
-                           !entry.job.prevMergeOriginal.empty() && !prevTransForDelta.empty()) {
-                    didMergePrev = true;
-                    committedSplit.push_back(CaptionCommittedLine{
-                        entry.job.prevMergeOriginal + " " + entry.job.originalText,
-                        sanitizeCaptionTranscript(prevTransForDelta + delta.liveText, false, true)
-                    });
-                } else if (delta.liveOp == "already_target_lang") {
-                    isSameLang = true;
-                } else if (delta.liveOp == "keep") {
-                    if (reqIsFinal && !prevTransForDelta.empty()) finalTrans = prevTransForDelta;
-                    else if (!reqIsFinal) isHoldNoop = true;
-                } else if (delta.liveOp == "append") {
-                    finalTrans = (!sentDraftInReq || prevTransForDelta.empty())
-                        ? trimAscii(delta.liveText)
-                        : sanitizeCaptionTranscript(prevTransForDelta + delta.liveText, false, true);
-                } else {
-                    finalTrans = trimAscii(delta.liveText);
-                }
-            } else if (!looksLikeUnparsedJsonOrProtocolLeak(rawResult)) {
-                finalTrans = cleanTranslatedCaptionOutput(rawResult, /*streamingPartial=*/false);
-            }
-            if (committedSplit.empty()) foldVerbatimTargetEcho(entry.job.originalText, finalTrans, isSameLang, suppressedEcho);
-        } else if (isLocalLines && resp.ok) {
-            CaptionLocalLinesParsed loc;
-            if (parseCaptionLocalLinesJson(rawResult, loc)) {
-                if (loc.lines.size() == 1u && !loc.mergePrev && !loc.lines[0].trans.empty() &&
-                    isVerbatimNormMatch(loc.lines[0].orig, loc.lines[0].trans) &&
-                    !captionTextCanBeUnmarkedSameLanguage(loc.lines[0].orig, destLang) &&
-                    isUntranslatedCaptionEcho(loc.lines[0].orig, loc.lines[0].trans, destLang)) {
-                    loc.lines.clear();
-                    suppressedEcho = true;
-                }
-                for (auto& ln : loc.lines) {
-                    if (!ln.trans.empty() && isVerbatimNormMatch(ln.orig, ln.trans) &&
-                        (captionTextCanBeUnmarkedSameLanguage(ln.orig, destLang) ||
-                         isUntranslatedCaptionEcho(ln.orig, ln.trans, destLang))) ln.trans.clear();
-                }
-                if (loc.sameLang) {
-                    isSameLang = true;
-                } else if (!loc.lines.empty()) {
-                    const bool wantFinal = entry.job.isFinal || promotedFinal->load(std::memory_order_acquire);
-                    const bool hasPrev = (entry.job.prevMergeSegId != 0 && !entry.job.prevMergeOriginal.empty());
-                    if (!loc.mergePrev && hasPrev && loc.lines.size() >= 2u) {
-                        const std::string nPrev = normalizeCaptionCompareKey(entry.job.prevMergeOriginal);
-                        if (!nPrev.empty() && normalizeCaptionCompareKey(loc.lines[0].orig) == nPrev)
-                            loc.lines.erase(loc.lines.begin());
+                if (dec.action == CaptionStage2Decision::Action::RetryStrictTargetLanguage) {
+                    canRetryForeignEcho = false;
+                    canRetryDraftSame = false;
+                    logWarn("LiveCaption [Translate] rejected untranslated source echo on seg=" +
+                            std::to_string(entry.job.segId) + " — retrying strictly in " + destLang);
+                    configureRequestBody(/*includeDraft=*/false, /*permitSame=*/false);
+                    req.systemPrompt += "\nCRITICAL: Do NOT echo or copy the foreign source words! Output ONLY a " +
+                                        destLang + " translation.";
+                    const std::string prevModel = req.model;
+                    if (!entry.job.target.fallbackModel.empty() && entry.job.target.fallbackModel != req.model) {
+                        req.model = entry.job.target.fallbackModel;
                     }
-                    const bool validMerge = loc.mergePrev && hasPrev;
-                    if (validMerge) {
-                        if (loc.lines.size() >= 2u) {
-                            const std::string comb = entry.job.prevMergeOriginal + " " + entry.job.originalText;
-                            const std::vector<CaptionCommittedLine> firstOnly{ loc.lines[0] };
-                            const std::string tail0 = sliceUncommittedTurnTail(
-                                comb, advanceCommittedTurnCursor(comb, 0, firstOnly), buildCommittedTurnAnchor(firstOnly));
-                            if (!hasCaptionSpokenToken(tail0)) loc.lines.resize(1u);
-                        }
-                        didMergePrev = true;
+                    resp = runAttempt();
+                    req.model = prevModel;
+                    rawResult = ai_detail::stripThinkBlocks(acc.empty() ? resp.assistantText : acc);
+                    if (!resp.ok) {
+                        if (dec.suppressedEcho) { resp.ok = true; resp.error.clear(); }
+                        dec = CaptionStage2Decision{};
+                        break;
                     }
-                    if (validMerge || loc.lines.size() >= 2u) {
-                        if ((validMerge && loc.lines.size() == 1u) || wantFinal) {
-                            committedSplit = std::move(loc.lines);
-                        } else {
-                            finalTrans = trimAscii(loc.lines.back().trans);
-                            liveTailSameLang = finalTrans.empty() &&
-                                               captionTextCanPlausiblyBeTargetLang(loc.lines.back().orig, destLang);
-                            loc.lines.pop_back();
-                            committedSplit = std::move(loc.lines);
-                        }
-                    } else {
-                        finalTrans = trimAscii(loc.lines[0].trans);
-                        if (finalTrans.empty() && captionTextCanPlausiblyBeTargetLang(loc.lines[0].orig, destLang))
-                            isSameLang = true;
-                    }
+                    continue;
                 }
-            } else if (isSameLanguageCaptionSentinel(rawResult)) {
-                isSameLang = true;
-            } else if (!looksLikeUnparsedJsonOrProtocolLeak(rawResult)) {
-                finalTrans = cleanTranslatedCaptionOutput(rawResult, /*streamingPartial=*/false);
-                foldVerbatimTargetEcho(entry.job.originalText, finalTrans, isSameLang, suppressedEcho);
+                break;
             }
-        } else {
-            isSameLang = resp.ok && isSameLanguageCaptionSentinel(rawResult);
-            if (isSameLang && !cancel->load(std::memory_order_acquire) &&
-                (!allowSameSentinel || !entry.job.existingTranslationDraft.empty())) {
-                logWarn("LiveCaption [Translate] rejected spurious [SAME] on seg=" +
-                        std::to_string(entry.job.segId) + " — retrying cleanly without <draft>");
-                configureRequestBody(/*includeDraft=*/false, /*permitSame=*/false);
-                resp = runAttempt();
-                rawResult = ai_detail::stripThinkBlocks(acc.empty() ? resp.assistantText : acc);
-                isSameLang = false;
-            }
-            if (!looksLikeUnparsedJsonOrProtocolLeak(rawResult)) {
-                finalTrans = isSameLang ? std::string{} : cleanTranslatedCaptionOutput(rawResult, /*streamingPartial=*/false);
-            }
-            if (resp.ok && !isSameLang && !finalTrans.empty() && !cancel->load(std::memory_order_acquire) &&
-                isUntranslatedCaptionEcho(entry.job.originalText, finalTrans, destLang)) {
-                logWarn("LiveCaption [Translate] rejected untranslated source echo on seg=" +
-                        std::to_string(entry.job.segId) + " — retrying strictly in " + destLang);
-                configureRequestBody(/*includeDraft=*/false, /*permitSame=*/false);
-                req.systemPrompt += "\nCRITICAL: Do NOT echo or copy the foreign source words! Output ONLY a " +
-                                    destLang + " translation.";
-                const std::string prevModel = req.model;
-                if (!entry.job.target.fallbackModel.empty() && entry.job.target.fallbackModel != req.model)
-                    req.model = entry.job.target.fallbackModel;
-                resp = runAttempt();
-                req.model = prevModel;
-                rawResult = ai_detail::stripThinkBlocks(acc.empty() ? resp.assistantText : acc);
-                finalTrans = cleanTranslatedCaptionOutput(rawResult, /*streamingPartial=*/false);
-                if (!finalTrans.empty() && isUntranslatedCaptionEcho(entry.job.originalText, finalTrans, destLang)) {
-                    if (isVerbatimNormMatch(entry.job.originalText, finalTrans) &&
-                        captionTextCanBeUnmarkedSameLanguage(entry.job.originalText, destLang)) {
-                        finalTrans.clear();
-                        isSameLang = true;
-                    } else {
-                        logWarn("LiveCaption [Translate] retry still echoed source language on seg=" +
-                                std::to_string(entry.job.segId) + " — suppressing untranslated echo");
-                        finalTrans.clear();
-                        suppressedEcho = true;
-                    }
-                    resp.ok = true;
-                    resp.error.clear();
-                }
+            if (dec.suppressedEcho) {
+                resp.ok = true;
+                resp.error.clear();
             }
         }
 
-        if (!committedSplit.empty()) {
+        if (dec.action == CaptionStage2Decision::Action::EmitCommittedSplit && !dec.committedSplit.empty()) {
             const uint64_t elapsedMs = platform::monotonicMs() - t0;
             releaseAndEmit(true, false, {}, [&](bool effFinal) {
                 logInfo("LiveCaption [Translate " + activeModel + "] seg=" + std::to_string(entry.job.segId) +
-                        (didMergePrev ? (" merge_prev=" + std::to_string(entry.job.prevMergeSegId)) : "") +
-                        " committed=" + std::to_string(committedSplit.size()) +
+                        (dec.didMergePrev ? (" merge_prev=" + std::to_string(entry.job.prevMergeSegId)) : "") +
+                        " committed=" + std::to_string(dec.committedSplit.size()) +
                         (effFinal ? " (final)" : " (live)") + " latency=" + std::to_string(elapsedMs) + "ms" +
                         (resp.usageSummary.empty() ? "" : (" (" + resp.usageSummary + ")")));
                 if (cbs.onCommittedSplit) {
-                    const std::string cursorSource = didMergePrev
-                        ? (entry.job.prevMergeOriginal + " " + entry.job.originalText) : entry.job.originalText;
+                    const std::string cursorSource = dec.didMergePrev
+                        ? joinCaptionPrevAndCurSource(entry.job.prevMergeOriginal, entry.job.originalText)
+                        : entry.job.originalText;
                     const std::string sentTailOrig = sliceUncommittedTurnTail(
-                        cursorSource, advanceCommittedTurnCursor(cursorSource, 0, committedSplit),
-                        buildCommittedTurnAnchor(committedSplit));
+                        cursorSource, advanceCommittedTurnCursor(cursorSource, 0, dec.committedSplit),
+                        buildCommittedTurnAnchor(dec.committedSplit));
                     cbs.onCommittedSplit(entry.job.sessionGen, entry.job.segId,
-                                         didMergePrev ? entry.job.prevMergeSegId : 0ULL,
-                                         didMergePrev ? entry.job.prevMergeOriginal : std::string{},
-                                         didMergePrev, committedSplit, entry.job.originalText, sentTailOrig,
-                                         finalTrans, liveTailSameLang, effFinal, targetLang, activeModel);
+                                         dec.didMergePrev ? entry.job.prevMergeSegId : 0ULL,
+                                         dec.didMergePrev ? entry.job.prevMergeOriginal : std::string{},
+                                         dec.didMergePrev, dec.committedSplit, entry.job.originalText, sentTailOrig,
+                                         dec.finalTrans, dec.liveTailSameLang, effFinal, targetLang, activeModel);
                 } else if (cbs.onFinished) {
                     std::string joined;
-                    for (const auto& c : committedSplit) {
+                    for (const auto& c : dec.committedSplit) {
                         if (!c.trans.empty()) {
                             if (!joined.empty() && !isUnspacedCjkUtf8(c.trans)) joined.push_back(' ');
                             joined += c.trans;
@@ -941,7 +719,7 @@ void CaptionTranslationPool::workerMain() {
             continue;
         }
 
-        if (isHoldNoop) {
+        if (dec.action == CaptionStage2Decision::Action::HoldNoop) {
             const uint64_t elapsedMs = platform::monotonicMs() - t0;
             releaseAndEmit(true, false, {}, [&](bool effFinal) {
                 logInfo("LiveCaption [Translate " + activeModel + "] seg=" + std::to_string(entry.job.segId) +
@@ -953,18 +731,18 @@ void CaptionTranslationPool::workerMain() {
             continue;
         }
 
-        const bool okDone = resp.ok && (isSameLang || suppressedEcho || !finalTrans.empty());
+        const bool okDone = resp.ok && (dec.isSameLang || dec.suppressedEcho || !dec.finalTrans.empty());
         const uint64_t elapsedMs = platform::monotonicMs() - t0;
-        releaseAndEmit(okDone, okDone && !suppressedEcho, finalTrans, [&](bool effFinal) {
+        releaseAndEmit(okDone, okDone && !dec.suppressedEcho, dec.finalTrans, [&](bool effFinal) {
             if (okDone) {
                 logInfo("LiveCaption [Translate " + activeModel + "] seg=" + std::to_string(entry.job.segId) +
                         (effFinal ? " (final)" : " (live)") +
-                        (isSameLang ? " [same-lang]" : (suppressedEcho ? " [echo-suppressed]" : "")) +
+                        (dec.isSameLang ? " [same-lang]" : (dec.suppressedEcho ? " [echo-suppressed]" : "")) +
                         " latency=" + std::to_string(elapsedMs) + "ms" +
                         (resp.usageSummary.empty() ? "" : (" (" + resp.usageSummary + ")")));
                 if (cbs.onFinished) {
-                    cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, finalTrans, effFinal,
-                                   suppressedEcho ? std::string("suppressed_echo") : std::string{});
+                    cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, dec.finalTrans, effFinal,
+                                   dec.suppressedEcho ? std::string("suppressed_echo") : std::string{});
                 }
             } else {
                 if (!resp.error.empty() && resp.error != "Cancelled") {

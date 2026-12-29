@@ -1,7 +1,9 @@
 #include "test_harness.h"
 
 #include "caption/caption_client.h"
+#include "caption/caption_fallback_pipeline.h"
 #include "caption/caption_reconciler.h"
+#include "caption/caption_stage2_adapter.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
 #include "caption/caption_translator.h"
@@ -10,6 +12,7 @@
 #include "common/config.h"
 #include "common/json_lite.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -503,6 +506,194 @@ void testCaptionDeltaParsersAndLanguageRouting() {
             EXPECT_EQ(loaded.captionUseLiveTranslate, cfg.captionUseLiveTranslate);
             std::error_code ec;
             std::filesystem::remove(std::filesystem::path(tmpPathW), ec);
+        }
+    }
+}
+
+void testCaptionStage2AdapterAndPostParseParity() {
+    // 1) Exhaustive adapter selection & ExternalLocal Ollama / LAN structured routing parity
+    {
+        CaptionTranslateTarget gemTgt;
+        gemTgt.endpoint = "https://generativelanguage.googleapis.com/v1beta";
+        EXPECT_EQ(selectCaptionStage2Adapter(gemTgt, "gemini-helium"), CaptionStage2AdapterKind::HeliumTaggedDelta);
+        EXPECT_EQ(selectCaptionStage2Adapter(gemTgt, "gemini-2.5-flash"), CaptionStage2AdapterKind::CloudJsonDelta);
+
+        AppConfig extCfg;
+        extCfg.ai.enabled = true;
+        extCfg.ai.provider = "external_local";
+        extCfg.targetLanguage = "Simplified Chinese";
+        ResolvedCaptionRoute extRoute;
+        extRoute.kind = CaptionRouteKind::TwoStageLocalSpeech;
+        extRoute.translateEndpoint = "http://localhost:11434/api/chat";
+        extRoute.translateModel = "qwen3.5:4b";
+        const CaptionTranslateTarget ollamaTgt = buildCaptionTranslateTarget(extCfg, extRoute);
+        EXPECT_TRUE(ollamaTgt.isLocalServer && ollamaTgt.useLocalLinesSchema);
+        EXPECT_EQ(selectCaptionStage2Adapter(ollamaTgt, ollamaTgt.model),
+                  CaptionStage2AdapterKind::LocalStructuredLines);
+
+        extRoute.translateEndpoint = "http://192.168.1.50:8080/v1/chat/completions";
+        extRoute.translateModel = "qwen3.5-4b";
+        const CaptionTranslateTarget lanTgt = buildCaptionTranslateTarget(extCfg, extRoute);
+        EXPECT_TRUE(lanTgt.isLocalServer && lanTgt.useLocalLinesSchema);
+        EXPECT_EQ(selectCaptionStage2Adapter(lanTgt, lanTgt.model),
+                  CaptionStage2AdapterKind::LocalStructuredLines);
+
+        extRoute.translateIsDedicatedMt = true;
+        extRoute.translateModel = "hy-mt3";
+        const CaptionTranslateTarget mtTgt = buildCaptionTranslateTarget(extCfg, extRoute);
+        EXPECT_FALSE(mtTgt.useLocalLinesSchema);
+        EXPECT_EQ(selectCaptionStage2Adapter(mtTgt, mtTgt.model), CaptionStage2AdapterKind::DedicatedMtPlain);
+
+        CaptionTranslateTarget cloudTgt;
+        cloudTgt.endpoint = "https://api.openai.com/v1/chat/completions";
+        EXPECT_EQ(selectCaptionStage2Adapter(cloudTgt, "gpt-4o-mini"), CaptionStage2AdapterKind::GenericCloudPlain);
+    }
+
+    // 2) LocalStructuredLines request builder: real multi-line history pairing (zero synthetic content or word-count gates)
+    {
+        CaptionStage2RequestInput in;
+        in.destLang = "Simplified Chinese";
+        in.activeModel = "qwen3.5-4b";
+        in.originalText = "First clause grows naturally";
+        ai_detail::ChatCallRequest req;
+        bool sentDraft = false;
+        buildCaptionStage2AdapterRequest(CaptionStage2AdapterKind::LocalStructuredLines, in, true, false, req, sentDraft);
+        EXPECT_FALSE(sentDraft);
+        EXPECT_TRUE(req.historyTurns.empty());
+        EXPECT_EQ(req.userText, std::string("<speech>\nFirst clause grows naturally\n</speech>"));
+
+        in.priorDialoguePairs = {
+            { "First completed thought,", "\xE7\xAC\xAC\xE4\xB8\x80\xE4\xB8\xAA\xE5\xAE\x8C\xE6\x95\xB4\xE6\x83\xB3\xE6\xB3\x95\xEF\xBC\x8C" },
+            { "and second completed thought.", "\xE4\xBB\xA5\xE5\x8F\x8A\xE7\xAC\xAC\xE4\xBA\x8C\xE4\xB8\xAA\xE5\xAE\x8C\xE6\x95\xB4\xE6\x83\xB3\xE6\xB3\x95\xE3\x80\x82" }
+        };
+        buildCaptionStage2AdapterRequest(CaptionStage2AdapterKind::LocalStructuredLines, in, true, false, req, sentDraft);
+        EXPECT_EQ(req.historyTurns.size(), static_cast<size_t>(1));
+        JsonValue h0;
+        EXPECT_TRUE(JsonValue::parse(req.historyTurns[0].second, h0));
+        EXPECT_EQ(h0.get("lines").asArray().size(), static_cast<size_t>(2));
+    }
+
+    // 3) Unified post-parse parity across Gemini & Local (`merge_prev` auto-prepend, `<prev>` repeat strip, omitted tail, echo safety)
+    {
+        CaptionStage2RequestInput in;
+        in.destLang = "Simplified Chinese";
+        in.prevMergeSegId = 42;
+        in.prevMergeOriginal = "Because the cache";
+        in.originalText = "was cold, latency spiked, and users noticed.";
+
+        // Local `merge_prev: true` where `lines[0].o` omitted `<prev>` -> auto-prepends `<prev>` instead of failing!
+        CaptionStage2WireParsed wpLocMerge;
+        parseCaptionStage2WireOutput(
+            CaptionStage2AdapterKind::LocalStructuredLines,
+            R"({"same_lang":false,"merge_prev":true,"lines":[{"o":"was cold, latency spiked,","t":"\u56e0\u4e3a\u7f13\u5b58\u662f\u51b7\u7684\uff0c\u5ef6\u8fdf\u98d9\u5347\uff0c"},{"o":"and users noticed.","t":"\u7528\u6237\u4e5f\u6ce8\u610f\u5230\u4e86\u3002"}]})",
+            in, /*isFinalJob=*/true, wpLocMerge);
+        const auto decMerge = resolveCaptionStage2Decision(
+            wpLocMerge, in, false, false, true, false, false, false);
+        EXPECT_EQ(decMerge.action, CaptionStage2Decision::Action::EmitCommittedSplit);
+        EXPECT_TRUE(decMerge.didMergePrev);
+        EXPECT_EQ(decMerge.committedSplit.size(), static_cast<size_t>(2));
+        if (decMerge.committedSplit.size() == 2u) {
+            EXPECT_EQ(decMerge.committedSplit[0].orig, std::string("Because the cache was cold, latency spiked,"));
+        }
+
+        // Accidental `<prev>` repetition when `merge_prev == false` stripped identically on CloudJsonDelta & Local
+        in.prevMergeOriginal = "Earlier finished sentence.";
+        in.originalText = "Brand new thought starts here.";
+        CaptionStage2WireParsed wpGemDup;
+        parseCaptionStage2WireOutput(
+            CaptionStage2AdapterKind::CloudJsonDelta,
+            R"({"merge_prev":false,"completed":[{"o":"Earlier finished sentence.","t":"OLD"},{"o":"Brand new thought starts here.","t":"\u5168\u65b0\u60f3\u6cd5\u3002"}],"live_op":"keep","live_t":""})",
+            in, /*isFinalJob=*/true, wpGemDup);
+        const auto decGemDup = resolveCaptionStage2Decision(
+            wpGemDup, in, false, false, true, false, false, false);
+        EXPECT_EQ(decGemDup.committedSplit.size(), static_cast<size_t>(1));
+        if (!decGemDup.committedSplit.empty()) {
+            EXPECT_EQ(decGemDup.committedSplit[0].orig, std::string("Brand new thought starts here."));
+        }
+
+        // Local omitting unfinished trailing speech (`lines.size() == 1` + leftover tail) -> `EmitCommittedSplit`
+        CaptionStage2RequestInput tailIn;
+        tailIn.destLang = "Simplified Chinese";
+        tailIn.originalText = "People write millions of papers every year, and nobody can";
+        CaptionStage2WireParsed wpOmitTail;
+        parseCaptionStage2WireOutput(
+            CaptionStage2AdapterKind::LocalStructuredLines,
+            R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"People write millions of papers every year,","t":"\u4eba\u4eec\u6bcf\u5e74\u5199\u6570\u767e\u4e07\u7bc7\u8bba\u6587\uff0c"}]})",
+            tailIn, /*isFinalJob=*/false, wpOmitTail);
+        const auto decOmitTail = resolveCaptionStage2Decision(
+            wpOmitTail, tailIn, false, false, false, false, false, false);
+        EXPECT_EQ(decOmitTail.action, CaptionStage2Decision::Action::EmitCommittedSplit);
+        EXPECT_EQ(decOmitTail.committedSplit.size(), static_cast<size_t>(1));
+        EXPECT_TRUE(decOmitTail.finalTrans.empty());
+
+        // Live vs Final partition peeling on 3-clause Local output
+        tailIn.originalText = "People write millions of papers, and nobody reads them all, so we built tools";
+        const char* kThreeLinesJson =
+            R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"People write millions of papers,","t":"\u4eba\u4eec\u5199\u4e86\u6570\u767e\u4e07\u7bc7\u8bba\u6587\uff0c"},{"o":"and nobody reads them all,","t":"\u6ca1\u4eba\u80fd\u5168\u8bfb\u5b8c\uff0c"},{"o":"so we built tools","t":"\u6240\u4ee5\u6211\u4eec\u9020\u4e86\u5de5\u5177"}]})";
+        CaptionStage2WireParsed wpThree;
+        parseCaptionStage2WireOutput(CaptionStage2AdapterKind::LocalStructuredLines, kThreeLinesJson, tailIn, false, wpThree);
+        const auto decLive3 = resolveCaptionStage2Decision(
+            wpThree, tailIn, false, false, /*isFinalJob=*/false, false, false, false);
+        EXPECT_EQ(decLive3.action, CaptionStage2Decision::Action::EmitCommittedSplit);
+        EXPECT_EQ(decLive3.committedSplit.size(), static_cast<size_t>(2));
+        EXPECT_EQ(decLive3.finalTrans, std::string("\xE6\x89\x80\xE4\xBB\xA5\xE6\x88\x91\xE4\xBB\xAC\xE9\x80\xA0\xE4\xBA\x86\xE5\xB7\xA5\xE5\x85\xB7"));
+        const auto decFinal3 = resolveCaptionStage2Decision(
+            wpThree, tailIn, false, false, /*isFinalJob=*/true, false, false, false);
+        EXPECT_EQ(decFinal3.committedSplit.size(), static_cast<size_t>(3));
+        EXPECT_TRUE(decFinal3.finalTrans.empty());
+
+        // Multi-line verbatim foreign echo must suppress (`suppressedEcho=true`), NEVER emit empty-trans `sameLanguage` rows!
+        CaptionStage2WireParsed wpForeignEcho;
+        parseCaptionStage2WireOutput(
+            CaptionStage2AdapterKind::LocalStructuredLines,
+            R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"People write millions of papers,","t":"People write millions of papers,"},{"o":"and nobody reads them all.","t":"and nobody reads them all."}]})",
+            tailIn, /*isFinalJob=*/true, wpForeignEcho);
+        const auto decForeignEcho = resolveCaptionStage2Decision(
+            wpForeignEcho, tailIn, false, false, true, false, false, false);
+        EXPECT_TRUE(decForeignEcho.suppressedEcho && !decForeignEcho.isSameLang && decForeignEcho.committedSplit.empty());
+    }
+
+    // 4) LocalSpeechAudioWindow inter-snap breath-pause memory & SinglePassLocalOmni multi-pair O:/T: splitting
+    {
+        LocalSpeechAudioWindow win;
+        std::vector<int16_t> voiceFrame(320, 0), silFrame(320, 0);
+        for (size_t i = 0; i < voiceFrame.size(); ++i) {
+            voiceFrame[i] = static_cast<int16_t>(9000.0 * std::sin(2.0 * 3.1415926535 * 440.0 * static_cast<double>(i) / 16000.0));
+        }
+        for (int f = 0; f < 32; ++f) win.feedPcm16(voiceFrame.data(), voiceFrame.size());
+        LocalAsrDecodeTask t1;
+        EXPECT_TRUE(win.tryPopNextTask(t1));
+        EXPECT_FALSE(t1.isFinal);
+
+        // Speaker speaks 10 frames, takes a 240ms breath pause (12 frames >= 9), then speaks 20 more frames BEFORE next snap:
+        for (int f = 0; f < 10; ++f) win.feedPcm16(voiceFrame.data(), voiceFrame.size());
+        for (int f = 0; f < 12; ++f) win.feedPcm16(silFrame.data(), silFrame.size());
+        for (int f = 0; f < 20; ++f) win.feedPcm16(voiceFrame.data(), voiceFrame.size());
+        LocalAsrDecodeTask t2;
+        EXPECT_TRUE(win.tryPopNextTask(t2));
+        EXPECT_EQ(t2.trailingSilenceFrames, static_cast<size_t>(0));
+        EXPECT_TRUE(t2.maxSilenceFramesSinceSnap >= 12u);
+
+        // Next continuous voiced step resets `maxSilenceFramesSinceSnap` cleanly to 0
+        for (int f = 0; f < 32; ++f) win.feedPcm16(voiceFrame.data(), voiceFrame.size());
+        LocalAsrDecodeTask t3;
+        EXPECT_TRUE(win.tryPopNextTask(t3));
+        EXPECT_EQ(t3.maxSilenceFramesSinceSnap, static_cast<size_t>(0));
+
+        // Repeated O:/T: pairs in Omni output preserve all lines instead of overwriting line 1
+        const ParsedCaptionTurn omniPairs = parseCaptionProtocolText(
+            "O: First sentence is done.\nT: \xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82\n"
+            "O: Second sentence follows.\nT: \xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE7\xB4\xA7\xE9\x9A\x8F\xE5\x85\xB6\xE5\x90\x8E\xE3\x80\x82",
+            CaptionDisplayMode::Bilingual, /*streamingPartial=*/false);
+        CaptionSegment omniSeg;
+        omniSeg.id = 1;
+        omniSeg.original = omniPairs.original;
+        omniSeg.translation = omniPairs.translation;
+        const auto splitPairs = splitModelNewlineSegments(omniSeg);
+        EXPECT_EQ(splitPairs.size(), static_cast<size_t>(2));
+        if (splitPairs.size() == 2u) {
+            EXPECT_EQ(splitPairs[0].original, std::string("First sentence is done."));
+            EXPECT_EQ(splitPairs[1].original, std::string("Second sentence follows."));
         }
     }
 }

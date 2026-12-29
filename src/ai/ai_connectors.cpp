@@ -396,7 +396,8 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     if (req.schema != AiJsonSchemaKind::None && !omitResponseFormat) {
         const bool supportsStrictJsonSchema =
             (kind == CloudConnectorKind::OpenAiNative) ||
-            (kind == CloudConnectorKind::GenericOpenAi && isLocalEndpointUrl(req.endpoint));
+            (kind == CloudConnectorKind::GenericOpenAi &&
+             (isLocalEndpointUrl(req.endpoint) || req.schema == AiJsonSchemaKind::CaptionLocalLines));
         if (supportsStrictJsonSchema && !omitJsonSchema && req.schema != AiJsonSchemaKind::GenericJson) {
             JsonValue fmt = buildOpenAiJsonSchemaResponseFormat(req.schema);
             if (fmt.isObject()) payload["response_format"] = std::move(fmt);
@@ -461,7 +462,10 @@ JsonValue buildOllamaNativePayload(const ChatCallRequest& req, bool stream, bool
     payload["model"] = req.model;
     payload["stream"] = stream;
     if (includeThink) payload["think"] = (thinkLevel && thinkLevel[0] != '\0') ? JsonValue(thinkLevel) : JsonValue(false);
-    if (!stream && req.schema != AiJsonSchemaKind::None && !omitResponseFormat) {
+    const bool allowStreamingSchema =
+        req.schema == AiJsonSchemaKind::CaptionLocalLines ||
+        req.schema == AiJsonSchemaKind::CaptionLiveDelta;
+    if ((!stream || allowStreamingSchema) && req.schema != AiJsonSchemaKind::None && !omitResponseFormat) {
         if (!omitJsonSchema && req.schema != AiJsonSchemaKind::GenericJson) {
             JsonValue schemaObj = buildStructuredSchema(req.schema, false);
             if (schemaObj.isObject()) payload["format"] = std::move(schemaObj);

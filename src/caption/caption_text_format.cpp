@@ -230,16 +230,13 @@ std::string stabilizeFinalAgainstConvergedInterim(const std::string& /*settledIn
 }
 
 std::string buildLocalCaptionLinesSystemPrompt(const std::string& destLang, const std::string& sceneContextBlock) {
-    std::string prompt = "Live subtitle segmenter and translator into " + destLang + ".\n"
-        "Input: optional <prev> (preceding subtitle line, possibly cut mid-clause) and <speech>.\n"
-        "Output JSON: {\"same_lang\": boolean, \"merge_prev\": boolean, \"lines\": [{\"o\": string, \"t\": string}, ...]}.\n"
-        "Rules:\n"
-        "1. If <speech> ITSELF is already completely in " + destLang + ": set \"same_lang\": true, \"merge_prev\": false, \"lines\": [].\n"
-        "2. Set \"merge_prev\": true ONLY when <prev> ends mid-clause AND <speech>'s opening directly completes that exact clause (put combined <prev>+completing clause in lines[0].\"o\" and full translation in lines[0].\"t\"; later units in lines[1..]). Otherwise \"merge_prev\": false and NEVER repeat <prev>.\n"
-        "3. Split <speech> retrospectively ONLY at complete semantic sentence or independent-clause boundaries once trailing words confirm the boundary is grammatically complete (1 self-contained sentence or independent clause per line; never split mid-clause, inside subordinate/modifier clauses, or at uncertain boundaries). Keep \"o\" strictly as the exact verbatim source slice from <speech> so it aligns with ASR; apply <scene> domain/homophone inference in \"t\" (natural pure " + destLang + ", never inventing unspoken content). Plain text only (no Markdown/LaTeX).\n"
-        "Examples:\n"
-        "- <speech>First point is clear now let's check the data</speech> -> {\"same_lang\":false,\"merge_prev\":false,\"lines\":[{\"o\":\"First point is clear\",\"t\":\"<" + destLang + " 1>\"},{\"o\":\"now let's check the data\",\"t\":\"<" + destLang + " 2>\"}]}\n"
-        "- <prev>Because the cache</prev> + <speech>was cold, latency spiked.</speech> -> {\"same_lang\":false,\"merge_prev\":true,\"lines\":[{\"o\":\"Because the cache was cold, latency spiked.\",\"t\":\"<merged " + destLang + ">\"}]}";
+    std::string prompt = "Live simultaneous subtitle segmenter and translator into " + destLang + ".\n"
+        "Input: optional <prev> (preceding line, possibly cut mid-clause) and <speech>.\n"
+        "Output JSON: {\"same_lang\": boolean, \"merge_prev\": boolean, \"lines\": [{\"o\": \"<verbatim clause slice>\", \"t\": \"<translation>\"}, ...]}.\n"
+        "1) Set \"same_lang\": true, \"merge_prev\": false, \"lines\": [] ONLY when <speech> itself is already completely in " + destLang + ".\n"
+        "2) Set \"merge_prev\": true ONLY when <prev> ended mid-clause AND <speech>'s opening directly completes that unfinished clause (lines[0] = merged <prev>+completing clause; subsequent independent clauses = lines[1], lines[2], ...). Otherwise \"merge_prev\": false and NEVER repeat <prev>.\n"
+        "3) Each element of \"lines\" MUST hold at most ONE self-contained sentence or ONE independent clause — because live ASR streams long turns joined by commas or without periods, emit multiple elements [{\"o\": clause_1, \"t\": trans_1}, {\"o\": clause_2, \"t\": trans_2}, ...] whenever <speech> contains two or more independent clauses whose boundary is confirmed by trailing words. Never split mid-phrase or inside a dependent/modifier clause.\n"
+        "4) Every \"o\" must be the exact verbatim slice from <speech> so all \"o\" slices concatenate to <speech> in order; every \"t\" must be natural pure " + destLang + " (or \"[SAME]\" for a line already in " + destLang + "; omit trailing period if the final fragment is unfinished). Apply <scene> domain/homophone inference in \"t\" without inventing unspoken content. Plain text only.";
     if (!sceneContextBlock.empty()) prompt += "\n" + sceneContextBlock;
     return prompt;
 }

@@ -361,8 +361,9 @@ ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
             if (toLowerAscii(val) == "[silence]" || toLowerAscii(val) == "none") {
                 out.explicitlyEmpty = true;
                 out.original.clear();
-            } else {
-                out.original = std::move(val);
+            } else if (!val.empty()) {
+                if (!out.original.empty()) out.original.push_back('\n');
+                out.original += val;
             }
         } else if (asciiStartsWithIgnoreCase(line, "T:")) {
             out.sawStructuredTag = true;
@@ -370,10 +371,11 @@ ParsedCaptionTurn parseCaptionProtocolText(const std::string& rawAcc,
             curField = Field::Trans;
             std::string val = trimAscii(line.substr(2));
             if (val == "S" || val == "s" || isSameLanguageCaptionSentinel(val)) {
-                out.explicitSameLanguage = true;
-                out.translation.clear();
-            } else if (toLowerAscii(val) != "[silence]" && toLowerAscii(val) != "none") {
-                out.translation = std::move(val);
+                if (out.translation.empty()) out.explicitSameLanguage = true;
+            } else if (!val.empty() && toLowerAscii(val) != "[silence]" && toLowerAscii(val) != "none") {
+                out.explicitSameLanguage = false;
+                if (!out.translation.empty()) out.translation.push_back('\n');
+                out.translation += val;
             }
         } else if (toLowerAscii(line) == "[silence]") {
             out.explicitlyEmpty = true;

@@ -319,7 +319,10 @@ void CaptionContextAccumulator::workerLoop() {
                 }
 
                 const uint64_t now = platform::monotonicMs();
-                const bool isLocal = ai_detail::isLocalEndpointUrl(ep);
+                const AiProvider snapProv = cfgSnap_.ai.effectiveProvider();
+                const bool isLocal = ai_detail::isLocalEndpointUrl(ep) ||
+                                     snapProv == AiProvider::BuiltinLocal ||
+                                     snapProv == AiProvider::ExternalLocal;
                 const bool hasCapture = (source_ != AudioCaptureSource::Microphone) && (capture_ != nullptr);
                 const bool canVision = hasCapture && cfgSnap_.ai.effectiveVisionEnabled() &&
                                        endpointModelSupportsVision(ep, model);
@@ -371,7 +374,10 @@ void CaptionContextAccumulator::workerLoop() {
         }
 
         if (!cancel || cancel->load(std::memory_order_acquire)) continue;
-        const bool isLocal = ai_detail::isLocalEndpointUrl(ep);
+        const AiProvider effProv = cfg.ai.effectiveProvider();
+        const bool isLocal = ai_detail::isLocalEndpointUrl(ep) ||
+                             effProv == AiProvider::BuiltinLocal ||
+                             effProv == AiProvider::ExternalLocal;
         if (isLocal && isLocalBusy && isLocalBusy()) {
             std::lock_guard<std::mutex> lk(mu_);
             if (gen == sessionGen_) retryNotBeforeMs_ = platform::monotonicMs() + pol.localBusyDeferMs;

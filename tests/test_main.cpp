@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
         // Live Caption Protocol, Reconciler, Format/VAD, Context, UI & Realtime WS
         HOVERDICT_SUITE(testRealtimeWireProtocolsAndUpsampler),
         HOVERDICT_SUITE(testCaptionDeltaParsersAndLanguageRouting),
+        HOVERDICT_SUITE(testCaptionStage2AdapterAndPostParseParity),
         HOVERDICT_SUITE(testCaptionReconcilerTurnLifecycleInvariants),
         HOVERDICT_SUITE(testCaptionReconcilerModelSplitAndMergePrev),
         HOVERDICT_SUITE(testCaptionReconcilerSameLanguageAndPauseMerge),
