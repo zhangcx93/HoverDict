@@ -2121,16 +2121,16 @@ struct MacSettingsWindow::Impl {
         [voicePopover showRelativeToRect:anchor.bounds ofView:anchor preferredEdge:NSRectEdgeMaxY];
     }
 
-    void appendVoiceSelectorRow(NSStackView* cardStack,
-                                bool isCustomEditable,
-                                NSTextField** outCustomTf,
-                                const std::string& customValue,
-                                const std::string& customPlaceholder,
-                                bool needDivider = true) {
+    NSTextField* appendVoiceSelectorRow(NSStackView* cardStack,
+                                        bool isCustomEditable,
+                                        const std::string& customValue = {},
+                                        const std::string& customPlaceholder = {},
+                                        bool needDivider = true) {
         UiLang lang = currentLang();
         const TtsVoicePlatform plat = activeVoicePlatform();
         const std::string title = trFmtUtf8(lang, StrId::SetVoicePlatformFmt, localizedVoicePlatformLabelUtf8(plat));
         const bool active = (previewPlaying || previewLoading);
+        NSTextField* outCustomTf = nil;
 
         if (isCustomEditable) {
             NSStackView* col = [[NSStackView alloc] init];
@@ -2157,7 +2157,7 @@ struct MacSettingsWindow::Impl {
             tf.bezelStyle = NSTextFieldRoundedBezel;
             tf.delegate = delegate;
             [tf setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-            if (outCustomTf) *outCustomTf = tf;
+            outCustomTf = tf;
 
             NSButton* preBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(std::string(trUtf8(lang, StrId::SetBtnVoicePresets)) + " \xE2\x96\xBE")
                                                   target:delegate action:@selector(onOpenVoicePopover:)];
@@ -2245,6 +2245,7 @@ struct MacSettingsWindow::Impl {
             styPop.action = @selector(onTtsStyleChanged:);
             addControlRow(cardStack, trUtf8(lang, StrId::SetLblTtsStyle), "", styPop, true);
         }
+        return outCustomTf;
     }
 
     // -----------------------------------------------------------------------
@@ -2345,7 +2346,7 @@ struct MacSettingsWindow::Impl {
         accSeg.selectedSegment = (toLowerAscii(draft.ttsAccent) == "uk") ? 1 : 0;
         addControlRow(ttsCard, trUtf8(lang, StrId::SetLblVoiceAccent), "", accSeg, true);
 
-        appendVoiceSelectorRow(ttsCard, false, nullptr, "", "", true);
+        appendVoiceSelectorRow(ttsCard, false);
 
         const AiProvider activeProv = draft.ai.effectiveProvider();
         std::string activeTtsLabel = trUtf8(lang, StrId::SetTtsEngineSystem);
@@ -2517,7 +2518,7 @@ struct MacSettingsWindow::Impl {
             addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTtsPicker),
                           trUtf8(lang, StrId::SetPickerSystemTtsSub), ttsModelPop, true);
 
-            appendVoiceSelectorRow(cfgCard, false, nullptr, "", "", true);
+            appendVoiceSelectorRow(cfgCard, false);
 
             // Model Library popup launcher row (directly under Built-in Local)
             std::string libSub;
@@ -2634,7 +2635,7 @@ struct MacSettingsWindow::Impl {
             addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTtsEngine), "", extTtsSeg, true);
 
             if (extTtsIdx == 0) {
-                appendVoiceSelectorRow(cfgCard, false, nullptr, "", "", true);
+                appendVoiceSelectorRow(cfgCard, false);
             } else if (extTtsIdx == 1) {
                 ttsModelPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
                 [ttsModelPop.widthAnchor constraintEqualToConstant:280.0].active = YES;
@@ -2650,14 +2651,14 @@ struct MacSettingsWindow::Impl {
                 ttsModelPop.action = @selector(onTtsModelChanged:);
                 addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTtsPicker),
                               trUtf8(lang, StrId::SetPickerSystemTtsSub), ttsModelPop, true);
-                appendVoiceSelectorRow(cfgCard, false, nullptr, "", "", true);
+                appendVoiceSelectorRow(cfgCard, false);
             } else if (extTtsIdx == 2) {
                 extTtsEndpointTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblExtTtsEp),
                                                         draft.ai.externalTtsEndpoint, trUtf8(lang, StrId::CueExtTtsEp), false, true);
                 extTtsModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
                                                         draft.ai.externalTtsModel, trUtf8(lang, StrId::CueExtTtsModel), false, true);
-                appendVoiceSelectorRow(cfgCard, true, &extTtsVoiceTf,
-                                       draft.ai.externalTtsVoice, trUtf8(lang, StrId::CueExtTtsVoice), true);
+                extTtsVoiceTf    = appendVoiceSelectorRow(cfgCard, true,
+                                                          draft.ai.externalTtsVoice, trUtf8(lang, StrId::CueExtTtsVoice), true);
             }
 
             if (!extAsrApi || extTtsIdx == 1) {
@@ -2702,13 +2703,13 @@ struct MacSettingsWindow::Impl {
                     if (!officialAuto) {
                         ttsCloudModelTf = addFullWidthInputRow(targetCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
                                                                draft.ttsCloudModel, trUtf8(lang, StrId::CueTtsCloudModel), false, true);
-                        appendVoiceSelectorRow(targetCard, true, &ttsCloudVoiceTf,
-                                               draft.ttsCloudVoice, "Kore", true);
+                        ttsCloudVoiceTf = appendVoiceSelectorRow(targetCard, true,
+                                                                 draft.ttsCloudVoice, "Kore", true);
                     } else {
-                        appendVoiceSelectorRow(targetCard, false, nullptr, "", "", true);
+                        appendVoiceSelectorRow(targetCard, false);
                     }
                 } else {
-                    appendVoiceSelectorRow(targetCard, false, nullptr, "", "", true);
+                    appendVoiceSelectorRow(targetCard, false);
                 }
             };
 
