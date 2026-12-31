@@ -97,7 +97,7 @@ void WordHighlightRenderer::resetDeviceResources() {
     strokeOuterGeo_.Reset();
     underlineRibbonGeo_.Reset();
     sweepLayer_.Reset();
-    surf_.releaseTargetOnly();
+    surf_.releaseBackBuffer();
 }
 
 void WordHighlightRenderer::releaseAll() {

@@ -80,6 +80,7 @@ void PopupWindow::destroy() {
     vsyncPacer_.shutdown();
     vsyncReady_ = false;
     releaseCachedLayoutsAndSurface();
+    surf_.release();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
 }
 
@@ -128,8 +129,11 @@ void PopupWindow::beginPresent(uint64_t requestId, const AppConfig& cfg, bool pa
     paraCopyBtn_ = {};
     layParaTitle_.Reset(); layParaProvider_.Reset(); layParaCopy_.Reset(); layParaBody_.Reset(); layParaStatus_.Reset();
 
-    uiLang_ = resolveUiLanguage(cfg.uiLanguage);
-    rebuildTextFormats(uiLang_);
+    const UiLang nextLang = resolveUiLanguage(cfg.uiLanguage);
+    if (!dictFmt_.built || nextLang != uiLang_) {
+        uiLang_ = nextLang;
+        rebuildTextFormats(uiLang_);
+    }
     targetLang_ = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
     sourceLangs_ = cfg.sourceLanguages;
     dict_ = DictEntry{};
@@ -665,6 +669,7 @@ void PopupWindow::togglePin() {
 void PopupWindow::handleDisplayOrDpiChange() {
     hide();
     releaseCachedLayoutsAndSurface();
+    surf_.releaseTargetOnly();
 }
 
 RectI PopupWindow::visibleCardScreenRect() const {

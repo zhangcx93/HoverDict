@@ -63,8 +63,7 @@ struct CaptionFrameLumaSig {
 CaptionFrameLumaSig computeFrameLumaSignature(const CapturedImage& img);
 float computeFrameLumaMad(const CaptionFrameLumaSig& a, const CaptionFrameLumaSig& b);
 
-// Parses either JSON (`{"topic","glossary","asr"}` used on Helium Vision calls to suppress hidden
-// vision thinking tokens) OR `TOPIC:` / `GLOSSARY:` / `ASR:` tagged output from the context reasoner.
+// Parses a TOON context card (`topic`, `glossary[N|]{i|s|t}:`, `asr`) emitted by the context reasoner via CToon.
 bool parseCaptionContextReply(const std::string& rawReply, CaptionSessionContext& outCtx);
 
 // Merges a newly parsed context card with `prevCtx`. Preserves prior visual HUD glossary & ASR hints
@@ -81,17 +80,14 @@ bool isCaptionIgnoredWindowContext(const ScreenContext& screenCtx);
 std::string formatCaptionWindowContextLine(const ScreenContext& screenCtx);
 bool hasCaptionWindowTopicSwitched(const ScreenContext& prevCtx, const ScreenContext& curCtx);
 
-// Builds compact universal prompts for the background warmup & mid-session context reasoner.
-// Set `jsonOutput = true` on Gemini Helium Vision calls so `responseMimeType: "application/json"`
-// suppresses 140-500 hidden vision thinking tokens.
+// Builds compact universal TOON prompts for the background warmup & mid-session context reasoner.
 void buildCaptionContextReasonerPrompts(const std::string& targetLang,
                                         const CaptionSessionContext& existingCtx,
                                         const std::string& recentDialogueBlock,
                                         bool hasScreenshot,
                                         std::string& outSystemPrompt,
                                         std::string& outUserText,
-                                        const std::string& windowContextLine = {},
-                                        bool jsonOutput = false);
+                                        const std::string& windowContextLine = {});
 
 struct CaptionContextPolicy {
     uint64_t startupWarmupDelayMs    = 450ULL;    // Stage 1: Hidden visual warmup shortly after Live Caption starts

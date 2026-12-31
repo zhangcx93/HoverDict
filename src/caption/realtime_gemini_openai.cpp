@@ -1,5 +1,4 @@
 #include "caption/realtime_caption_session.h"
-#include "caption/caption_reconciler.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
 #include "common/log.h"
@@ -76,42 +75,94 @@ bool isCumulativeMultiSpanInterim(const std::string& firstSpan, const std::strin
 void RealtimeCaptionSession::flushLiveTranslateAccumIfNeeded(bool force) {
     if (!force && !hasLiveTransAccum_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> elk(emitMu_);
-    CaptionTurnUpdate flushUpd;
-    bool hasFlush = false;
+    std::vector<CaptionTurnUpdate> flushUpds;
     {
         std::lock_guard<std::mutex> plk(parseMu_);
-        if (liveTransInAccum_.empty()) {
-            hasLiveTransAccum_.store(false, std::memory_order_release);
-            return;
-        }
-        if (!force) {
-            if (hearingSpeech_.load(std::memory_order_acquire)) return;
-            const uint64_t now = platform::monotonicMs();
+        if (!force && hearingSpeech_.load(std::memory_order_acquire)) return;
+        const uint64_t now = platform::monotonicMs();
+        const uint64_t lastRxMs = lastServerRxMs_.load(std::memory_order_acquire);
+
+        if (!liveTransInAccum_.empty()) {
             const bool sameLang = !liveTransLastInLang_.empty() &&
                                   bcp47MatchesTargetLanguage(liveTransLastInLang_, cfg_.targetLanguageCode);
             const uint64_t idleLimitMs = (liveTransInputFinished_ && (!liveTransOutAccum_.empty() || sameLang))
                 ? 1200ULL : 2500ULL;
-            const uint64_t lastRxMs = lastServerRxMs_.load(std::memory_order_acquire);
-            const bool idleElapsed = (liveTransLastUpdateMs_ > 0 && now >= liveTransLastUpdateMs_ + idleLimitMs) &&
-                                     (lastRxMs == 0 || now >= lastRxMs + idleLimitMs);
-            if (!idleElapsed) return;
+            const bool idleElapsed = force ||
+                ((liveTransLastUpdateMs_ > 0 && now >= liveTransLastUpdateMs_ + idleLimitMs) &&
+                 (lastRxMs == 0 || now >= lastRxMs + idleLimitMs));
+            if (idleElapsed) {
+                const std::string cleanIn = sanitizeCaptionTranscript(liveTransInAccum_, /*streamingPartial=*/false);
+                std::string cleanOut = sanitizeCaptionTranscript(
+                    liveTransOutAccum_, /*streamingPartial=*/false, /*isTranslation=*/true);
+                if (sameLang) {
+                    cleanOut.clear();
+                }
+                const std::string cleanLang = liveTransLastInLang_;
+                const uint64_t tid = (liveTransTurnId_ != 0) ? liveTransTurnId_ : ++nextTurnId_;
+                liveTransTurnId_ = liveTransLastUpdateMs_ = liveTransLastInMs_ = 0;
+                liveTransInAccum_.clear(); liveTransOutAccum_.clear(); liveTransLastInLang_.clear();
+                liveTransInputFinished_ = liveTransOutputFinished_ = false;
+                if (!cleanIn.empty()) {
+                    CaptionTurnUpdate u{ tid, cleanIn, cleanIn, /*isFinal=*/true, true, cleanOut, /*atomicTurnRow=*/true, cleanLang };
+                    u.hasDualTrackFinality = true;
+                    u.inputFinalized = true;
+                    u.outputFinalized = true;
+                    flushUpds.push_back(std::move(u));
+                }
+            }
         }
-        const std::string cleanIn = sanitizeCaptionTranscript(liveTransInAccum_, /*streamingPartial=*/false);
-        const std::string cleanOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/false, /*isTranslation=*/true);
-        const std::string cleanLang = liveTransLastInLang_;
-        const uint64_t tid = (liveTransTurnId_ != 0) ? liveTransTurnId_ : ++nextTurnId_;
-        liveTransTurnId_ = liveTransLastUpdateMs_ = liveTransLastInMs_ = 0;
-        liveTransInAccum_.clear(); liveTransOutAccum_.clear();
-        liveTransInputFinished_ = liveTransOutputFinished_ = false;
-        hasLiveTransAccum_.store(false, std::memory_order_release);
-        if (!cleanIn.empty()) {
-            flushUpd = CaptionTurnUpdate{ tid, cleanIn, cleanIn, /*isFinal=*/true, true, cleanOut, false, cleanLang };
-            hasFlush = true;
+
+        for (size_t i = 0; i < bailianLtSlots_.size(); ) {
+            auto& slot = bailianLtSlots_[i];
+            const bool sameLang = !slot.detectedLang.empty() &&
+                                  bcp47MatchesTargetLanguage(slot.detectedLang, cfg_.targetLanguageCode);
+            const uint64_t idleLimitMs = (slot.inputFinished && (!slot.outAccum.empty() || sameLang))
+                ? 1200ULL : 2500ULL;
+            const bool idleElapsed = force ||
+                ((slot.lastUpdateMs > 0 && now >= slot.lastUpdateMs + idleLimitMs) &&
+                 (lastRxMs == 0 || now >= lastRxMs + idleLimitMs));
+            if (!idleElapsed) {
+                ++i;
+                continue;
+            }
+            const std::string rawIn = slot.inputFinished ? slot.inConfirmed : (slot.inConfirmed + slot.inStash);
+            const std::string cleanIn = sanitizeCaptionTranscript(rawIn, /*streamingPartial=*/false);
+            std::string cleanOut = sanitizeCaptionTranscript(
+                slot.outAccum, /*streamingPartial=*/false, /*isTranslation=*/true);
+            if (sameLang) {
+                cleanOut.clear();
+            }
+            if (!slot.userItemId.empty()) {
+                retiredLtItemIds_.push_back(slot.userItemId);
+                while (retiredLtItemIds_.size() > 24u) retiredLtItemIds_.pop_front();
+            }
+            if (!slot.responseId.empty()) {
+                retiredLtRespIds_.push_back(slot.responseId);
+                while (retiredLtRespIds_.size() > 24u) retiredLtRespIds_.pop_front();
+            }
+            if (!cleanIn.empty()) {
+                CaptionTurnUpdate u{ slot.turnId, cleanIn, cleanIn, /*isFinal=*/true, true, cleanOut, true, slot.detectedLang };
+                u.hasDualTrackFinality = true;
+                u.inputFinalized = true;
+                u.outputFinalized = true;
+                flushUpds.push_back(std::move(u));
+            } else if (slot.hadEmitted) {
+                CaptionTurnUpdate u{ slot.turnId, {}, {}, /*isFinal=*/true, true, {}, true, {} };
+                u.retractOpenTurn = true;
+                u.hasDualTrackFinality = true;
+                u.inputFinalized = true;
+                u.outputFinalized = true;
+                flushUpds.push_back(std::move(u));
+            }
+            bailianLtSlots_.erase(bailianLtSlots_.begin() + static_cast<std::ptrdiff_t>(i));
         }
+
+        hasLiveTransAccum_.store(!liveTransInAccum_.empty() || !bailianLtSlots_.empty(),
+                                 std::memory_order_release);
     }
-    if (hasFlush && !stopRequested_.load(std::memory_order_acquire)) {
-        serverFinalSeq_.fetch_add(1, std::memory_order_acq_rel);
-        emitTurnUpdateLocked(flushUpd);
+    if (!flushUpds.empty() && !stopRequested_.load(std::memory_order_acquire)) {
+        serverFinalSeq_.fetch_add(static_cast<uint64_t>(flushUpds.size()), std::memory_order_acq_rel);
+        for (const auto& u : flushUpds) emitTurnUpdateLocked(u);
     }
 }
 
@@ -262,15 +313,19 @@ void RealtimeCaptionSession::handleGeminiIncomingJson(const std::shared_ptr<WsCo
 
                 if ((outputDone || sameLangDone) && !liveTransInAccum_.empty()) {
                     const std::string cleanIn = sanitizeCaptionTranscript(liveTransInAccum_, /*streamingPartial=*/false);
-                    const std::string cleanOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/false, /*isTranslation=*/true);
+                    std::string cleanOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/false, /*isTranslation=*/true);
+                    if (sameLang) {
+                        cleanOut.clear();
+                    }
                     const std::string cleanLang = liveTransLastInLang_;
                     const uint64_t tid = (liveTransTurnId_ != 0) ? liveTransTurnId_ : ++nextTurnId_;
                     liveTransTurnId_ = 0;
                     liveTransInAccum_.clear();
                     liveTransOutAccum_.clear();
+                    liveTransLastInLang_.clear();
                     liveTransLastUpdateMs_ = liveTransLastInMs_ = 0;
-                    liveTransInputFinished_ = false;
-                    hasLiveTransAccum_.store(false, std::memory_order_release);
+                    liveTransInputFinished_ = liveTransOutputFinished_ = false;
+                    hasLiveTransAccum_.store(!bailianLtSlots_.empty(), std::memory_order_release);
                     if (!cleanIn.empty()) {
                         upd.turnId = tid;
                         upd.stablePrefix = cleanIn;
@@ -278,7 +333,11 @@ void RealtimeCaptionSession::handleGeminiIncomingJson(const std::shared_ptr<WsCo
                         upd.isFinal = true;
                         upd.hasNativeTranslation = true;
                         upd.nativeTranslation = cleanOut;
+                        upd.atomicTurnRow = true;
                         upd.detectedLanguageCode = cleanLang;
+                        upd.hasDualTrackFinality = true;
+                        upd.inputFinalized = true;
+                        upd.outputFinalized = true;
                         emit = true;
                     }
                 } else if (!liveTransInAccum_.empty() && (addedInput || addedOutput)) {
@@ -291,7 +350,11 @@ void RealtimeCaptionSession::handleGeminiIncomingJson(const std::shared_ptr<WsCo
                         upd.isFinal = false;
                         upd.hasNativeTranslation = true;
                         upd.nativeTranslation = liveOut;
+                        upd.atomicTurnRow = true;
                         upd.detectedLanguageCode = liveTransLastInLang_;
+                        upd.hasDualTrackFinality = true;
+                        upd.inputFinalized = liveTransInputFinished_;
+                        upd.outputFinalized = false;
                         emit = true;
                     }
                 }

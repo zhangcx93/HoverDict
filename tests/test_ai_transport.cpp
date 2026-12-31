@@ -23,7 +23,7 @@ namespace {
 
 std::string makeOllamaExplainReply(const char* model = "qwen3.5:4b") {
     return std::string(R"({"model":")") + model +
-           R"(","message":{"role":"assistant","content":"{\"word\":\"resilient\",\"phonetic\":\"r\u026a\u02c8z\u026ali\u0259nt\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"\u6709\u97e7\u6027\u7684\",\"in_sentence\":true,\"sentence\":\"She remained [[resilient]] despite the setback.\",\"translation\":\"\u5c3d\u7ba1\u906d\u9047\u632b\u6298\uff0c\u5979\u4f9d\u7136\u4fdd\u6301[[\u575a\u97e7]]\u3002\",\"highlight_in_translation\":\"\u575a\u97e7\"}"},"done":true,"prompt_eval_count":210,"eval_count":65})";
+           R"(","message":{"role":"assistant","content":"word: resilient\nlang: en\nphonetic: r\u026a\u02c8z\u026ali\u0259nt\nlemma: null\ndict_def: null\ncontext_meaning: \u6709\u97e7\u6027\u7684\nin_sentence: true\nsentence: She remained [[resilient]] despite the setback.\ntranslation: \u5c3d\u7ba1\u906d\u9047\u632b\u6298\uff0c\u5979\u4f9d\u7136\u4fdd\u6301[[\u575a\u97e7]]\u3002\nhighlight_in_translation: \u575a\u97e7"},"done":true,"prompt_eval_count":210,"eval_count":52})";
 }
 
 OcrHit makeSampleResilientHit() {
@@ -89,7 +89,7 @@ void testAiTransportRetryDowngradeAndCaps() {
                 if (body.has("think") && body.get("think").isBool() && !body.get("think").asBool(true)) {
                     sawThinkFalse.store(true);
                 }
-                if (body.get("format").isObject() && body.get("format").get("properties").has("word")) {
+                if (!body.has("format")) {
                     sawSchema.store(true);
                 }
                 if (body.get("format").isObject() && body.get("format").get("properties").has("ok")) {
@@ -186,8 +186,11 @@ void testAiTransportRetryDowngradeAndCaps() {
                 if (dropOnce.exchange(false)) return MockHttpReply::tcpReset();
                 const JsonValue b = req.json();
                 const std::string md = b.get("model").asString();
-                if (md == "old-ollama:3b" && b.get("format").isObject()) {
-                    return MockHttpReply::json(400, R"({"error":"invalid format parameter"})");
+                if (md == "old-ollama:3b") {
+                    if (b.get("format").isObject()) {
+                        return MockHttpReply::json(400, R"({"error":"invalid format parameter"})");
+                    }
+                    return MockHttpReply::json(200, R"({"model":"old-ollama:3b","message":{"role":"assistant","content":"{\"ok\":true}"},"done":true})");
                 }
                 if (md == "custom-reasoner-nohint:8b" && !b.has("think") &&
                     b.get("options").get("num_predict").asInt(128) < 1800) {
@@ -198,9 +201,9 @@ void testAiTransportRetryDowngradeAndCaps() {
             }
             return MockHttpReply::text(404, "not found");
         });
+        std::string oldPingMsg;
+        EXPECT_TRUE(AiClient::testConnection(cfg.ai.externalEndpoint, "old-ollama:3b", "", oldPingMsg));
         cfg.ai.externalVisionEnabled = false;
-        cfg.ai.externalModel = "old-ollama:3b";
-        EXPECT_TRUE(AiClient::explainAndTranslate(cfg, sampleHit, {}).ok);
         cfg.ai.externalModel = "custom-reasoner-nohint:8b";
         EXPECT_TRUE(AiClient::explainAndTranslate(cfg, sampleHit, {}).ok);
     }

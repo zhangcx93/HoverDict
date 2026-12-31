@@ -31,7 +31,7 @@ void PopupWindow::releaseCachedLayoutsAndSurface() {
     layAiHeader_.Reset(); layAiProvider_.Reset(); layContextMeaning_.Reset(); layAiError_.Reset();
     layParaTitle_.Reset(); layParaProvider_.Reset(); layParaCopy_.Reset(); layParaCopied_.Reset();
     layParaBody_.Reset(); layParaStatus_.Reset();
-    surf_.releaseTargetOnly();
+    surf_.releaseBackBuffer();
 }
 
 void PopupWindow::rebuildEmptyHintLayout() {

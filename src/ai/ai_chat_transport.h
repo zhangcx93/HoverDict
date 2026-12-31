@@ -24,20 +24,14 @@ enum class CloudConnectorKind {
 
 enum class AiJsonSchemaKind {
     None = 0,
+    Toon,
     GenericJson,
-    HoverExplain,
-    HoverExplainFast,
-    HoverExplainFastNoTypo,
-    HoverExplainLocalTypo,
-    FastHoverTranslate,
-    VisionStage1,
-    WordExplain,
-    SentenceTranslate,
-    WordAlign,
-    Ping,
-    CaptionLiveDelta,
-    CaptionLocalLines
+    Ping
 };
+
+inline constexpr bool schemaUsesJsonFormat(AiJsonSchemaKind kind) {
+    return kind == AiJsonSchemaKind::GenericJson || kind == AiJsonSchemaKind::Ping;
+}
 
 struct ChatCallRequest {
     std::string endpoint;
@@ -49,7 +43,7 @@ struct ChatCallRequest {
     int maxTokens = 512;
     int timeoutMs = 20000;
     const std::atomic<bool>* cancelFlag = nullptr;
-    AiJsonSchemaKind schema = AiJsonSchemaKind::HoverExplain;
+    AiJsonSchemaKind schema = AiJsonSchemaKind::Toon;
     const char* imageDetail = nullptr;
     bool allowLocalTransientRetry = false;
     const std::vector<uint8_t>* audioBytes = nullptr;
@@ -162,9 +156,5 @@ private:
 };
 
 std::string stripThinkBlocks(std::string s);
-bool parseLlmJsonObject(const std::string& rawLlm,
-                        JsonValue& outObj,
-                        std::string* outDiagError = nullptr,
-                        bool* outSalvaged = nullptr);
 
 } // namespace hoverdict::ai_detail

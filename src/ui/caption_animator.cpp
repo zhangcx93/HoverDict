@@ -473,6 +473,11 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
         allSegIds.reserve(segments.size());
         for (const auto& s : segments) allSegIds.insert(s.id);
         auto findMergeParent = [&](uint64_t deadId) -> uint64_t {
+            for (const auto& s : segments) {
+                if (std::find(s.mergedFromIds.begin(), s.mergedFromIds.end(), deadId) != s.mergedFromIds.end()) {
+                    return s.id;
+                }
+            }
             uint64_t best = 0;
             for (const auto& s : segments) if (s.id < deadId && s.id > best) best = s.id;
             return best;
@@ -504,16 +509,22 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             if (!origShrank && !transShrank) continue;
 
             std::string peeledOrig;
-            size_t curSplitByteO = 0;
+            size_t curSplitByteO = 0, remOrigClusters = 0;
             if (origShrank) {
+                const size_t prevC = countGraphemeClustersInRange(prevOrigShown, 0, prevOrigShown.size());
+                const size_t stayC = countGraphemeClustersInRange(prevSeg.original, 0, prevSeg.original.size());
+                if (prevC > stayC) remOrigClusters = prevC - stayC;
                 curSplitByteO = extractPeeledSplitStart(prevOrigShown, prevSeg.original);
                 if (curSplitByteO < prevOrigShown.size()) peeledOrig = trimAscii(prevOrigShown.substr(curSplitByteO));
                 snapLineState(prevIt->second.orig, prevSeg.original);
                 immediateVisualChanged = true;
             }
             std::string peeledTrans;
-            size_t curSplitByteT = 0;
+            size_t curSplitByteT = 0, remTransClusters = 0;
             if (transShrank) {
+                const size_t prevC = countGraphemeClustersInRange(prevTransShown, 0, prevTransShown.size());
+                const size_t stayC = countGraphemeClustersInRange(prevSeg.translation, 0, prevSeg.translation.size());
+                if (prevC > stayC) remTransClusters = prevC - stayC;
                 curSplitByteT = extractPeeledSplitStart(prevTransShown, prevSeg.translation);
                 if (curSplitByteT < prevTransShown.size()) peeledTrans = trimAscii(prevTransShown.substr(curSplitByteT));
                 snapLineState(prevIt->second.trans, prevSeg.translation);
@@ -521,13 +532,14 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             }
 
             const float inheritedFocus = prevIt->second.focus;
-            for (size_t j = i + 1; j < segments.size() && (!peeledOrig.empty() || !peeledTrans.empty()); ++j) {
+            for (size_t j = i + 1; j < segments.size() &&
+                 (!peeledOrig.empty() || !peeledTrans.empty() || remOrigClusters > 0 || remTransClusters > 0); ++j) {
                 const CaptionSegment& childSeg = segments[j];
                 const bool childIsTail = (j + 1 == segments.size());
                 const size_t childSplitByteO = curSplitByteO;
                 const size_t childSplitByteT = curSplitByteT;
-                const size_t carriedOrigBytes = consumePeeledForChild(peeledOrig, childSeg.original);
-                const size_t carriedTransBytes = consumePeeledForChild(peeledTrans, childSeg.translation);
+                const size_t exactOrigBytes = consumePeeledForChild(peeledOrig, childSeg.original);
+                const size_t exactTransBytes = consumePeeledForChild(peeledTrans, childSeg.translation);
                 if (!peeledOrig.empty()) {
                     const size_t nextO = prevOrigShown.find(peeledOrig, curSplitByteO);
                     if (nextO != std::string::npos) curSplitByteO = nextO;
@@ -536,6 +548,22 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                     const size_t nextT = prevTransShown.find(peeledTrans, curSplitByteT);
                     if (nextT != std::string::npos) curSplitByteT = nextT;
                 }
+                auto resolveSplitCarry = [&](size_t exactBytes, const std::string& childTxt, size_t& remC) -> size_t {
+                    if (exactBytes > 0) {
+                        const size_t usedC = countGraphemeClustersInRange(childTxt, 0, exactBytes);
+                        remC = (remC > usedC) ? (remC - usedC) : 0;
+                        return exactBytes;
+                    }
+                    if (childSeg.splitFromId == prevSeg.id && remC > 0 && !childTxt.empty()) {
+                        const size_t keep = snapToSpacedWordEnd(childTxt, advanceUtf8BytesByClusters(childTxt, 0, remC));
+                        const size_t usedC = countGraphemeClustersInRange(childTxt, 0, keep);
+                        remC = (remC > usedC) ? (remC - usedC) : 0;
+                        return keep;
+                    }
+                    return 0;
+                };
+                const size_t carriedOrigBytes = resolveSplitCarry(exactOrigBytes, childSeg.original, remOrigClusters);
+                const size_t carriedTransBytes = resolveSplitCarry(exactTransBytes, childSeg.translation, remTransClusters);
                 if (carriedOrigBytes == 0 && carriedTransBytes == 0) continue;
 
                 const bool animOrig = isOrigVisibleInMode(childSeg);
@@ -561,11 +589,11 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                     };
                     extendReflow(existingChild->second.orig, childSeg.original, carriedOrigBytes, animOrig, anyOrigChanged);
                     extendReflow(existingChild->second.trans, childSeg.translation, carriedTransBytes, animTrans, anyTransChanged);
-                    if (animOrig && carriedOrigBytes > 0) {
-                        recordTransfer(prevSeg.id, childSeg.id, false, childSplitByteO, carriedOrigBytes);
+                    if (animOrig && exactOrigBytes > 0) {
+                        recordTransfer(prevSeg.id, childSeg.id, false, childSplitByteO, exactOrigBytes);
                     }
-                    if (animTrans && carriedTransBytes > 0) {
-                        recordTransfer(prevSeg.id, childSeg.id, true, childSplitByteT, carriedTransBytes);
+                    if (animTrans && exactTransBytes > 0) {
+                        recordTransfer(prevSeg.id, childSeg.id, true, childSplitByteT, exactTransBytes);
                     }
                     immediateVisualChanged = true;
                     continue;
@@ -588,8 +616,8 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                     advanceLine(childSa.orig, 0.0f, false);
                     anyOrigChanged = true;
                 }
-                if (animOrig && carriedOrigBytes > 0) {
-                    recordTransfer(prevSeg.id, childSeg.id, false, childSplitByteO, carriedOrigBytes);
+                if (animOrig && exactOrigBytes > 0) {
+                    recordTransfer(prevSeg.id, childSeg.id, false, childSplitByteO, exactOrigBytes);
                 }
 
                 if (!animTrans || (!childIsTail && !childSeg.streaming)) {
@@ -601,8 +629,8 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                     advanceLine(childSa.trans, 0.0f, true);
                     anyTransChanged = true;
                 }
-                if (animTrans && carriedTransBytes > 0) {
-                    recordTransfer(prevSeg.id, childSeg.id, true, childSplitByteT, carriedTransBytes);
+                if (animTrans && exactTransBytes > 0) {
+                    recordTransfer(prevSeg.id, childSeg.id, true, childSplitByteT, exactTransBytes);
                 }
 
                 anims_.emplace(childSeg.id, std::move(childSa));
@@ -635,18 +663,20 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             }
         }
         // Fallback for clause-reordered SOV translations on `merge_prev`: preserve combined visible cluster count
-        // when an evicted child folded directly into this parent so displayed text never shrinks on Frame 0.
+        // when evicted child(ren) folded into this parent so displayed text never shrinks on Frame 0.
+        size_t absorbedClusters = 0;
         for (const auto& ev : evictedList) {
             if (ev.mergeParentId == segId && !ev.shown.empty()) {
-                const size_t keepClusters = countGraphemeClustersInRange(line.shown, 0, line.shown.size()) +
-                                            countGraphemeClustersInRange(ev.shown, 0, ev.shown.size());
-                const size_t snapBytes = snapToSpacedWordEnd(nextText, advanceUtf8BytesByClusters(nextText, 0, keepClusters));
-                if (snapBytes > line.shown.size()) {
-                    line.shown.assign(nextText, 0, snapBytes);
-                    line.budget = 0.0;
-                    immediateVisualChanged = true;
-                }
-                return;
+                absorbedClusters += countGraphemeClustersInRange(ev.shown, 0, ev.shown.size());
+            }
+        }
+        if (absorbedClusters > 0) {
+            const size_t keepClusters = countGraphemeClustersInRange(line.shown, 0, line.shown.size()) + absorbedClusters;
+            const size_t snapBytes = snapToSpacedWordEnd(nextText, advanceUtf8BytesByClusters(nextText, 0, keepClusters));
+            if (snapBytes > 0 && (snapBytes > line.shown.size() || nextText.compare(0, line.shown.size(), line.shown) != 0)) {
+                line.shown.assign(nextText, 0, snapBytes);
+                line.budget = 0.0;
+                immediateVisualChanged = true;
             }
         }
     };
@@ -718,10 +748,12 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             auto& sa = it->second;
             sa.isTail = isTail;
             const std::string heldMidTurnTrans =
-                (!snapImmediate && displayMode == CaptionDisplayMode::TranslationOnly &&
+                (!snapImmediate && displayMode != CaptionDisplayMode::OriginalOnly &&
                  seg.streaming && !seg.sameLanguage && seg.translation.empty())
-                    ? (!sa.trans.shown.empty() ? sa.trans.shown
-                                               : (prevLatestOrigSegId == seg.id ? sa.orig.shown : std::string{}))
+                    ? (!sa.trans.shown.empty()
+                           ? sa.trans.shown
+                           : ((displayMode == CaptionDisplayMode::TranslationOnly && prevLatestOrigSegId == seg.id)
+                                  ? sa.orig.shown : std::string{}))
                     : std::string{};
             updateTarget(seg.id, sa.orig, seg.original, animOrig, false, anyOrigChanged, evictedOrigShown);
             sa.orig.targetDone = !seg.streaming;
@@ -748,10 +780,8 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                 // Settled rows above the live tail snap immediately on any late update.
                 auto snapSettled = [&](LineState& line, bool vis) {
                     if (isTail || seg.streaming || line.shown == line.target) return;
-                    if (line.shown.size() > line.target.size() || !vis) {
-                        snapLineState(line, line.target);
-                        if (vis) immediateVisualChanged = true;
-                    }
+                    snapLineState(line, line.target);
+                    if (vis) immediateVisualChanged = true;
                 };
                 snapSettled(sa.orig, animOrig);
                 snapSettled(sa.trans, animTrans);
@@ -985,6 +1015,31 @@ bool CaptionTextAnimator::isLineAnimating(uint64_t segId, bool isTranslation) co
                 it->second.trans.target.empty() && it->second.orig.isAnimating());
     }
     return it->second.orig.isAnimating();
+}
+
+size_t CaptionTextAnimator::longestCommonPrefixBytes(const std::string& a, const std::string& b) {
+    return longestCommonCpPrefixBytes(a, b);
+}
+size_t CaptionTextAnimator::countClustersInRange(const std::string& s, size_t startByte, size_t endByte) {
+    return countGraphemeClustersInRange(s, startByte, endByte);
+}
+size_t CaptionTextAnimator::advanceBytesByClusters(const std::string& s, size_t startByte, size_t maxClusters) {
+    return advanceUtf8BytesByClusters(s, startByte, maxClusters);
+}
+size_t CaptionTextAnimator::snapWordEnd(const std::string& s, size_t pos) {
+    return snapToSpacedWordEnd(s, pos);
+}
+size_t CaptionTextAnimator::skipSplitSeparators(const std::string& s, size_t pos) {
+    return skipSplitSeparatorsUtf8(s, pos);
+}
+size_t CaptionTextAnimator::matchCarriedBytes(const std::string& carried, const std::string& candidate) {
+    return matchSubstantialCarriedBytes(carried, candidate);
+}
+size_t CaptionTextAnimator::extractPeeledStart(const std::string& prevShown, const std::string& newParentText) {
+    return extractPeeledSplitStart(prevShown, newParentText);
+}
+size_t CaptionTextAnimator::consumePeeledChild(std::string& peeled, const std::string& childText) {
+    return consumePeeledForChild(peeled, childText);
 }
 
 } // namespace ui

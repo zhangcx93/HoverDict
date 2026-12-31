@@ -184,7 +184,7 @@ struct ConnectorCallContext {
                 (lowBody.find("mediaresolution") != std::string::npos || lowBody.find("media_resolution") != std::string::npos)) {
                 return markExplicit([](EndpointCapFlags& f) { f.omitMediaResolution = true; });
             }
-            if (allowSchemaDowngrade && !caps.omitJsonSchema && req.schema != AiJsonSchemaKind::None &&
+            if (allowSchemaDowngrade && !caps.omitJsonSchema && schemaUsesJsonFormat(req.schema) &&
                 (lowBody.find("schema") != std::string::npos || lowBody.find("propertyordering") != std::string::npos)) {
                 return markExplicit([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
             }
@@ -195,7 +195,7 @@ struct ConnectorCallContext {
             if (!caps.omitReasoningEffort) return markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
             if (!caps.omitMediaResolution && hasImg) return markSpeculative([](EndpointCapFlags& f) { f.omitMediaResolution = true; });
             if (allowSchemaDowngrade && !caps.omitJsonSchema &&
-                req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
+                schemaUsesJsonFormat(req.schema) && req.schema != AiJsonSchemaKind::GenericJson) {
                 return markSpeculative([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
             }
             return false;
@@ -209,12 +209,12 @@ struct ConnectorCallContext {
                 return markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
             }
             if (allowSchemaDowngrade && !caps.omitJsonSchema &&
-                req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
+                schemaUsesJsonFormat(req.schema) && req.schema != AiJsonSchemaKind::GenericJson) {
                 return (lowBody.find("schema") != std::string::npos || lowBody.find("format") != std::string::npos)
                     ? markExplicit([](EndpointCapFlags& f) { f.omitJsonSchema = true; })
                     : markSpeculative([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
             }
-            if (allowSchemaDowngrade && !caps.omitResponseFormat && req.schema != AiJsonSchemaKind::None) {
+            if (allowSchemaDowngrade && !caps.omitResponseFormat && schemaUsesJsonFormat(req.schema)) {
                 return markSpeculative([](EndpointCapFlags& f) { f.omitResponseFormat = true; });
             }
             if (sendingThink) return markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
@@ -236,7 +236,7 @@ struct ConnectorCallContext {
                     return markExplicit([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
                 }
             } else if (explicitThinkingReject ||
-                       !allowSchemaDowngrade || caps.omitResponseFormat || req.schema == AiJsonSchemaKind::None) {
+                       !allowSchemaDowngrade || caps.omitResponseFormat || !schemaUsesJsonFormat(req.schema)) {
                 forceOaiReasoning = nullptr;
                 return explicitThinkingReject
                     ? markExplicit([](EndpointCapFlags& f) { f.omitReasoningEffort = true; })
@@ -247,13 +247,13 @@ struct ConnectorCallContext {
             (kind == CloudConnectorKind::OpenAiNative ||
              kind == CloudConnectorKind::Bailian ||
              (kind == CloudConnectorKind::GenericOpenAi && isLocal)) &&
-            !caps.omitJsonSchema && req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
+            !caps.omitJsonSchema && schemaUsesJsonFormat(req.schema) && req.schema != AiJsonSchemaKind::GenericJson) {
             return (lowBody.find("json_schema") != std::string::npos || lowBody.find("schema") != std::string::npos ||
                     lowBody.find("response_format") != std::string::npos)
                 ? markExplicit([](EndpointCapFlags& f) { f.omitJsonSchema = true; })
                 : markSpeculative([](EndpointCapFlags& f) { f.omitJsonSchema = true; });
         }
-        if (allowSchemaDowngrade && !caps.omitResponseFormat && req.schema != AiJsonSchemaKind::None) {
+        if (allowSchemaDowngrade && !caps.omitResponseFormat && schemaUsesJsonFormat(req.schema)) {
             return (lowBody.find("response_format") != std::string::npos)
                 ? markExplicit([](EndpointCapFlags& f) { f.omitResponseFormat = true; })
                 : markSpeculative([](EndpointCapFlags& f) { f.omitResponseFormat = true; });
@@ -776,7 +776,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
 
     if (!emittedAny && ctx.handleVisionRejection(resp, streamErr, out)) return out;
 
-    const bool allowSchemaDowngrade = (req.schema != AiJsonSchemaKind::None);
+    const bool allowSchemaDowngrade = schemaUsesJsonFormat(req.schema);
     const char* unusedReasoning = nullptr;
     for (int dg = 0; dg < 3 && !emittedAny && (resp.statusCode == 400 || resp.statusCode == 422); ++dg) {
         if (ctx.handleVisionRejection(resp, {}, out)) return out;

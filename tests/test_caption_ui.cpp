@@ -1,5 +1,6 @@
 #include "test_harness.h"
 
+#include "caption/caption_center.h"
 #include "ui/caption_animator.h"
 #include "ui/caption_layout.h"
 
@@ -32,6 +33,108 @@ bool hasDanglingCombiningOrZwjTail(const std::string& utf8, const std::string& f
         }
     }
     return false;
+}
+
+void verifyMultiJobToonSseAntiBlink() {
+    // Multi-job TOON SSE anti-blink invariant:
+    //  (a) `focus` row in `buildLlmWindow` never echoes draft `t` (`t: null`),
+    //  (b) quoted `t: "大脑：记得` stream preview strips unclosed quote without byte-0 flip,
+    //  (c) Job 2/3 token-1 SSE prefixes ("大") & mid-stream `translate: false` glitches NEVER flash-delete shown translation,
+    //  (d) `splits[2]` with reworded child translation conserves already-shown clusters on Frame 0 instead of resetting to 1 char.
+    CaptionCenter nb("Simplified Chinese", CaptionDisplayMode::Bilingual, true);
+    LlmTranslationWatcher nbW(nb, CaptionPacingPolicy::cloudDefault(), true);
+    ui::CaptionPresentationState nbPs;
+    auto pushToUi = [&]() {
+        CaptionViewSnapshot s;
+        s.active = true;
+        s.displayMode = CaptionDisplayMode::Bilingual;
+        nb.populateViewSnapshot(s);
+        nbPs.receiveSnapshot(s);
+        return s;
+    };
+    nbPs.resetForShow(pushToUi(), false, 1000, 0);
+
+    CaptionTurnUpdate bu;
+    bu.turnId = 1;
+    bu.atomicTurnRow = true;
+    bu.fullText = "The brain remembers how it was built";
+    nb.applyTurnUpdate(bu, 1000);
+    auto j1 = nbW.drainEffects();
+    EXPECT_EQ(j1.size(), static_cast<size_t>(1));
+    const uint64_t bpId = j1[0].pieceId;
+
+    std::string qPrev1, qPrev2;
+    EXPECT_TRUE(decodeCaptionToonStreamPreview(
+        "merge: false\ntranslate: true\nt: \"\xE5\xA4\xA7\xE8\x84\x91\xEF\xBC\x9A\xE8\xAE\xB0\xE5\xBE\x97", qPrev1));
+    EXPECT_TRUE(decodeCaptionToonStreamPreview(
+        "merge: false\ntranslate: true\nt: \"\xE5\xA4\xA7\xE8\x84\x91\xEF\xBC\x9A\xE8\xAE\xB0\xE5\xBE\x97\xE5\xAE\x83\"", qPrev2));
+    EXPECT_EQ(qPrev1, std::string("\xE5\xA4\xA7\xE8\x84\x91\xEF\xBC\x9A\xE8\xAE\xB0\xE5\xBE\x97"));
+    EXPECT_EQ(qPrev2, std::string("\xE5\xA4\xA7\xE8\x84\x91\xEF\xBC\x9A\xE8\xAE\xB0\xE5\xBE\x97\xE5\xAE\x83"));
+
+    nb.onLlmStreamDelta(CaptionLlmStreamDelta{ nb.epoch(), j1[0].jobId, bpId, qPrev1, false, 1100 });
+    pushToUi();
+    for (int f = 0; f < 30; ++f) nbPs.textAnim.tick(1.0f / 60.0f, true);
+
+    CaptionLlmProposalCompleted p1Done;
+    EXPECT_TRUE(parseCaptionToonWindowResponse(
+        "merge: false\ntranslate: true\nt: \xE5\xA4\xA7\xE8\x84\x91\xE8\xAE\xB0\xE5\xBE\x97\xE5\xAE\x83\xE6\x98\xAF\xE5\xA6\x82\xE4\xBD\x95\xE8\xA2\xAB\xE6\x9E\x84\xE5\xBB\xBA\xE7\x9A\x84",
+        j1[0], false, true, "qwen4-35b-a3b", 1300, p1Done));
+    nb.onLlmProposalCompleted(p1Done);
+    auto curSnap = pushToUi();
+    for (int f = 0; f < 40; ++f) nbPs.textAnim.tick(1.0f / 60.0f, true);
+    const size_t settledCps1 = countUtf8Codepoints(nbPs.textAnim.displayedTranslation(curSnap.segments[0]));
+    EXPECT_TRUE(settledCps1 >= 11u);
+
+    bu.fullText = "The brain remembers how it was built because every cell carries";
+    nb.applyTurnUpdate(bu, 1500);
+    auto j2 = nbW.tick(2200);
+    EXPECT_EQ(j2.size(), static_cast<size_t>(1));
+    EXPECT_TRUE(j2[0].window.toToon().find("The brain remembers how it was built because every cell carries\tnull") != std::string::npos);
+
+    for (const char* partial : {
+             "merge: false\ntranslate: true\nt: \xE5\xA4\xA7",
+             "merge: false\ntranslate: true\nt: \xE5\xA4\xA7\xE8\x84\x91\xE8\xAE\xB0\xE5\xBE\x97",
+             "merge: false\ntranslate: true\nt: \xE5\xA4\xA7\xE8\x84\x91\xE8\xAE\xB0\xE5\xBE\x97\xE5\xAE\x83\xE6\x98\xAF\xE5\xA6\x82\xE4\xBD\x95\xE8\xA2\xAB\xE6\x9E\x84\xE5\xBB\xBA\xE7\x9A\x84\xE3\x80\x82\xE6\xAF\x8F\xE4\xB8\x80\xE4\xB8\xAA\xE7\xBB\x86\xE8\x83\x9E\xE9\x83\xBD\xE5\xB8\xA6\xE7\x9D\x80"
+         }) {
+        std::string pv;
+        EXPECT_TRUE(decodeCaptionToonStreamPreview(partial, pv));
+        nb.onLlmStreamDelta(CaptionLlmStreamDelta{ nb.epoch(), j2[0].jobId, bpId, pv, false, 2300 });
+        curSnap = pushToUi();
+        nbPs.textAnim.tick(1.0f / 60.0f, true);
+        const std::string& disp = nbPs.textAnim.displayedTranslation(curSnap.segments[0]);
+        EXPECT_TRUE(countUtf8Codepoints(disp) >= settledCps1);
+    }
+    for (int f = 0; f < 40; ++f) nbPs.textAnim.tick(1.0f / 60.0f, true);
+
+    CaptionLlmProposalCompleted falseSame;
+    EXPECT_TRUE(parseCaptionToonWindowResponse(
+        "merge: false\ntranslate: false\nt: null", j2[0], false, true, "qwen4-35b-a3b", 2500, falseSame));
+    nb.onLlmProposalCompleted(falseSame);
+    curSnap = pushToUi();
+    EXPECT_TRUE(!curSnap.segments[0].sameLanguage && !nbPs.textAnim.displayedTranslation(curSnap.segments[0]).empty());
+
+    bu.fullText = "The brain remembers how it was built. Every cell carries that memory";
+    nb.applyTurnUpdate(bu, 2600);
+    auto j3 = nbW.tick(3400);
+    EXPECT_EQ(j3.size(), static_cast<size_t>(1));
+    CaptionLlmProposalCompleted splitReword;
+    EXPECT_TRUE(parseCaptionToonWindowResponse(
+        "merge: false\n"
+        "splits[2]:\n"
+        "  - s: The brain remembers how it was built.\n"
+        "    translate: true\n"
+        "    t: \xE5\xA4\xA7\xE8\x84\x91\xE8\xAE\xB0\xE5\xBE\x97\xE5\xAE\x83\xE6\x98\xAF\xE5\xA6\x82\xE4\xBD\x95\xE8\xA2\xAB\xE6\x9E\x84\xE5\xBB\xBA\xE7\x9A\x84\xE3\x80\x82\n"
+        "  - s: Every cell carries that memory\n"
+        "    translate: true\n"
+        "    t: \xE6\xAF\x8F\xE4\xB8\xAA\xE7\xBB\x86\xE8\x83\x9E\xE9\x83\xBD\xE6\x90\xBA\xE5\xB8\xA6\xE7\x9D\x80\xE9\x82\xA3\xE6\xAE\xB5\xE8\xAE\xB0\xE5\xBF\x86",
+        j3[0], false, true, "qwen4-35b-a3b", 3500, splitReword));
+    nb.onLlmProposalCompleted(splitReword);
+    curSnap = pushToUi();
+    EXPECT_EQ(curSnap.segments.size(), static_cast<size_t>(2));
+    if (curSnap.segments.size() == 2u) {
+        const std::string& childShown0 = nbPs.textAnim.displayedTranslation(curSnap.segments[1]);
+        EXPECT_TRUE(countUtf8Codepoints(childShown0) >= 7u);
+    }
 }
 
 } // namespace
@@ -572,5 +675,120 @@ void testCaptionPresentationVSyncAndErrorState() {
         EXPECT_TRUE(errPs.receiveSnapshot(withErr, &immErr) && immErr);
         EXPECT_TRUE(!errPs.receiveSnapshot(withErr, &immDup) && !immDup);
         EXPECT_TRUE(errPs.receiveSnapshot(clean, &immClr) && immClr);
+    }
+
+    // 3) Declarative React-style CaptionCenter -> CaptionViewSnapshot -> CaptionPresentationState reconciliation:
+    //    1-by-1 vs coalesced batch vs hover-freeze thaw, prevShown-clipped 2D glide, & mergedFromIds carry-over
+    {
+        CaptionCenter center("Simplified Chinese", CaptionDisplayMode::Bilingual, true);
+        auto makeSnap = [&]() {
+            CaptionViewSnapshot s;
+            s.active = true;
+            s.displayMode = CaptionDisplayMode::Bilingual;
+            center.populateViewSnapshot(s);
+            return s;
+        };
+
+        ui::CaptionPresentationState psStep, psBatch, psFrozen;
+        const CaptionViewSnapshot initSnap = makeSnap();
+        psStep.resetForShow(initSnap, false, 1000, 0);
+        psBatch.resetForShow(initSnap, false, 1000, 0);
+        psFrozen.resetForShow(initSnap, false, 1000, 0);
+
+        bool dummyThaw = false;
+        psFrozen.setHoverFreeze(true, dummyThaw);
+
+        CaptionTurnUpdate u1;
+        u1.turnId = 1;
+        u1.atomicTurnRow = true;
+        u1.fullText = "First sentence settled. Second tail grows";
+        center.applyTurnUpdate(u1, 1100);
+        psStep.receiveSnapshot(makeSnap());
+        for (int f = 0; f < 30; ++f) psStep.textAnim.tick(1.0f / 60.0f, true);
+
+        u1.fullText = "First sentence settled. Second tail grows right now";
+        center.applyTurnUpdate(u1, 1250);
+        psStep.receiveSnapshot(makeSnap());
+        psFrozen.receiveSnapshot(makeSnap());
+
+        const uint64_t p1 = center.segments().back().id;
+        CaptionPieceSnapshot p1Snap;
+        EXPECT_TRUE(center.findPiece(p1, p1Snap));
+        center.onLlmStreamDelta(CaptionLlmStreamDelta{
+            center.epoch(), 1, p1,
+            "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xB7\xB2\xE5\xAE\x9A\xE3\x80\x82\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5",
+            false, 1300
+        });
+        psStep.receiveSnapshot(makeSnap());
+        for (int f = 0; f < 20; ++f) psStep.textAnim.tick(1.0f / 60.0f, true);
+
+        CaptionLlmProposalCompleted splitProp;
+        splitProp.epoch = center.epoch();
+        splitProp.jobId = 2;
+        splitProp.pieceId = p1;
+        splitProp.basedOnSourceRev = p1Snap.source.rev;
+        splitProp.sentSource = u1.fullText;
+        splitProp.ok = true;
+        splitProp.isFinalJob = false;
+        splitProp.segments = {
+            CaptionTranslatedSegment{
+                "First sentence settled.",
+                "\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xB7\xB2\xE5\xAE\x9A\xE3\x80\x82",
+                false
+            }
+        };
+        splitProp.tailTranslation = "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE7\xBB\xA7\xE7\xBB\xAD";
+        splitProp.targetLanguage = "Simplified Chinese";
+        splitProp.model = "qwen4-35b-a3b";
+        splitProp.nowMs = 1400;
+        center.onLlmProposalCompleted(splitProp);
+
+        const CaptionViewSnapshot postCutSnap = makeSnap();
+        psStep.receiveSnapshot(postCutSnap);
+        psBatch.receiveSnapshot(postCutSnap);
+        psFrozen.receiveSnapshot(postCutSnap);
+
+        EXPECT_EQ(postCutSnap.segments.size(), static_cast<size_t>(2));
+        const uint64_t childId = postCutSnap.segments.back().id;
+        EXPECT_TRUE(!psStep.textAnim.activeTransfers().empty() &&
+                    psStep.textAnim.activeTransfers()[0].fromSegId == p1 &&
+                    psStep.textAnim.activeTransfers()[0].toSegId == childId);
+        EXPECT_TRUE(psBatch.textAnim.activeTransfers().empty());
+
+        bool thawed = false;
+        EXPECT_TRUE(psFrozen.setHoverFreeze(false, thawed) && thawed);
+        for (int f = 0; f < 120; ++f) {
+            psStep.textAnim.tick(1.0f / 60.0f, true);
+            psBatch.textAnim.tick(1.0f / 60.0f, true);
+            psFrozen.textAnim.tick(1.0f / 60.0f, true);
+        }
+        for (const auto& sg : postCutSnap.segments) {
+            EXPECT_EQ(psStep.textAnim.displayedOriginal(sg), sg.original);
+            EXPECT_EQ(psBatch.textAnim.displayedOriginal(sg), sg.original);
+            EXPECT_EQ(psFrozen.textAnim.displayedOriginal(sg), sg.original);
+            EXPECT_EQ(psStep.textAnim.displayedTranslation(sg), sg.translation);
+            EXPECT_EQ(psBatch.textAnim.displayedTranslation(sg), sg.translation);
+            EXPECT_EQ(psFrozen.textAnim.displayedTranslation(sg), sg.translation);
+        }
+
+        // Non-monotonic IDs `[10, 15, 12]` where piece `12` merges into `15` (`mergedFromIds = {12}`):
+        // declarative `syncFromSegments` resolves exact merge parent via `mergedFromIds` without re-typing!
+        ui::CaptionTextAnimator postHocAnim;
+        std::vector<CaptionSegment> preMerge{
+            CaptionSegment{ 10, "Earlier line.", "ZH_10", false, false, 100 },
+            CaptionSegment{ 15, "Because the cache", "\xE5\x9B\xA0\xE4\xB8\xBA\xE7\xBC\x93\xE5\xAD\x98", false, false, 200 },
+            CaptionSegment{ 12, "was cold today.", "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x98\xAF\xE5\x86\xB7\xE7\x9A\x84\xE3\x80\x82", true, false, 250 }
+        };
+        postHocAnim.syncFromSegments(preMerge, /*snapImmediate=*/true);
+        CaptionSegment merged15{ 15, "Because the cache was cold today.",
+                                 "\xE5\x9B\xA0\xE4\xB8\xBA\xE7\xBC\x93\xE5\xAD\x98\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x98\xAF\xE5\x86\xB7\xE7\x9A\x84\xE3\x80\x82",
+                                 false, false, 300 };
+        merged15.mergedFromPrev = true;
+        merged15.mergedFromIds = { 12 };
+        std::vector<CaptionSegment> postMerge{ preMerge[0], merged15 };
+        postHocAnim.syncFromSegments(postMerge, /*snapImmediate=*/false, CaptionDisplayMode::Bilingual);
+        EXPECT_EQ(postHocAnim.displayedOriginal(merged15), merged15.original);
+        EXPECT_EQ(postHocAnim.displayedTranslation(merged15), merged15.translation);
+        verifyMultiJobToonSseAntiBlink();
     }
 }

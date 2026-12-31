@@ -135,6 +135,17 @@ target_compile_definitions(miniz_core PUBLIC
     MINIZ_NO_TIME
 )
 
+# MIT-licensed CToon C99 TOON (Token-Oriented Object Notation) serializer & parser
+add_library(ctoon_core STATIC
+    third_party/ctoon/ctoon.c
+)
+target_include_directories(ctoon_core SYSTEM PUBLIC third_party/ctoon)
+target_compile_definitions(ctoon_core PUBLIC
+    CTOON_DISABLE_JSON=1
+    CTOON_DISABLE_UTILS=1
+    CTOON_DISABLE_INCR_READER=1
+)
+
 # ---------------------------------------------------------------------------
 # Cross-platform core library (shared between Windows app, macOS app, & tests)
 # ---------------------------------------------------------------------------
@@ -145,6 +156,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/common/i18n_tr.cpp
     src/common/i18n_locales.cpp
     src/common/i18n_catalog.cpp
+    src/common/toon.cpp
     src/common/startup.cpp
     src/common/version.cpp
     src/common/updater.cpp
@@ -176,7 +188,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/word_alignment.cpp
     src/ai/ai_prompts.cpp
     src/ai/ai_protocol.cpp
-    src/ai/ai_stream_json.cpp
+    src/ai/ai_stream_toon.cpp
     src/ai/ai_endpoint_caps.cpp
     src/ai/ai_connectors.cpp
     src/ai/ai_hedge.cpp
@@ -193,10 +205,12 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/audio/tts_local.cpp
     src/caption/vad_chunker.cpp
     src/caption/caption_text_format.cpp
+    src/caption/caption_protocol_parse.cpp
     src/caption/caption_stream_align.cpp
-    src/caption/caption_reconciler.cpp
-    src/caption/caption_reconciler_stream.cpp
-    src/caption/caption_reconciler_trans.cpp
+    src/caption/caption_piece.cpp
+    src/caption/caption_turn.cpp
+    src/caption/caption_center.cpp
+    src/caption/caption_toon.cpp
     src/caption/speech_runtime.cpp
     src/caption/local_speech_window.cpp
     src/caption/local_speech_stream.cpp
@@ -209,8 +223,6 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/caption/realtime_caption_loop.cpp
     src/caption/caption_context.cpp
     src/caption/caption_context_format.cpp
-    src/caption/caption_stage2_adapter.cpp
-    src/caption/caption_stage2_postparse.cpp
     src/caption/caption_stage2_coordinator.cpp
     src/caption/caption_translator.cpp
     src/caption/caption_client.cpp
@@ -282,7 +294,7 @@ add_library(hoverdict_core STATIC
     ${HOVERDICT_CORE_PLATFORM_SOURCES}
 )
 target_include_directories(hoverdict_core PUBLIC src "${CMAKE_BINARY_DIR}/generated")
-target_link_libraries(hoverdict_core PUBLIC miniz_core)
+target_link_libraries(hoverdict_core PUBLIC miniz_core ctoon_core)
 target_precompile_headers(hoverdict_core PRIVATE
     "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_SOURCE_DIR}/src/common/pch.h>"
 )
@@ -526,7 +538,7 @@ endif()
 # Compiler flags shared across targets
 # ---------------------------------------------------------------------------
 if(MSVC)
-    set(HOVERDICT_OPT_TARGETS miniz_core hoverdict_core)
+    set(HOVERDICT_OPT_TARGETS miniz_core ctoon_core hoverdict_core)
     if(TARGET HoverDict)
         list(APPEND HOVERDICT_OPT_TARGETS HoverDict)
     endif()
@@ -538,7 +550,7 @@ if(MSVC)
         )
     endforeach()
 elseif(APPLE)
-    foreach(tgt miniz_core hoverdict_core)
+    foreach(tgt miniz_core ctoon_core hoverdict_core)
         target_compile_options(${tgt} PRIVATE
             -Wall -Wextra -Wno-unused-parameter
             $<$<CONFIG:Release>:-O2>

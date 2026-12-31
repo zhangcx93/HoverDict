@@ -35,9 +35,6 @@ bool backfillTranslationHighlightFromAlignments(
     const std::vector<WordAlignment>& alignments,
     std::string* ioContextMeaning = nullptr);
 
-// Strips <think>...</think> and ```json ... ``` fences and extracts the outermost JSON object string.
-std::string extractJsonFromLlmOutput(const std::string& llmText);
-
 // Sanitizes a model-returned target word (strips stray [[...]] markers, outer quotes/punctuation,
 // and rejects multiline or full-sentence hallucinations). Returns empty string if invalid.
 std::string sanitizeAiWord(const std::string& rawWord);
@@ -121,8 +118,8 @@ bool shouldAttachVisionForCloudLookup(const OcrHit& hit,
 std::string formatScreenContextForPrompt(const ScreenContext* screenCtx,
                                          const std::vector<std::string>& nearbyUiTexts);
 
-// Parses structured JSON output from an AI model into AiExplainResult.
-bool parseAiExplainJson(const std::string& rawLlm,
+// Parses structured TOON output from an AI model into AiExplainResult via CToon.
+bool parseAiExplainToon(const std::string& rawLlm,
                         const OcrHit& ocrHit,
                         AiExplainResult& out);
 

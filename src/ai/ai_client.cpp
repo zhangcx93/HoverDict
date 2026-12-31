@@ -5,8 +5,8 @@
 #include "ai/model_manager.h"
 #include "audio/tts_lang.h"
 #include "common/i18n.h"
-#include "common/json_lite.h"
 #include "common/log.h"
+#include "common/toon.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
@@ -112,13 +112,34 @@ std::string formatUnparseableDiag(const std::string& raw,
     return "[" + meta + "] head=" + head + " ... tail=" + raw.substr(tailStart);
 }
 
-struct ExplainJsonCallOutcome {
-    LlmJsonParseStatus status = LlmJsonParseStatus::InvalidJson;
+void writeToonTextOrLines(ToonWriter& w,
+                          const char* singleKey,
+                          const char* linesKey,
+                          const std::string& text) {
+    if (text.empty()) return;
+    if (text.find('\n') == std::string::npos) {
+        w.setStr(singleKey, text);
+        return;
+    }
+    std::vector<std::string> lines;
+    for (size_t pos = 0; pos <= text.size(); ) {
+        const size_t nl = text.find('\n', pos);
+        std::string ln = trimAscii((nl == std::string::npos) ? text.substr(pos) : text.substr(pos, nl - pos));
+        if (!ln.empty()) lines.push_back(std::move(ln));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    if (lines.size() == 1) w.setStr(singleKey, lines[0]);
+    else if (!lines.empty()) w.setStrArray(linesKey, lines);
+}
+
+struct ExplainToonCallOutcome {
+    LlmToonParseStatus status = LlmToonParseStatus::InvalidToon;
     bool visionRejected = false;
     std::string usageSummary;
 };
 
-ExplainJsonCallOutcome executeExplainJsonWithRetry(
+ExplainToonCallOutcome executeExplainToonWithRetry(
     ChatCallRequest req,
     int retryMaxTokens,
     const OcrHit& parseHit,
@@ -129,7 +150,7 @@ ExplainJsonCallOutcome executeExplainJsonWithRetry(
     size_t& outRawAlignCount,
     const std::function<void(AiExplainResult)>& onPartial = nullptr,
     const std::string& partialProvLabel = {}) {
-    ExplainJsonCallOutcome out;
+    ExplainToonCallOutcome out;
     for (int tryIdx = 0; tryIdx < 2; ++tryIdx) {
         ChatCallResponse cRes;
         if (onPartial && tryIdx == 0) {
@@ -137,9 +158,9 @@ ExplainJsonCallOutcome executeExplainJsonWithRetry(
             bool emittedPartial = false;
             cRes = executeChatCompletionStream(req, [&](const std::string& delta) {
                 acc += delta;
-                if (!emittedPartial && acc.size() >= 32) {
+                if (!emittedPartial && acc.size() >= 24) {
                     AiExplainResult partial;
-                    if (tryExtractPartialStreamingHoverJson(acc, parseHit.word, partial)) {
+                    if (tryExtractPartialStreamingHoverToon(acc, parseHit.word, partial)) {
                         emittedPartial = true;
                         partial.providerLabel = partialProvLabel;
                         partial.elapsedMs = elapsedMsSince(t0);
@@ -157,34 +178,43 @@ ExplainJsonCallOutcome executeExplainJsonWithRetry(
             return out;
         }
         std::string parseErr;
-        out.status = parseAiExplainJsonDetailed(cRes.assistantText, parseHit, outRes, &parseErr, &outRawAlignCount);
-        if (out.status == LlmJsonParseStatus::Ok || out.status == LlmJsonParseStatus::OkSalvaged) {
-            if (out.status == LlmJsonParseStatus::OkSalvaged) {
-                logInfo(std::string("Recovered truncated/partial ") + logRole + " JSON (" +
+        out.status = parseAiExplainToonDetailed(cRes.assistantText, parseHit, outRes, &parseErr, &outRawAlignCount);
+        const bool cutBeforePostTrans = cRes.truncated && outRes.hasSentence() &&
+            cRes.assistantText.find("\nhighlight_in_translation:") == std::string::npos &&
+            cRes.assistantText.find("\nalignments") == std::string::npos;
+        if (!cutBeforePostTrans &&
+            (out.status == LlmToonParseStatus::Ok || out.status == LlmToonParseStatus::OkSalvaged)) {
+            if (out.status == LlmToonParseStatus::OkSalvaged || cRes.truncated) {
+                logInfo(std::string("Recovered truncated/partial ") + logRole + " TOON (" +
                         (cRes.finishReason.empty() ? "partial" : ("finish=" + cRes.finishReason)) +
                         (out.usageSummary.empty() ? "" : (", " + out.usageSummary)) + ")");
             }
             return out;
         }
-        if (out.status == LlmJsonParseStatus::EmptyResponse) {
+        if (out.status == LlmToonParseStatus::EmptyResponse && !cRes.truncated) {
             return out;
         }
         if (cRes.truncated && tryIdx == 0 && !(req.cancelFlag && req.cancelFlag->load()) &&
             elapsedMsSince(t0) + 2500.0 < timeoutMs) {
-            logInfo(std::string(logRole) + " JSON truncated (" +
+            logInfo(std::string(logRole) + " TOON truncated (" +
                     (cRes.finishReason.empty() ? "length" : cRes.finishReason) +
                     (out.usageSummary.empty() ? "" : (", " + out.usageSummary)) +
                     "); retrying once with larger token limit");
             req.maxTokens = retryMaxTokens;
             req.timeoutMs = std::max(1500, timeoutMs - static_cast<int>(elapsedMsSince(t0)));
             outRes = AiExplainResult{};
+            out.status = LlmToonParseStatus::InvalidToon;
             continue;
+        }
+        if (cutBeforePostTrans) {
+            outRes = AiExplainResult{};
+            out.status = LlmToonParseStatus::InvalidToon;
         }
         logWarn(std::string("Unparseable ") + logRole + " output: " +
                 formatUnparseableDiag(cRes.assistantText, parseErr, out.usageSummary,
                                       cRes.finishReason, cRes.truncated));
-        outRes.errorMessage = cRes.truncated ? "Model response truncated before JSON completed"
-                                             : "Could not parse model JSON output";
+        outRes.errorMessage = cRes.truncated ? "Model response truncated before TOON completed"
+                                             : "Could not parse model TOON output";
         return out;
     }
     return out;
@@ -461,7 +491,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     const std::string targetLang = cfg.targetLanguage.empty() ? "Simplified Chinese" : cfg.targetLanguage;
     const bool includeInlineAlign = !(ep.isCloud && deferAlignments);
     const std::string hoverExamples = buildPromptExamplesForHover(targetLang, includeInlineAlign);
-    const std::string exampleJson = buildPromptExampleJson(targetLang);
+    const std::string exampleToon = buildPromptExampleToon(targetLang);
     const std::string dictGapRule = buildDictGapPromptRule(targetLang);
     const bool ocrSentGarbled = !ocrHit.fromDirectText &&
                                 (looksLikeGarbledOcrText(ocrHit.sentence) ||
@@ -545,53 +575,47 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             ChatCallResponse s1Res = executeChatCompletion({
                 ep.primaryEp, ep.primaryModel, ep.primaryKey, visionSys, visionUser,
                 imgPtr, ep.isCloud ? 2048 : 1024, cfg.ai.timeoutMs, cancelFlag,
-                AiJsonSchemaKind::VisionStage1, nullptr
+                AiJsonSchemaKind::Toon, nullptr
             });
             if (s1Res.ok) {
-                JsonValue vo;
+                ToonDoc vDoc;
                 std::string vParseErr;
-                if (parseLlmJsonObject(s1Res.assistantText, vo, &vParseErr) && vo.isObject()) {
+                if (ToonDoc::parseLlm(s1Res.assistantText, vDoc, &vParseErr) && vDoc.root().isObj()) {
+                    const ToonVal vo = vDoc.root();
                     stage1Succeeded = true;
-                    bool hasW = vo.has("word") && vo.get("word").isString();
-                    std::string rawW = hasW ? vo.get("word").asString() : "";
+                    const bool hasW = vo.has("word");
+                    const ToonVal wVal = vo.get("word");
+                    const bool wNullOrEmpty = hasW && (wVal.isNull() || (wVal.isStr() && trimAscii(wVal.asStr()).empty()));
+                    std::string rawW = (hasW && !wVal.isNull()) ? wVal.asStr(false) : "";
                     std::string w = sanitizeAiWord(rawW);
-                    std::string s = vo.get("sentence").isString() ? trimAscii(vo.get("sentence").asString()) : "";
-                    stage1ContextMeaning = trimAscii(vo.get("context_meaning").asString());
+                    std::string s = vo.getStr("sentence");
+                    stage1ContextMeaning = vo.getStr("context_meaning");
                     if (!w.empty()) refined.word = w;
-                    else if (hasW && trimAscii(rawW).empty() && ocrHit.word.empty()) refined.word.clear();
-                    if (vo.get("lang").isString()) {
-                        stage1Lang = normalizeLanguageHintTag(vo.get("lang").asString());
-                    }
-                    if (vo.get("typo_of").isString()) {
-                        stage1TypoOf = sanitizeAiWord(vo.get("typo_of").asString());
-                        if (!stage1TypoOf.empty() && !refined.word.empty()) {
-                            const ScriptCounts wSc = countScriptsUtf8(refined.word);
-                            const ScriptCounts tSc = countScriptsUtf8(stage1TypoOf);
-                            const bool sameScript =
-                                (wSc.latin > 0 && tSc.latin > 0 && wSc.total() == wSc.latin && tSc.total() == tSc.latin) ||
-                                (wSc.cyrillic > 0 && tSc.cyrillic > 0) || (wSc.arabic > 0 && tSc.arabic > 0) ||
-                                (wSc.hangul > 0 && tSc.hangul > 0) || ((wSc.cjk + wSc.kana) > 0 && (tSc.cjk + tSc.kana) > 0);
-                            if (!sameScript) stage1TypoOf.clear();
-                        }
+                    else if (wNullOrEmpty && ocrHit.word.empty()) refined.word.clear();
+                    stage1Lang = normalizeLanguageHintTag(vo.getStr("lang"));
+                    stage1TypoOf = sanitizeAiWord(vo.getStr("typo_of"));
+                    if (!stage1TypoOf.empty() && !refined.word.empty()) {
+                        const ScriptCounts wSc = countScriptsUtf8(refined.word);
+                        const ScriptCounts tSc = countScriptsUtf8(stage1TypoOf);
+                        const bool sameScript =
+                            (wSc.latin > 0 && tSc.latin > 0 && wSc.total() == wSc.latin && tSc.total() == tSc.latin) ||
+                            (wSc.cyrillic > 0 && tSc.cyrillic > 0) || (wSc.arabic > 0 && tSc.arabic > 0) ||
+                            (wSc.hangul > 0 && tSc.hangul > 0) || ((wSc.cjk + wSc.kana) > 0 && (tSc.cjk + tSc.kana) > 0);
+                        if (!sameScript) stage1TypoOf.clear();
                     }
 
-                    if (vo.get("phonetic").isString()) {
-                        stage1Phonetic = normalizePhoneticForWord(refined.word, vo.get("phonetic").asString());
+                    const std::string rawP = vo.getStr("phonetic");
+                    if (!rawP.empty()) stage1Phonetic = normalizePhoneticForWord(refined.word, rawP);
+                    stage1Lemma = sanitizeAiWord(vo.getStr("lemma"));
+                    if (!stage1Lemma.empty() && !refined.word.empty()) {
+                        const bool trMode = hasTurkishSpecificChars(refined.word) || hasTurkishSpecificChars(stage1Lemma);
+                        if (toLowerUtf8(stage1Lemma, trMode) == toLowerUtf8(refined.word, trMode)) stage1Lemma.clear();
                     }
-                    if (vo.get("lemma").isString()) {
-                        stage1Lemma = sanitizeAiWord(vo.get("lemma").asString());
-                        if (!stage1Lemma.empty() && !refined.word.empty()) {
-                            const bool trMode = hasTurkishSpecificChars(refined.word) || hasTurkishSpecificChars(stage1Lemma);
-                            if (toLowerUtf8(stage1Lemma, trMode) == toLowerUtf8(refined.word, trMode)) stage1Lemma.clear();
-                        }
-                    }
-                    if (vo.get("dict_def").isString()) {
-                        stage1DictDef = sanitizeAiDictDef(vo.get("dict_def").asString());
-                    }
+                    stage1DictDef = sanitizeAiDictDef(vo.get("dict_def").asStr(false));
 
-                    bool hasInSent = vo.has("in_sentence") && vo.get("in_sentence").isBool();
+                    bool hasInSent = false;
                     std::string plainS = trimAscii(parseHighlightMarkers(s).text);
-                    bool modelInSent = hasInSent ? vo.get("in_sentence").asBool(true) : !plainS.empty();
+                    bool modelInSent = vo.getBool("in_sentence", !plainS.empty(), &hasInSent);
                     const HighlightedText s1Cand = (s.find("[[") != std::string::npos)
                         ? parseHighlightMarkers(s) : highlightWordInSentence(plainS, refined.word);
                     if (!modelInSent || plainS.empty() || isBareSingleWordEcho(plainS, refined.word) ||
@@ -659,28 +683,32 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             const std::string& callMd  = useDedicatedMt ? ep.primaryModel : ep.transModel;
             const std::string& callKey = useDedicatedMt ? ep.primaryKey   : ep.transKey;
             const std::string ctxOnlySys = buildStandaloneContextSystemPrompt(targetLang, dictGapRule, hoverExamples);
-            std::string ctxOnlyUser = "Target word: " + refined.word + "\nContext type: Standalone UI label / menu / icon (not in a sentence).\n" + dictGapHint;
-            if (!screenContextBlock.empty()) ctxOnlyUser += "\n" + screenContextBlock;
+            ToonWriter uw;
+            uw.setStr("word", refined.word);
+            uw.setStr("context_kind", "standalone_ui_control");
+            uw.setStrIfNonEmpty("dict_status", dictGapHint);
+            writeToonTextOrLines(uw, "screen_context", "screen_context_lines", screenContextBlock);
+            const std::string ctxOnlyUser = uw.encode(ToonDelimiter::Pipe);
 
             ChatCallResponse tRes = executeChatCompletion({
                 callEp, callMd, callKey, ctxOnlySys, ctxOnlyUser, nullptr, 1024,
-                remainingBudgetMs(), cancelFlag, AiJsonSchemaKind::HoverExplain, nullptr
+                remainingBudgetMs(), cancelFlag, AiJsonSchemaKind::Toon, nullptr
             });
             if (tRes.ok) {
                 std::string parseErr;
-                auto st = parseAiExplainJsonDetailed(tRes.assistantText, refined, res, &parseErr, &rawAlignCount);
-                if (st == LlmJsonParseStatus::Ok || st == LlmJsonParseStatus::OkSalvaged) {
+                auto st = parseAiExplainToonDetailed(tRes.assistantText, refined, res, &parseErr, &rawAlignCount);
+                if (st == LlmToonParseStatus::Ok || st == LlmToonParseStatus::OkSalvaged) {
                     fillStage1Gaps();
                     res.providerLabel = useDedicatedMt
                         ? formatProviderLabel(ep.sourceTag + " · " + callMd, ep.sourceTag) : splitLabel;
-                } else if (st == LlmJsonParseStatus::EmptyResponse) {
+                } else if (st == LlmToonParseStatus::EmptyResponse) {
                     res.errorMessage = "No readable word at cursor";
                 } else {
                     logWarn("Unparseable context output: " +
                             formatUnparseableDiag(tRes.assistantText, parseErr, tRes.usageSummary,
                                                   tRes.finishReason, tRes.truncated));
-                    res.errorMessage = tRes.truncated ? "Model response truncated before JSON completed"
-                                                      : "Could not parse context JSON";
+                    res.errorMessage = tRes.truncated ? "Model response truncated before TOON completed"
+                                                      : "Could not parse context TOON";
                 }
             } else {
                 res.errorMessage = std::move(tRes.error);
@@ -741,22 +769,24 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             const std::string draftInput = usingRawOcrDraft ? ocrHit.sentenceLines : plainRefinedSentence;
             const std::string markedSrc = (refined.sentence.find("[[") != std::string::npos)
                 ? refined.sentence : wrapWordWithBrackets(draftInput, refined.word, ocrRelPos);
-            const std::string transSys = buildSplitTranslatorSystemPrompt(targetLang, dictGapRule, exampleJson);
-            std::string transUser = "Target word: " + refined.word +
-                "\nOCR excerpt (trim any attached non-sentence headings, metadata, UI chrome, or unrelated lines to isolate ONLY the true sentence):\n" +
-                markedSrc + "\n" + dictGapHint;
-            if (!screenContextBlock.empty()) transUser += "\n" + screenContextBlock;
+            const std::string transSys = buildSplitTranslatorSystemPrompt(targetLang, dictGapRule, exampleToon);
+            ToonWriter uw;
+            uw.setStr("word", refined.word);
+            writeToonTextOrLines(uw, "ocr_excerpt", "ocr_excerpt_lines", markedSrc);
+            uw.setStrIfNonEmpty("dict_status", dictGapHint);
+            writeToonTextOrLines(uw, "screen_context", "screen_context_lines", screenContextBlock);
+            const std::string transUser = uw.encode(ToonDelimiter::Pipe);
 
             refined.sentence = plainRefinedSentence;
             const int transRemMs = remainingBudgetMs();
-            auto outcome = executeExplainJsonWithRetry(
+            auto outcome = executeExplainToonWithRetry(
                 { ep.transEp, ep.transModel, ep.transKey, transSys, transUser, nullptr,
-                  ep.isCloud ? 4096 : 2048, transRemMs, cancelFlag, AiJsonSchemaKind::WordExplain, nullptr },
+                  ep.isCloud ? 4096 : 2048, transRemMs, cancelFlag, AiJsonSchemaKind::Toon, nullptr },
                 ep.isCloud ? 8192 : 3072, refined, t0, transRemMs, "translator", res, rawAlignCount);
-            if (outcome.status == LlmJsonParseStatus::Ok || outcome.status == LlmJsonParseStatus::OkSalvaged) {
+            if (outcome.status == LlmToonParseStatus::Ok || outcome.status == LlmToonParseStatus::OkSalvaged) {
                 fillStage1Gaps();
                 res.providerLabel = splitLabel;
-            } else if (outcome.status == LlmJsonParseStatus::EmptyResponse) {
+            } else if (outcome.status == LlmToonParseStatus::EmptyResponse) {
                 res.errorMessage = "No readable word at cursor";
             }
         }
@@ -775,83 +805,63 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                     : buildCloudHoverSystemPrompt(targetLang, true, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign, compactHelium);
                 const std::string lead = !ep.isCloud
                     ? ("Read the red-framed close-up and magnified strip FIRST, use top panel for scene context, and reply in " + targetLang + ".")
-                    : ("Read the bottom-right red-framed close-up and bottom-left magnified strip FIRST, use the top panel for full scene context, and reply with JSON in " + targetLang + ".");
+                    : ("Read the bottom-right red-framed close-up and bottom-left magnified strip FIRST, use the top panel for full scene context, and reply with raw TOON in " + targetLang + ".");
                 userPrompt = buildVisionUserPrompt(lead, visionScreenContextBlock, ocrHit, ocrHasSafeSentence,
                                                    dictGapHint, includeVisionOcrHint);
             } else {
                 sysPrompt = (!ep.isCloud || zeroCoTTypoPass)
                     ? buildLocalHoverSystemPrompt(targetLang, false, sourceHintLine, enableTypoCheck, !dictHasPhonetic || ocrLowConfidence)
                     : buildCloudHoverSystemPrompt(targetLang, false, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign, compactHelium);
-                if (enableTypoCheck && promptDict && !promptDict->spellingSuggestions.empty()) {
-                    std::string sugs;
-                    for (size_t i = 0; i < promptDict->spellingSuggestions.size(); ++i) {
-                        if (i > 0) sugs += ", ";
-                        sugs += "\"" + promptDict->spellingSuggestions[i] + "\"";
+                ToonWriter uw;
+                if (enableTypoCheck) {
+                    uw.setStr("hovered_token", ocrHit.word);
+                    if (promptDict && !promptDict->spellingSuggestions.empty()) {
+                        uw.setStrArray("close_dict_words", promptDict->spellingSuggestions);
                     }
-                    userPrompt = "Hovered surface token: \"" + ocrHit.word +
-                                 "\" (not in offline dictionary; orthographically close dictionary word(s): " + sugs + ")";
-                } else if (enableTypoCheck) {
-                    userPrompt = "Hovered surface token: \"" + ocrHit.word + "\" (not in offline dictionary)";
                 } else {
                     const ScriptCounts wSc = countScriptsUtf8(ocrHit.word);
                     if (ocrHit.isProvisionalCjkChar || (wSc.unspaced() + wSc.hangul) > 0) {
-                        userPrompt = "Provisional hovered span: \"" + ocrHit.word +
-                                     "\" (set `word` to the clean lexical headword/compound around `[[...]]`, detaching grammatical particles/clitics without deleting them from `sentence`)";
+                        uw.setStr("provisional_span", ocrHit.word);
                     } else {
-                        userPrompt = "Target word: " + ocrHit.word;
+                        uw.setStr("word", ocrHit.word);
                     }
                 }
                 if (ocrHasCleanEvidence) {
                     const std::string markedBlock = buildMarkedOcrExcerptBlock(ocrHit, ocrRelPos);
-                    const bool hasSpatialTags = (markedBlock.find("[CUR] ") != std::string::npos);
-                    const bool hasMultiLine = (markedBlock.find('\n') != std::string::npos);
-                    if (ocrHit.fromDirectText) {
-                        userPrompt += hasMultiLine
-                            ? "\nExact multi-line text around cursor (join ALL wrapped `[above]`/`[below]` lines of the single complete sentence containing `[[...]]` from grammatical start to end; strip other sentences, headers, @handles, timestamps, UI/translation links, and leading chat speaker handles):\n"
-                            : "\nExact selectable text excerpt (strip any attached headers, @handles, timestamps, UI chrome, or unrelated fragments to isolate ONLY the single true sentence):\n";
-                    } else if (ocrHasSafeSentence) {
-                        userPrompt += hasSpatialTags
-                            ? "\nSpatial OCR lines around cursor (`[CUR]` marks hovered line and `[[...]]` marks hovered word; join wrapped `[above]`/`[below]` lines of that single complete sentence from grammatical start to end, and discard other sentences, headings, @handles, timestamps, UI links/counts, and speaker handles):\n"
-                            : "\nMulti-line OCR excerpt (isolate ONLY the single grammatically complete sentence containing `[[...]]`, discarding other sentences, headings, @handles, timestamps, UI links/counts, and unrelated fragments):\n";
-                    } else {
-                        userPrompt += "\nSpatial OCR lines around cursor (short or unpunctuated capture — judge from `[CUR]`, layout tags, and Screen context whether this is a real sentence/utterance -> `in_sentence=true`, or a standalone UI control/heading -> `in_sentence=false`):\n";
-                    }
-                    userPrompt += markedBlock;
+                    uw.setStr("context_kind",
+                              ocrHit.fromDirectText ? "direct_text"
+                                                    : (ocrHasSafeSentence ? "spatial_ocr_sentence"
+                                                                          : "short_or_unpunctuated_ocr"));
+                    writeToonTextOrLines(uw, "excerpt", "excerpt_lines", markedBlock);
                 } else {
-                    userPrompt += "\nContext type: Standalone UI label / menu / icon / heading (not in a sentence — set in_sentence=false and leave sentence/translation empty).";
+                    uw.setStr("context_kind", "standalone_ui_control");
                 }
-                userPrompt += "\n" + dictGapHint;
-                if (!screenContextBlock.empty()) userPrompt += "\n" + screenContextBlock;
+                uw.setStrIfNonEmpty("dict_status", dictGapHint);
+                writeToonTextOrLines(uw, "screen_context", "screen_context_lines", screenContextBlock);
+                userPrompt = uw.encode(ToonDelimiter::Pipe);
             }
 
             const bool smallGlyphBox = !ocrHit.wordRect.empty() && ocrHit.wordRect.height() <= 24;
             const bool needMediumDetail = ocrHit.word.empty() || ocrLowConfidence || smallGlyphBox ||
                                           !ocrHit.visualGlyphHint.empty();
             const char* imgDetail = (ep.isCloud && useImg && !needMediumDetail) ? "low" : nullptr;
-            const AiJsonSchemaKind hoverSchema = zeroCoTTypoPass
-                ? AiJsonSchemaKind::HoverExplainLocalTypo
-                : (ep.isCloud
-                    ? (includeInlineAlign ? AiJsonSchemaKind::HoverExplain : AiJsonSchemaKind::HoverExplainFast)
-                    : (enableTypoCheck
-                        ? (useImg ? AiJsonSchemaKind::HoverExplainFast : AiJsonSchemaKind::HoverExplainLocalTypo)
-                        : AiJsonSchemaKind::HoverExplainFastNoTypo));
             const std::string provLabel = formatProviderLabel(
                 ep.sourceTag + " · " + ep.primaryModel,
                 ep.isCloud ? ep.sourceTag : (useImg ? (ep.sourceTag + " VLM") : ep.sourceTag));
 
             const int passBudgetMs = remainingBudgetMs();
-            auto outcome = executeExplainJsonWithRetry(
+            auto outcome = executeExplainToonWithRetry(
                 { ep.primaryEp, ep.primaryModel, ep.primaryKey, sysPrompt, userPrompt, useImg,
-                  ep.isCloud ? 4096 : 640, passBudgetMs, cancelFlag, hoverSchema, imgDetail },
+                  ep.isCloud ? 4096 : 640, passBudgetMs, cancelFlag, AiJsonSchemaKind::Toon, imgDetail },
                 ep.isCloud ? 8192 : 3072, ocrHit, t0, totalBudgetMs, "model", res, rawAlignCount,
                 (ep.isCloud && deferAlignments) ? onPartialResult : nullptr, provLabel);
             usageSummary = std::move(outcome.usageSummary);
             outVisRejected = outcome.visionRejected;
-            if (outcome.status == LlmJsonParseStatus::Ok || outcome.status == LlmJsonParseStatus::OkSalvaged) {
+            if (outcome.status == LlmToonParseStatus::Ok || outcome.status == LlmToonParseStatus::OkSalvaged) {
                 res.providerLabel = provLabel;
                 return true;
             }
-            if (outcome.status == LlmJsonParseStatus::EmptyResponse) {
+            if (outcome.status == LlmToonParseStatus::EmptyResponse) {
                 if (ocrHit.word.empty()) {
                     logInfo("AI vision reported no readable word at cursor");
                     res.ok = true;

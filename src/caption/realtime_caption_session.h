@@ -415,6 +415,24 @@ private:
     bool liveTransInputFinished_ = false;
     bool liveTransOutputFinished_ = false;
 
+    // Multi-turn FIFO slot tracker for Bailian `qwen3.8-livetranslate-flash-realtime`
+    struct LiveTransTurnSlot {
+        uint64_t turnId = 0;
+        std::string userItemId;
+        std::string responseId;
+        std::string inConfirmed;
+        std::string inStash;
+        std::string outAccum;
+        std::string detectedLang;
+        bool inputFinished = false;
+        bool outputFinished = false;
+        bool hadEmitted = false;
+        uint64_t lastUpdateMs = 0;
+    };
+    std::deque<LiveTransTurnSlot> bailianLtSlots_;
+    std::deque<std::string> retiredLtItemIds_;
+    std::deque<std::string> retiredLtRespIds_;
+
     std::thread worker_;
 };
 

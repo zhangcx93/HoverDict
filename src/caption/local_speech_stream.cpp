@@ -1,9 +1,9 @@
 #include "caption/local_speech_stream.h"
 #include "ai/ai_chat_transport.h"
 #include "caption/caption_client.h"
-#include "caption/caption_reconciler.h"
-#include "caption/caption_stream_align.h"
+#include "caption/caption_text_format.h"
 #include "caption/caption_translator.h"
+#include "caption/caption_stream_align.h"
 #include "caption/realtime_caption_session.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -157,20 +157,8 @@ std::vector<std::string> stripWireHeadersFromBpeChunks(const std::vector<std::st
     return clean;
 }
 
-std::string filterLocalAsrDetectedLang(const std::string& langHeader, const std::string& text) {
-    const std::string code = mapQwenAsrLanguageHeaderToBcp47(langHeader);
-    if (code.empty() || text.empty()) return code;
-    if (!captionTextCanPlausiblyBeTargetLang(text, code)) return {};
-    if ((bcp47MatchesTargetLanguage(code, "zh") || bcp47MatchesTargetLanguage(code, "ko") ||
-         bcp47MatchesTargetLanguage(code, "ru") || bcp47MatchesTargetLanguage(code, "ar")) &&
-        !captionTextAlreadyPureTargetLang(text, code)) {
-        return {};
-    }
-    if (bcp47MatchesTargetLanguage(code, "ja")) {
-        const ScriptCounts sc = countScriptsUtf8(text);
-        if (sc.latin >= 8 && sc.cjkAll() < sc.latin) return {};
-    }
-    return code;
+std::string filterLocalAsrDetectedLang(const std::string& langHeader, const std::string& /*text*/) {
+    return mapQwenAsrLanguageHeaderToBcp47(langHeader);
 }
 
 } // namespace

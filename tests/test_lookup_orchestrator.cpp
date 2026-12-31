@@ -541,9 +541,9 @@ void testLookupOrchestratorStateMachineInvariants() {
         EXPECT_TRUE(server.start([&](const RecordedHttpRequest& req) -> MockHttpReply {
             if (req.body.find("ephemeral") != std::string::npos) {
                 gate1.enter();
-                return makeChatCompletionReply(R"({"word":"ephemeral","context_meaning":"STALE","in_sentence":false})");
+                return makeChatCompletionReply("word: ephemeral\ncontext_meaning: STALE\nin_sentence: false");
             }
-            return makeChatCompletionReply(R"({"word":"ubiquitous","context_meaning":"无处不在的","in_sentence":false})");
+            return makeChatCompletionReply("word: ubiquitous\ncontext_meaning: 无处不在的\nin_sentence: false");
         }));
 
         OrchestratorTestEnv env;
@@ -606,8 +606,12 @@ void testHoverLookupPipelineEndToEndJourneys() {
         layout.build("可愛い猫速報 7時間前\n翻訳を表示\nお医者さんが入ってきて\n注射だと察した猫", "医", 0);
         std::atomic<int> mtCalls{ 0 };
         server.setHandler([&](const RecordedHttpRequest& req) -> MockHttpReply {
-            if (req.body.find("\"S: ") != std::string::npos) {
-                return makeChatCompletionReply(R"({"a":[{"s":"お医者","t":"兽医"},{"s":"入ってきて","t":"进来了"},{"s":"注射","t":"打针"}]})");
+            if (req.body.find("a[|]{i|s|t}:") != std::string::npos) {
+                return makeChatCompletionReply(
+                    "a[|]{i|s|t}:\n"
+                    "  1|お医者|兽医\n"
+                    "  2|入ってきて|进来了\n"
+                    "  3|注射|打针");
             }
             if (req.body.find("Please accurately translate") != std::string::npos ||
                 req.body.find("Translate the following sentence 100%") != std::string::npos) {
@@ -615,7 +619,9 @@ void testHoverLookupPipelineEndToEndJourneys() {
                 return makeChatCompletionReply("猫察觉到[[兽医]]进来了，是要打针。");
             }
             return makeChatCompletionReply(
-                R"({"word":"お医者","lang":"ja","phonetic":"おいしゃ","lemma":"","dict_def":"n. 兽医","context_meaning":"兽医","in_sentence":true,"sentence":"[[お医者]]さんが入ってきて注射だと察した猫","translation":"猫が「[[兽医]]来了，是注射」だと察した。","highlight_in_translation":"兽医"})");
+                "word: お医者\nlang: ja\nphonetic: おいしゃ\nlemma: null\ndict_def: n. 兽医\ncontext_meaning: 兽医\n"
+                "in_sentence: true\nsentence: [[お医者]]さんが入ってきて注射だと察した猫\n"
+                "translation: 猫が「[[兽医]]来了，是注射」だと察した。\nhighlight_in_translation: 兽医");
         });
         env.orch.beginPrefetchAt(layout.cursorX, layout.cursorY);
         env.orch.onHoldTriggeredAt(layout.cursorX, layout.cursorY);
@@ -634,9 +640,11 @@ void testHoverLookupPipelineEndToEndJourneys() {
         env.drainEvents();
         layout.build("讲的不知所云，大家大喊 Juestic 并要求公平处理。", "Juestic", 2);
         server.setHandler([](const RecordedHttpRequest& req) -> MockHttpReply {
-            if (req.body.find("\"S: ") != std::string::npos) return makeChatCompletionReply("{}");
+            if (req.body.find("a[|]{i|s|t}:") != std::string::npos) return makeChatCompletionReply("a: []");
             return makeChatCompletionReply(
-                R"({"context_meaning":"正义","typo_of":"Juestic","word":"justice","lang":"en","phonetic":"ˈdʒʌstɪs","lemma":"","dict_def":"n. 正义","in_sentence":true,"sentence":"讲的不知所云，大家大喊 [[Juestic]] 并要求公平处理。","translation":"","highlight_in_translation":""})");
+                "word: justice\nlang: en\ntypo_of: Juestic\nphonetic: ˈdʒʌstɪs\nlemma: null\ndict_def: n. 正义\n"
+                "context_meaning: 正义\nin_sentence: true\nsentence: 讲的不知所云，大家大喊 [[Juestic]] 并要求公平处理。\n"
+                "translation: null\nhighlight_in_translation: null");
         });
         const uint64_t prevReq = env.popup.reqId;
         env.orch.beginPrefetchAt(layout.cursorX, layout.cursorY);
@@ -695,7 +703,9 @@ void testHoverLookupPipelineEndToEndJourneys() {
         server.setHandler([&](const RecordedHttpRequest& req) -> MockHttpReply {
             if (req.body.find("image_url") != std::string::npos) sawImg.store(true);
             return makeChatCompletionReply(
-                R"({"word":"öğrenmeye","lang":"tr","phonetic":"øːɾenmeˈje","context_meaning":"学习","in_sentence":true,"sentence":"Japonca [[öğrenmeye]] çalışıyorum.","translation":"我正在努力[[学习]]日语。","highlight_in_translation":"学习","alignments":[{"s":"öğrenmeye","t":"学习"}]})");
+                "word: öğrenmeye\nlang: tr\nphonetic: øːɾenmeˈje\ncontext_meaning: 学习\nin_sentence: true\n"
+                "sentence: Japonca [[öğrenmeye]] çalışıyorum.\ntranslation: 我正在努力[[学习]]日语。\n"
+                "highlight_in_translation: 学习\nalignments[1|]{i|s|t}:\n  1|öğrenmeye|学习");
         });
         const uint64_t prevReq = env.popup.reqId;
         env.orch.onHoldTriggeredAt((segs[1].left + segs[1].right) / 2, (segs[1].top + segs[1].bottom) / 2);

@@ -278,4 +278,84 @@ void RealtimeCaptionSession::flushActiveSpeech() {
     queueCv_.notify_one();
 }
 
+bool RealtimeCaptionSession::evaluateContextRefreshNeed(
+    bool isLiveTrans,
+    bool nearFreshRollover,
+    uint64_t sessionStartMs,
+    uint64_t vocabRefreshMinAgeMs,
+    uint64_t nowMs,
+    uint64_t& ioActivePromptSeq,
+    std::string& ioActivePromptHint,
+    std::string& ioActiveGlossaryHint,
+    const std::vector<std::string>& activeLanguageCodes,
+    uint64_t& outLatestPromptSeq,
+    std::string& outLatestHintSnap,
+    std::vector<std::string>& outLatestLangsSnap) {
+    outLatestHintSnap.clear();
+    outLatestLangsSnap.clear();
+    outLatestPromptSeq = promptHintSeq_.load(std::memory_order_acquire);
+    if (outLatestPromptSeq == ioActivePromptSeq) return false;
+
+    std::string latestGlossary;
+    {
+        std::lock_guard<std::mutex> mlk(metaMu_);
+        outLatestHintSnap = promptHint_;
+        latestGlossary = glossaryHint_;
+        outLatestLangsSnap = languageCodes_;
+    }
+    const bool hintDiff = !outLatestHintSnap.empty() && outLatestHintSnap != ioActivePromptHint;
+    const bool glossDiff = isLiveTrans && !latestGlossary.empty() && latestGlossary != ioActiveGlossaryHint;
+    const bool langDiff = (outLatestLangsSnap != activeLanguageCodes);
+    if (!hintDiff && !glossDiff && !langDiff) {
+        if (outLatestHintSnap.empty()) ioActivePromptHint.clear();
+        if (isLiveTrans && latestGlossary.empty()) ioActiveGlossaryHint.clear();
+        ioActivePromptSeq = outLatestPromptSeq;
+        return false;
+    }
+    const bool firstDiscovery = (hintDiff && ioActivePromptHint.empty()) ||
+                                (glossDiff && ioActiveGlossaryHint.empty()) ||
+                                (langDiff && activeLanguageCodes.empty() && !outLatestLangsSnap.empty());
+    const bool majorCtxShift = langDiff ||
+                               (hintDiff && isSignificantRealtimeVocabUpdate(ioActivePromptHint, outLatestHintSnap)) ||
+                               (glossDiff && isSignificantRealtimeVocabUpdate(ioActiveGlossaryHint, latestGlossary));
+    if ((!firstDiscovery && !majorCtxShift) || nearFreshRollover) {
+        ioActivePromptSeq = outLatestPromptSeq;
+        return false;
+    }
+    return nowMs >= sessionStartMs + vocabRefreshMinAgeMs;
+}
+
+void RealtimeCaptionSession::drainBailianInferenceBeforeClose(
+    platform::WebSocketClient& ws,
+    const std::shared_ptr<WsConnState>& connState,
+    GeminiLiveWireMode wireMode,
+    uint64_t maxWaitMs) {
+    if (!connState || !connState->bailianInferenceTask) return;
+    std::string taskId;
+    bool needWait = false;
+    {
+        std::lock_guard<std::mutex> wlk(connState->mu);
+        if (connState->peerClosed || connState->bailianTaskId.empty()) return;
+        taskId = std::move(connState->bailianTaskId);
+        connState->bailianTaskId.clear();
+        needWait = (maxWaitMs > 0) && (connState->bailianUnflushedAudibleSamples16k > 0);
+    }
+    if (maxWaitMs > 0 && !needWait) needWait = hasActiveUnfinalizedTurn(wireMode);
+    const uint64_t preFinal = serverFinalSeq_.load(std::memory_order_acquire);
+    std::string finErr;
+    if (!ws.sendText(buildBailianInferenceFinishTaskJson(taskId), finErr)) return;
+    if (!needWait) return;
+    const uint64_t deadline = platform::monotonicMs() + maxWaitMs;
+    while (!stopRequested_.load(std::memory_order_acquire) &&
+           !paused_.load(std::memory_order_acquire) &&
+           serverFinalSeq_.load(std::memory_order_acquire) == preFinal &&
+           platform::monotonicMs() < deadline) {
+        {
+            std::lock_guard<std::mutex> wlk(connState->mu);
+            if (connState->peerClosed) break;
+        }
+        platform::sleepMs(15);
+    }
+}
+
 } // namespace hoverdict

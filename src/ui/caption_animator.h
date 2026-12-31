@@ -177,6 +177,15 @@ private:
                         size_t fromSplitUtf8Byte,
                         size_t carriedUtf8Bytes);
 
+    static size_t longestCommonPrefixBytes(const std::string& a, const std::string& b);
+    static size_t countClustersInRange(const std::string& s, size_t startByte, size_t endByte);
+    static size_t advanceBytesByClusters(const std::string& s, size_t startByte, size_t maxClusters);
+    static size_t snapWordEnd(const std::string& s, size_t pos);
+    static size_t skipSplitSeparators(const std::string& s, size_t pos);
+    static size_t matchCarriedBytes(const std::string& carried, const std::string& candidate);
+    static size_t extractPeeledStart(const std::string& prevShown, const std::string& newParentText);
+    static size_t consumePeeledChild(std::string& peeled, const std::string& childText);
+
     std::unordered_map<uint64_t, SegmentAnim> anims_;
     std::vector<SplitCarryTransfer> transfers_;
     CaptionDisplayMode displayMode_ = CaptionDisplayMode::Bilingual;

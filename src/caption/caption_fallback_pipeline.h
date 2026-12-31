@@ -1,9 +1,9 @@
 #pragma once
 
 #include "ai/model_manager.h"
+#include "caption/caption_center.h"
 #include "caption/caption_client.h"
 #include "caption/caption_context.h"
-#include "caption/caption_reconciler.h"
 #include "caption/caption_stage2_coordinator.h"
 #include "caption/caption_translator.h"
 #include "caption/caption_types.h"
@@ -28,17 +28,13 @@ bool isLocalFallbackCaptionRoute(CaptionRouteKind k);
 void applyForcedRestCaptionFallback(ResolvedCaptionRoute& route);
 std::string formatDefaultCaptionListeningStatus(const AppConfig& cfg, AudioCaptureSource src, bool isPaused);
 
-void reconcileCompletedFallbackChunk(CaptionReconciler& reconciler,
-                                     uint64_t segId,
+void reconcileCompletedFallbackChunk(CaptionCenter& center,
+                                     const CaptionTurnReservation& reservation,
                                      bool isCont,
-                                     bool extendingExisting,
                                      CaptionDisplayMode dispMode,
                                      const ResolvedCaptionRoute& route,
                                      const CaptionTurnOutcome& res,
                                      uint64_t nowMs,
-                                     std::vector<RealtimeSegmentAction>& outAsyncTransActions,
-                                     bool& outNotifyContext,
-                                     const std::string& glossary = {},
                                      const std::string& targetLanguage = {});
 
 // Decoupled VAD + coalescing audio chunk queue + dual REST / local-omni worker pool.
@@ -69,9 +65,9 @@ public:
     struct Callbacks {
         std::function<bool(SessionContextSnapshot& out)> querySession;
         std::function<void(uint64_t gen, const ResolvedCaptionRoute& route)> cacheResolvedRoute;
-        std::function<bool(uint64_t gen, bool clearWarmingUp, const std::function<void(CaptionReconciler&)>& fn)> withReconciler;
+        std::function<bool(uint64_t gen, bool clearWarmingUp, const std::function<void(CaptionCenter&)>& fn)> withCenter;
         std::function<void(uint64_t gen, bool warming, bool isErr, const std::string& statusText, bool resetListening)> onStatus;
-        std::function<void(uint64_t gen, uint64_t segId, bool isCont, bool extendingExisting,
+        std::function<void(uint64_t gen, const CaptionTurnReservation& reservation, bool isCont,
                            CaptionDisplayMode mode, const AppConfig& cfg,
                            const ResolvedCaptionRoute& route, const CaptionTurnOutcome& res)> onChunkFinished;
         std::function<CaptionSessionContext()> querySceneContext;

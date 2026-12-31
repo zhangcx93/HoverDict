@@ -1,6 +1,6 @@
 #include "caption/realtime_caption_session.h"
 #include "ai/ai_chat_transport.h"
-#include "caption/caption_reconciler.h"
+#include "caption/caption_text_format.h"
 #include "common/json_lite.h"
 #include "common/log.h"
 #include "common/utf8.h"
@@ -684,6 +684,9 @@ void RealtimeCaptionSession::discardOpenTurn() {
     liveTransLastInMs_ = 0;
     liveTransInputFinished_ = false;
     liveTransOutputFinished_ = false;
+    bailianLtSlots_.clear();
+    retiredLtItemIds_.clear();
+    retiredLtRespIds_.clear();
 }
 
 std::vector<int16_t> RealtimeCaptionSession::drainPendingPcm16() {
@@ -714,7 +717,9 @@ std::vector<int16_t> RealtimeCaptionSession::drainPendingPcm16() {
 
 bool RealtimeCaptionSession::hasActiveUnfinalizedTurn(GeminiLiveWireMode wireMode) {
     std::lock_guard<std::mutex> plk(parseMu_);
-    if (wireMode == GeminiLiveWireMode::LiveTranslate) return !liveTransInAccum_.empty();
+    if (wireMode == GeminiLiveWireMode::LiveTranslate) {
+        return !liveTransInAccum_.empty() || !bailianLtSlots_.empty();
+    }
     if (!isGeminiRealtimeKind(cfg_.kind)) return oaiHadOpenInterim_ || !itemStabilizers_.empty();
     return geminiTurnId_ != 0 || !uncommittedVadSpans_.empty() || !lastRawGeminiInterim_.empty();
 }

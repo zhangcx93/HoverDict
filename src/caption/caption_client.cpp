@@ -779,12 +779,6 @@ CaptionTurnOutcome executeCaptionChunk(
                                     std::strncmp("[same]", toLowerAscii(trTrim).c_str(), trTrim.size()) == 0;
             if (isSameLanguageCaptionSentinel(pt.translation) || samePrefix) {
                 pt.translation.clear();
-            } else if (displayMode != CaptionDisplayMode::OriginalOnly && !pt.original.empty() && !pt.translation.empty()) {
-                if (isUntranslatedCaptionEcho(pt.original, pt.translation, cfg.targetLanguage) ||
-                    (captionTextAlreadyPureTargetLang(pt.original, cfg.targetLanguage) &&
-                     normalizeCaptionCompareKey(pt.original) == normalizeCaptionCompareKey(pt.translation))) {
-                    pt.translation.clear();
-                }
             }
             cbs.onStreamingUpdate(reconcileWindowPartial(std::move(pt), false));
         });
@@ -803,15 +797,6 @@ CaptionTurnOutcome executeCaptionChunk(
         if (isSameLanguageCaptionSentinel(finalPt.translation)) {
             finalPt.translation.clear();
             finalPt.explicitSameLanguage = true;
-        } else if (displayMode != CaptionDisplayMode::OriginalOnly && !finalPt.original.empty() && !finalPt.translation.empty()) {
-            if (isUntranslatedCaptionEcho(finalPt.original, finalPt.translation, cfg.targetLanguage)) {
-                finalPt.translation.clear();
-                finalPt.explicitSameLanguage = false;
-            } else if (captionTextAlreadyPureTargetLang(finalPt.original, cfg.targetLanguage) &&
-                       normalizeCaptionCompareKey(finalPt.original) == normalizeCaptionCompareKey(finalPt.translation)) {
-                finalPt.translation.clear();
-                finalPt.explicitSameLanguage = true;
-            }
         }
         if (!finalPt.explicitlyEmpty && !finalPt.original.empty()) {
             const std::string checkOrig = reconcileWindowPartial(finalPt, true).original;

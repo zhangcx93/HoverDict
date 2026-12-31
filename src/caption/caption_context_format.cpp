@@ -1,7 +1,7 @@
 #include "caption/caption_context.h"
 #include "ai/ai_chat_transport.h"
 #include "caption/caption_stream_align.h"
-#include "common/json_lite.h"
+#include "common/toon.h"
 #include "common/utf8.h"
 
 #include <algorithm>
@@ -589,49 +589,47 @@ float computeFrameLumaMad(const CaptionFrameLumaSig& a, const CaptionFrameLumaSi
 
 bool parseCaptionContextReply(const std::string& rawReply, CaptionSessionContext& outCtx) {
     outCtx = CaptionSessionContext{};
-    std::string cleaned = ai_detail::stripThinkBlocks(rawReply);
-    if (size_t openThink = cleaned.find("<think>"); openThink != std::string::npos) cleaned.erase(openThink);
-    cleaned = trimAscii(cleaned);
-    if (cleaned.empty()) return false;
+    ToonDoc doc;
+    if (!ToonDoc::parseLlm(rawReply, doc) || !doc.root().isObj()) return false;
+    const ToonVal root = doc.root();
 
-    std::string rawTopic, rawGlossary, rawAsr;
-    // Support compact JSON (`{"topic","glossary","asr"}`) emitted by Helium Vision calls
-    if (cleaned.front() == '{') {
-        JsonValue obj;
-        if (ai_detail::parseLlmJsonObject(cleaned, obj) && obj.isObject()) {
-            rawTopic = obj.has("topic") ? obj.get("topic").asString() : obj.get("t").asString();
-            rawGlossary = obj.has("glossary") ? obj.get("glossary").asString() : obj.get("g").asString();
-            rawAsr = obj.has("asr") ? obj.get("asr").asString() : obj.get("a").asString();
-            outCtx.topic = sanitizeTopicLine(std::move(rawTopic), kMaxTopicBytes);
-            outCtx.glossary = packGlossaryEntries(parseGlossaryEntries(rawGlossary), kMaxGlossaryItems, kMaxGlossaryBytes);
-            outCtx.asrHints = packAsrHintItems(parseAsrHintItems(rawAsr), kMaxAsrHintItems, kMaxAsrHintBytes);
-            return !outCtx.topic.empty() || !outCtx.glossary.empty() || !outCtx.asrHints.empty();
+    std::string rawTopic = root.getStr("topic", "t");
+    if (rawTopic.empty()) rawTopic = root.getStr("TOPIC");
+
+    std::string rawGlossary;
+    const char* gKey = root.has("glossary") ? "glossary" : (root.has("g") ? "g" : (root.has("GLOSSARY") ? "GLOSSARY" : nullptr));
+    if (gKey) {
+        const ToonVal gVal = root.get(gKey);
+        if (gVal.isArr()) {
+            const auto pairs = root.getPairs(gKey);
+            if (!pairs.empty()) {
+                for (const auto& kv : pairs) {
+                    if (!rawGlossary.empty()) rawGlossary += "; ";
+                    rawGlossary += kv.first + "=" + kv.second;
+                }
+            } else {
+                for (const auto& item : root.getStringList(gKey, ';')) {
+                    if (!rawGlossary.empty()) rawGlossary += "; ";
+                    rawGlossary += item;
+                }
+            }
+        } else {
+            rawGlossary = gVal.asStr();
         }
     }
 
-    enum class Field { None, Topic, Glossary, Asr };
-    Field cur = Field::None;
-    for (size_t pos = 0; pos < cleaned.size(); ) {
-        size_t eol = cleaned.find('\n', pos);
-        if (eol == std::string::npos) eol = cleaned.size();
-        std::string line = trimAscii(cleaned.substr(pos, eol - pos));
-        pos = eol + 1;
-        if (line.empty()) continue;
-
-        while (!line.empty() && (line.front() == '-' || line.front() == '*' || line.front() == ' ')) {
-            line.erase(line.begin());
+    std::string rawAsr;
+    const char* aKey = root.has("asr") ? "asr" : (root.has("a") ? "a" : (root.has("ASR") ? "ASR" : nullptr));
+    if (aKey) {
+        const ToonVal aVal = root.get(aKey);
+        if (aVal.isArr()) {
+            for (const auto& item : root.getStringList(aKey, ',')) {
+                if (!rawAsr.empty()) rawAsr += ", ";
+                rawAsr += item;
+            }
+        } else {
+            rawAsr = aVal.asStr();
         }
-        std::string tagCheck;
-        tagCheck.reserve(line.size());
-        for (char c : line) if (c != '*' && c != '`') tagCheck.push_back(c);
-        tagCheck = trimAscii(tagCheck);
-
-        if (asciiStartsWithIgnoreCase(tagCheck, "TOPIC:"))         { cur = Field::Topic;    rawTopic = trimAscii(tagCheck.substr(6)); }
-        else if (asciiStartsWithIgnoreCase(tagCheck, "GLOSSARY:")) { cur = Field::Glossary; rawGlossary = trimAscii(tagCheck.substr(9)); }
-        else if (asciiStartsWithIgnoreCase(tagCheck, "ASR:"))      { cur = Field::Asr;      rawAsr = trimAscii(tagCheck.substr(4)); }
-        else if (cur == Field::Topic)    { if (!rawTopic.empty()) rawTopic.push_back(' '); rawTopic += tagCheck; }
-        else if (cur == Field::Glossary) { if (!rawGlossary.empty()) rawGlossary += "; "; rawGlossary += tagCheck; }
-        else if (cur == Field::Asr)      { if (!rawAsr.empty()) rawAsr += ", "; rawAsr += tagCheck; }
     }
 
     outCtx.topic = sanitizeTopicLine(std::move(rawTopic), kMaxTopicBytes);
@@ -764,46 +762,53 @@ void buildCaptionContextReasonerPrompts(const std::string& targetLang,
                                         bool hasScreenshot,
                                         std::string& outSystemPrompt,
                                         std::string& outUserText,
-                                        const std::string& windowContextLine,
-                                        bool jsonOutput) {
+                                        const std::string& windowContextLine) {
     const std::string dest = targetLang.empty() ? "Simplified Chinese" : targetLang;
     outSystemPrompt =
         "Maintain a compact live-caption context & glossary card for FUTURE ASR and translation into " + dest + ".\n"
-        "- Focus ONLY on the active media/video/game/lecture being heard (title, speaker/player/character names, slides, in-play roster/chat); ignore browser chrome, static UI menu/navigation buttons, social-feed/trending/recommended sidebars, ads, filenames, unspoken catalog/product codes (e.g. `ABC-123`), HoverDict, and unrelated foreground apps when <recent_speech> continues <prior_context>. Replace cleanly if the video/topic switched.\n"
-        "- Glossary: SPOKEN proper nouns, character/hero/player/speaker/brand names, shortened domain/esports/technical nicknames & callouts, and acronyms written in the EXACT language & script spoken aloud in the media (e.g. native Hangul/Kana/Hanzi/Cyrillic when non-English is spoken — never normalize non-English spoken terms to English official/wiki names unless spoken in English) mapped strictly as `spoken_term=natural_" + dest + "` (never emit `(ASR:...)` parentheticals, static UI buttons, everyday words, unspoken codes, or X=X).\n"
-        "- ASR: ONLY proper nouns, character/player/ability names, shortened nicknames, and domain callouts likely to be SPOKEN aloud in the media, written in their exact spoken language & script (never unspoken IDs, menu buttons, or sidebar UI labels).\n";
-    if (jsonOutput) {
-        outSystemPrompt +=
-            "Output ONLY compact JSON: {\"topic\":\"<1 concise line with language(s), subject, speaker>\",\"glossary\":\"<up to 16 semicolon-separated mappings or empty>\",\"asr\":\"<up to 32 comma-separated spoken terms or empty>\"}";
-    } else {
-        outSystemPrompt +=
-            "Output STRICTLY 3 plain-text lines (no Markdown):\n"
-            "TOPIC: <1 concise line with language(s), subject, speaker>\n"
-            "GLOSSARY: <up to 16 semicolon-separated mappings; or none>\n"
-            "ASR: <up to 32 comma-separated spoken terms; or none>";
-    }
+        "- Focus ONLY on the active media/video/game/lecture being heard (title, speaker/player/character names, slides, in-play roster/chat); ignore browser chrome, static UI menu/navigation buttons, social-feed/trending/recommended sidebars, ads, filenames, unspoken catalog/product codes (e.g. `ABC-123`), HoverDict, and unrelated foreground apps when `recent_speech` continues `prior_topic`. Replace cleanly if the video/topic switched.\n"
+        "- glossary: SPOKEN proper nouns, character/hero/player/speaker/brand names, shortened domain/esports/technical nicknames & callouts, and acronyms written in the EXACT language & script spoken aloud in the media (e.g. native Hangul/Kana/Hanzi/Cyrillic when non-English is spoken — never normalize non-English spoken terms to English official/wiki names unless spoken in English) mapped to natural " + dest + " (never emit `(ASR:...)` parentheticals, static UI buttons, everyday words, unspoken codes, or s==t; emit `glossary: []` if none).\n"
+        "- asr: comma-separated proper nouns, character/player/ability names, shortened nicknames, and domain callouts likely to be SPOKEN aloud in the media, written in their exact spoken language & script (never unspoken IDs, menu buttons, or sidebar UI labels; `null` if none).\n"
+        "Output ONLY raw TOON (no Markdown fences, no prose; write text unquoted on a single line):\n"
+        "topic: <1 concise line with language(s), subject, speaker>\n"
+        "glossary[|]{i|s|t}:\n"
+        "  1|<spoken_term>|<natural_" + dest + ">\n"
+        "asr: <up to 32 comma-separated spoken terms or null>";
 
-    outUserText.clear();
+    ToonWriter w;
     if (!windowContextLine.empty()) {
-        outUserText += "<window_context>\n" + neutralizeCaptionPromptTags(windowContextLine) + "\n</window_context>\n";
+        w.setStr("window", neutralizeCaptionPromptTags(windowContextLine));
     }
     if (!existingCtx.empty()) {
-        outUserText += "<prior_context>\n";
-        if (!existingCtx.topic.empty()) outUserText += "TOPIC: " + neutralizeCaptionPromptTags(existingCtx.topic) + "\n";
-        if (!existingCtx.glossary.empty()) outUserText += "GLOSSARY: " + neutralizeCaptionPromptTags(existingCtx.glossary) + "\n";
-        if (!existingCtx.asrHints.empty()) outUserText += "ASR: " + neutralizeCaptionPromptTags(existingCtx.asrHints) + "\n";
-        outUserText += "</prior_context>\n";
+        w.setStrIfNonEmpty("prior_topic", neutralizeCaptionPromptTags(existingCtx.topic));
+        w.setStrIfNonEmpty("prior_glossary", neutralizeCaptionPromptTags(existingCtx.glossary));
+        w.setStrIfNonEmpty("prior_asr", neutralizeCaptionPromptTags(existingCtx.asrHints));
     }
     if (!recentDialogueBlock.empty()) {
-        outUserText += "<recent_speech>\n" + neutralizeCaptionPromptTags(recentDialogueBlock) + "\n</recent_speech>\n";
+        const std::string cleanSpeech = neutralizeCaptionPromptTags(recentDialogueBlock);
+        if (cleanSpeech.find('\n') == std::string::npos) {
+            w.setStr("recent_speech", cleanSpeech);
+        } else {
+            std::vector<std::string> lines;
+            for (size_t pos = 0; pos <= cleanSpeech.size(); ) {
+                const size_t nl = cleanSpeech.find('\n', pos);
+                std::string ln = trimAscii((nl == std::string::npos)
+                    ? cleanSpeech.substr(pos) : cleanSpeech.substr(pos, nl - pos));
+                if (!ln.empty()) lines.push_back(std::move(ln));
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            w.setStrArray("recent_speech", lines);
+        }
     }
     if (hasScreenshot && recentDialogueBlock.empty()) {
-        outUserText += "Initialize topic, glossary, and ASR hints from the screenshot and <window_context>.";
+        w.setStr("task", "Initialize topic, glossary, and asr from the screenshot and window.");
     } else if (hasScreenshot) {
-        outUserText += "Update topic, glossary, and ASR hints from the screenshot and raw ASR speech.";
+        w.setStr("task", "Update topic, glossary, and asr from the screenshot and recent_speech.");
     } else {
-        outUserText += "Update topic, glossary, and ASR hints from <recent_speech>.";
+        w.setStr("task", "Update topic, glossary, and asr from recent_speech.");
     }
+    outUserText = w.encode(ToonDelimiter::Pipe);
 }
 
 } // namespace hoverdict

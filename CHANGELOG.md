@@ -3,6 +3,12 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.8.1 (2027-01-01)
+
+- Reactive zero-heuristic Live Caption architecture and flicker-free 60+ FPS translation rendering: replaced procedural content-heuristic caption reconcilers with an observable CaptionCenter domain model (CaptionPieceObj, Myers/LCS CaptionAsrTurn range-partition projection, MergeCheckpoint rollback, structured ASR language-tag fast path, and reactive LlmTranslationWatcher with zero-HTTP PromoteToFinal); enforced multi-job SSE prefix monotonicity, clean null focus translation slots, split-child cluster conservation, and bilingual mid-stream holds so live translations stream and refine smoothly without flash-deletions, re-typing animations, or vertical focus jumps
+- Unified TOON (Token-Oriented Object Notation) structured LLM wire protocol powered by CToon: migrated structured AI prompts and incremental SSE stream decoders across hover word/phrase lookup, bilingual sentence/paragraph word alignment, context reasoning, and Live Caption to compact TOON tables and mappings — significantly reducing prompt/output token overhead while replacing fragile hand-rolled JSON stream parsers with fault-tolerant CToon decoding
+- macOS Settings stability fix: fixed an Objective-C ARC selector return-type mismatch when constructing TTS voice selector rows in macOS Settings
+
 ## v1.8.0 (2026-12-31)
 
 - Official Alibaba Cloud Bailian (Qwen) auto-managed mode and isolated multi-provider Cloud profiles: added one-key Bailian (Official) setup across Settings and Onboarding on Windows and macOS — preconfiguring hover lookup, vision OCR verification, fast 4-token logprobs & /systemone sense disambiguation, two-stage Live Caption (Qwen Audio 3.1 ASR + Qwen4 35B or prefix-cached Qwen 3.8 Flash), direct 60-language simultaneous speech translation (Qwen 3.8 Live Translate), and Cloud Neural TTS; isolated API keys, translation tiers, and voice settings across Gemini, Bailian, OpenAI, and Custom API profiles; and added fast-fail handling on fatal auth/account errors without redundant capability-downgrade retries

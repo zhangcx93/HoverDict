@@ -1,9 +1,9 @@
 #include "test_harness.h"
 
+#include "caption/caption_center.h"
 #include "caption/caption_client.h"
 #include "caption/caption_fallback_pipeline.h"
-#include "caption/caption_reconciler.h"
-#include "caption/caption_stage2_adapter.h"
+#include "caption/caption_stage2_coordinator.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
 #include "caption/caption_translator.h"
@@ -465,122 +465,106 @@ void testRealtimeInterimStabilizerInvariants() {
 }
 
 void testCaptionDeltaParsersAndLanguageRouting() {
-    // 1) Consolidated CaptionLiveDelta (JSON + Helium tagged lines) full & partial parser tables
+    // 1) Official CToon (`ctoon.h`) piece window encoding, streaming SSE preview decode, & full TOON response decode
     {
-        struct LiveDeltaCase {
-            const char* raw;
-            const char* fallbackOrig;
-            const char* fallbackPrev;
-            bool isFinal;
-            bool expectOk;
-            bool mergePrev;
-            size_t completedCount;
-            const char* firstOrigSubstr;
-            const char* liveOp;
-            const char* liveText;
+        CaptionLlmWindowRequest win;
+        win.targetLanguage = "Simplified Chinese";
+        win.focusId = 10;
+        win.focusSourceRev = 3;
+        win.focusIsFinal = false;
+        win.mergeableId = 7;
+        win.mergeableSourceRev = 2;
+        win.pieces = {
+            { 6, true, "\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\x94\xE4\xB8\x8D\xE9\x94\x99\xE3\x80\x82", false, {} },
+            { 7, true, "Because the cache", true, "\xE5\x9B\xA0\xE4\xB8\xBA\xE7\xBC\x93\xE5\xAD\x98" },
+            { 10, false, "was cold: latency\tspiked", false, {} }
         };
-        const LiveDeltaCase deltaCases[] = {
-            { R"({"op":"a","t":" world"})", "Hello world", "", false, true, false, 0u, "", "append", " world" },
-            { R"({"op":"s"})", "\xE5\xA5\xBD\xE7\x9A\x84", "", true, true, false, 0u, "", "already_target_lang", "" },
-            { "{}", "um", "", false, true, false, 0u, "", "keep", "" },
-            { R"({"completed":[],"live_op":"keep","live_t":""})", "um", "", false, true, false, 0u, "", "keep", "" },
-            { R"({"c":["\u521d\u7a3f"]})", "Draft line", "", false, true, false, 0u, "", "replace", "\xE5\x88\x9D\xE7\xA8\xBF" },
-            { R"({"c":["\u5b8c\u6574\u8bd1\u6587\u3002"]})", "Complete line.", "", true, true, false, 1u, "Complete line.", "keep", "" },
-            { R"({"p":1,"c":["\u5408\u5e76\u8bd1\u6587\u3002"]})", "until Friday.", "We postponed", true, true, true, 1u, "We postponed until Friday.", "keep", "" },
-            { R"({"p":1,"op":"r","t":"\u5b9e\u65f6\u5408\u5e76"})", "an engineering diploma", "He received", false, true, true, 1u, "He received an engineering diploma", "keep", "" },
-            { R"({"p":1,"c":[["Insects.","\u6606\u866b\u3002"],["Did anyone help?","\u6709\u4eba\u5e2e\u5fd9\u5417\uff1f"]]})",
-              "Insects. Did anyone help?", "He spent years studying.", true, true, true, 2u, "He spent years studying Insects.", "keep", "" },
-            { R"({"c":[["Wait, did they ship it?","\u7b49\u7b49\uff1f"]],"op":"r","t":"\u5bf9\uff0c\u4e0a\u7ebf\u4e86"})",
-              "Wait, did they ship it? Yeah, live", "", false, true, false, 1u, "Wait, did they ship it?", "replace", "\xE5\xAF\xB9\xEF\xBC\x8C\xE4\xB8\x8A\xE7\xBA\xBF\xE4\xBA\x86" },
-            { "A: world today", "Hello world today", "", false, true, false, 0u, "", "append", " world today" },
-            { "A: \xEF\xBC\x8C\xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95", "test", "", false, true, false, 0u, "", "append", "\xEF\xBC\x8C\xE5\xAE\x9E\xE6\x97\xB6\xE5\xAD\x97\xE5\xB9\x95" },
-            { "T:\xE7\xA1\xAE\xE5\xAE\x9E\xE5\xA6\x82\xE6\xAD\xA4\xE3\x80\x82", "That's true.", "", true, true, false, 1u, "That's true.", "keep", "" },
-            { "O:Wait, did they ship it?\nT:\xE7\xAD\x89\xE7\xAD\x89\xEF\xBC\x9F\nR:\xE5\xAF\xB9", "Wait, did they ship it? Yeah", "", false, true, false, 1u, "Wait, did they ship it?", "replace", "\xE5\xAF\xB9" },
-            { "P\nO:Hubel and Wiesel in '62.\nT:FULL_ZH\nR:TAIL_ZH", "and Wiesel in '62. Next", "Inspired by in 62.", false, true, true, 1u, "Inspired by", "replace", "TAIL_ZH" },
-            { "P\nT: Merged first.\nO: \xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B\xE3\x80\x82\nT: Second starts.\n",
-              "\xE5\x89\x8D\xE5\x8D\x8A\xE5\x8F\xA5\xE3\x80\x82\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B\xE3\x80\x82",
-              "\xE4\xB8\x8A\xE4\xB8\x80\xE8\xA1\x8C", true, true, true, 2u, "\xE4\xB8\x8A\xE4\xB8\x80\xE8\xA1\x8C", "keep", "" },
-            { "```text\n- **O:** Hello there.\n- T\xEF\xBC\x9A\xE4\xBD\xA0\xE5\xA5\xBD\xE3\x80\x82\nR: S\n```",
-              "Hello there. \xE5\xA5\xBD\xE7\x9A\x84", "", false, true, false, 1u, "Hello there.", "already_target_lang", "" },
-            { "K", "um", "", false, true, false, 0u, "", "keep", "" },
-            { "S", "\xE5\xA5\xBD\xE7\x9A\x84", "", true, true, false, 0u, "", "already_target_lang", "" },
-            { "O: Truncated foreign sentence without T tag", "Truncated foreign sentence without T tag", "", true, false, false, 0u, "", "", "" },
-        };
-        for (const auto& dc : deltaCases) {
-            CaptionLiveDeltaParsed d;
-            EXPECT_EQ(parseCaptionLiveDeltaJson(dc.raw, d, dc.fallbackOrig, dc.fallbackPrev, dc.isFinal), dc.expectOk);
-            if (!dc.expectOk) continue;
-            EXPECT_EQ(d.mergePrev, dc.mergePrev);
-            EXPECT_EQ(d.completed.size(), dc.completedCount);
-            if (dc.completedCount > 0u && !d.completed.empty()) {
-                EXPECT_TRUE(d.completed[0].orig.find(dc.firstOrigSubstr) != std::string::npos);
-            }
-            EXPECT_EQ(d.liveOp, std::string(dc.liveOp));
-            EXPECT_EQ(d.liveText, std::string(dc.liveText));
-        }
-        // Unspaced CJK P + bare T: + O:/T: slice must NOT eat first char ("第") of line 1
-        CaptionLiveDeltaParsed cjkMix;
-        EXPECT_TRUE(parseCaptionLiveDeltaJson(
-            "P\nT: Merged.\nO: \xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82\nT: Second.\n",
-            cjkMix, "\xE5\x89\x8D\xE5\x8D\x8A\xE5\x8F\xA5\xE3\x80\x82\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82", "\xE4\xB8\x8A\xE8\xA1\x8C", true));
-        if (cjkMix.completed.size() == 2u) EXPECT_TRUE(cjkMix.completed[0].orig.find("\xE7\xAC\xAC") == std::string::npos);
+        const std::string toon = win.toToon();
+        EXPECT_TRUE(toon.find("to: Simplified Chinese") != std::string::npos);
+        EXPECT_TRUE(toon.find("focus: 10") != std::string::npos);
+        EXPECT_TRUE(toon.find("prev_id: 7") != std::string::npos);
+        EXPECT_TRUE(toon.find("pieces[3\t]{id\tst\ts\tt}:") != std::string::npos);
+        EXPECT_TRUE(toon.find("same") == std::string::npos); // Input table never injects hardcoded `same: false`
 
-        struct LivePartialCase { const char* raw; bool expectOk; const char* op; const char* txt; };
-        const LivePartialCase partialCases[] = {
-            { R"({"op":"a","t":"ARM\u5904\u7406)", true, "append", "ARM\xE5\xA4\x84\xE7\x90\x86" },
-            { R"({"merge_prev":false,"completed":[],"live_op":"append","live_t":"\u6d4b\u8bd5)", true, "append", "\xE6\xB5\x8B\xE8\xAF\x95" },
-            { "T:\xE7\xA1\xAE\xE5\xAE\x9E\xE5\xA6\x82", true, "replace", "\xE7\xA1\xAE\xE5\xAE\x9E\xE5\xA6\x82" },
-            { "T: Same to you", true, "replace", "Same to you" },
-            { R"({"p":1,"c":["\u5408\u5e76)", false, "", "" },
-            { R"({"merge_prev":true,"completed":[],"live_op":"append","live_t":"\u6d4b\u8bd5)", false, "", "" },
-            { R"({"completed":[{"o":"Hi.","t":"\u55e8\u3002"}],"live_op":"replace","live_t":"\u6211)", false, "", "" },
-            { R"({"completed":[],"live_op":"keep","live_t":""})", false, "", "" },
-            { "P\nT:\xE5\x90\x88\xE5\xB9\xB6", false, "", "" },
-            { "O:First.\nT:\xE7\xAC\xAC\xE4\xB8\x80", false, "", "" },
-            { "T: S", false, "", "" },
-            { "R: [SA", false, "", "" },
-        };
-        for (const auto& pc : partialCases) {
-            std::string op, txt;
-            EXPECT_EQ(tryExtractCaptionLiveDeltaPartial(pc.raw, op, txt), pc.expectOk);
-            if (pc.expectOk) {
-                EXPECT_EQ(op, std::string(pc.op));
-                EXPECT_EQ(txt, std::string(pc.txt));
-            }
+        const std::string sysPrompt = buildCaptionToonSystemPrompt("Simplified Chinese", "<scene>Topic: Systems</scene>");
+        EXPECT_TRUE(sysPrompt.find("pieces[N\t]{id\tst\ts\tt}") != std::string::npos);
+        EXPECT_TRUE(sysPrompt.find("splits[2]:") != std::string::npos);
+        EXPECT_TRUE(sysPrompt.find("<scene>Topic: Systems</scene>") != std::string::npos);
+
+        // Streaming partial TOON preview decoder
+        std::string preview;
+        EXPECT_TRUE(decodeCaptionToonStreamPreview(
+            "<think>plan</think>merge: false\ntranslate: true\nt: \xE4\xBB\x8A\xE5\xB9\xB4\xE6\x98\xAF\xE8\xAF\xBA\xE8\xB4\x9D\xE5\xB0\x94\xE5\xA5\x96", preview));
+        EXPECT_EQ(preview, std::string("\xE4\xBB\x8A\xE5\xB9\xB4\xE6\x98\xAF\xE8\xAF\xBA\xE8\xB4\x9D\xE5\xB0\x94\xE5\xA5\x96"));
+        EXPECT_TRUE(decodeCaptionToonStreamPreview(
+            "```toon\nmerge: false\ntranslate: true\nt: Streamed inside fence", preview));
+        EXPECT_EQ(preview, std::string("Streamed inside fence"));
+        EXPECT_FALSE(decodeCaptionToonStreamPreview("merge: true\ntranslate: true\nt: Merged draft", preview));
+        EXPECT_FALSE(decodeCaptionToonStreamPreview("merge: false\ntranslate: false\nt: null", preview));
+        EXPECT_FALSE(decodeCaptionToonStreamPreview("merge: false\nsplits[2]:\n  - s: A.\n    translate: true\n    t: B", preview));
+
+        // Full TOON response parser across single foreign, same-lang, merge+glue, splits[2]: list, & tabular splits
+        CaptionLlmEffect eff;
+        eff.kind = CaptionLlmEffectKind::Submit;
+        eff.epoch = 2;
+        eff.jobId = 15;
+        eff.pieceId = 10;
+        eff.basedOnSourceRev = 3;
+        eff.isFinal = true;
+        eff.window = win;
+
+        CaptionLlmProposalCompleted pSingle, pSame, pMerge, pSplits, pTabSplits, pHallucMerge;
+        EXPECT_TRUE(parseCaptionToonWindowResponse(
+            "merge: false\ntranslate: true\nt: \xE5\xBB\xB6\xE8\xBF\x9F\xE9\xA3\x99\xE5\x8D\x87\xE3\x80\x82",
+            eff, false, false, "qwen4-35b-a3b", 1200, pSingle));
+        EXPECT_TRUE(pSingle.ok && pSingle.isFinalJob && !pSingle.mergePrev && !pSingle.sameLanguage);
+        EXPECT_EQ(pSingle.translation, std::string("\xE5\xBB\xB6\xE8\xBF\x9F\xE9\xA3\x99\xE5\x8D\x87\xE3\x80\x82"));
+
+        EXPECT_TRUE(parseCaptionToonWindowResponse(
+            "merge: false\ntranslate: false\nt: null",
+            eff, false, false, "gemini-helium", 1210, pSame));
+        EXPECT_TRUE(pSame.ok && pSame.sameLanguage && pSame.translation.empty());
+
+        EXPECT_TRUE(parseCaptionToonWindowResponse(
+            "merge: true\nglue: true\ntranslate: true\nt: \xE5\x9B\xA0\xE4\xB8\xBA\xE7\xBC\x93\xE5\xAD\x98\xE6\x98\xAF\xE5\x86\xB7\xE7\x9A\x84\xE3\x80\x82",
+            eff, false, false, "qwen4-35b-a3b", 1220, pMerge));
+        EXPECT_TRUE(pMerge.mergePrev && pMerge.prevPieceId == 7ULL && pMerge.mergeSep.empty());
+
+        EXPECT_TRUE(parseCaptionToonWindowResponse(
+            "merge: false\n"
+            "splits[2]:\n"
+            "  - s: Oh my god.\n"
+            "    translate: true\n"
+            "    t: \xE5\xA4\xA9\xE5\x93\xAA\xE3\x80\x82\n"
+            "  - s: \xE6\x88\x91\xE4\xB8\x8A\xE4\xB8\xAA\xE6\x9C\x88\xE5\x9C\xA8\xE7\xBA\xBD\xE7\xBA\xA6\xE3\x80\x82\n"
+            "    translate: false\n"
+            "    t: null",
+            eff, false, true, "qwen4-35b-a3b", 1230, pSplits));
+        EXPECT_TRUE(!pSplits.isFinalJob && pSplits.segments.size() == 1u && pSplits.tailSameLanguage && pSplits.tailTranslation.empty());
+        if (!pSplits.segments.empty()) {
+            EXPECT_EQ(pSplits.segments[0].source, std::string("Oh my god."));
+            EXPECT_EQ(pSplits.segments[0].translation, std::string("\xE5\xA4\xA9\xE5\x93\xAA\xE3\x80\x82"));
         }
+
+        EXPECT_TRUE(parseCaptionToonWindowResponse(
+            "merge: false\n"
+            "splits[2\t]{s\ttranslate\tt}:\n"
+            "  First sentence.\ttrue\t\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82\n"
+            "  Second sentence.\ttrue\t\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82",
+            eff, true, true, "gemini-helium", 1240, pTabSplits));
+        EXPECT_TRUE(pTabSplits.segments.size() == 1u && pTabSplits.tailTranslation == "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82");
+
+        // Hallucinated `merge: true, translate: false` when `prev_id == 0` preserves `mergePrev = true, prevPieceId = 0`
+        CaptionLlmEffect noPrevEff = eff;
+        noPrevEff.window.mergeableId = 0;
+        noPrevEff.window.mergeableSourceRev = 0;
+        EXPECT_TRUE(parseCaptionToonWindowResponse(
+            "merge: true\ntranslate: false\nt: null",
+            noPrevEff, true, true, "qwen4-35b-a3b", 1250, pHallucMerge));
+        EXPECT_TRUE(pHallucMerge.mergePrev && pHallucMerge.prevPieceId == 0ULL);
     }
 
-    // 2) CaptionLocalLines JSON full & partial parser tables
-    {
-        CaptionLocalLinesParsed lpSame, lpMerge, lpMix;
-        EXPECT_TRUE(parseCaptionLocalLinesJson(R"({"same_lang":true,"lines":[]})", lpSame));
-        EXPECT_TRUE(lpSame.sameLang && lpSame.lines.empty());
-
-        EXPECT_TRUE(parseCaptionLocalLinesJson(
-            R"({"same_lang":false,"merge_prev":true,"lines":[{"o":"He spent years studying insects.","t":"ZH_1"}]})", lpMerge));
-        EXPECT_TRUE(!lpMerge.sameLang && lpMerge.mergePrev && lpMerge.lines.size() == 1u);
-
-        EXPECT_TRUE(parseCaptionLocalLinesJson(
-            R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"\u597d\u7684\uff0c\u6211\u4eec\u5f00\u59cb\u3002","t":"[SAME]"},{"o":"Let's check latency.","t":"\u6211\u4eec\u770b\u770b\u5ef6\u8fdf\u3002"}]})",
-            lpMix));
-        EXPECT_TRUE(!lpMix.sameLang && lpMix.lines.size() == 2u);
-        if (lpMix.lines.size() == 2u) {
-            EXPECT_TRUE(lpMix.lines[0].trans.empty());
-            EXPECT_EQ(lpMix.lines[1].orig, std::string("Let's check latency."));
-        }
-
-        std::string pT;
-        EXPECT_TRUE(tryExtractCaptionLocalLinesPartial(
-            R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"Hello world","t":"\u4f60\u597d)", "Hello world", pT));
-        EXPECT_EQ(pT, std::string("\xE4\xBD\xA0\xE5\xA5\xBD"));
-        EXPECT_FALSE(tryExtractCaptionLocalLinesPartial(
-            R"({"same_lang":false,"merge_prev":true,"lines":[{"o":"He studied insects.","t":"\u4ed6)", "Insects.", pT));
-        EXPECT_FALSE(tryExtractCaptionLocalLinesPartial(
-            R"({"same_lang":false,"lines":[{"o":"First thought.","t":"\u7b2c\u4e00)", "First thought. Second thought right after.", pT));
-        EXPECT_FALSE(tryExtractCaptionLocalLinesPartial(R"({"same_lang":true,"lines":[]})", "Hi", pT));
-    }
-
-    // 3) Language mappers, vocab significance, script purity, echo/sentinel detection, & Official Gemini options
+    // 2) Stage-1 language mappers, vocab significance, sentinel detection, & Official Gemini options
     {
         EXPECT_EQ(mapTargetLanguageToBcp47("Simplified Chinese"), std::string("zh-Hans"));
         EXPECT_EQ(mapTargetLanguageToBcp47("Traditional Chinese"), std::string("zh-Hant"));
@@ -607,32 +591,6 @@ void testCaptionDeltaParsersAndLanguageRouting() {
             "Day of the Dead, Tren Maya, panteon, ofrenda, difunto, velar, Arturo"));
         EXPECT_TRUE(isSignificantRealtimeVocabUpdate("A, B, C, D, E", "A, B, X, Y, Z, W"));
 
-        const std::string thai = "\xE0\xB8\xAA\xE0\xB8\xA7\xE0\xB8\xB1\xE0\xB8\xAA\xE0\xB8\x94\xE0\xB8\xB5\xE0\xB8\x84\xE0\xB8\xA3\xE0\xB8\xB1\xE0\xB8\x9A \xE0\xB8\xA7\xE0\xB8\xB1\xE0\xB8\x99\xE0\xB8\x99\xE0\xB8\xB5\xE0\xB9\x89";
-        const std::string hindi = "\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87 \xE0\xA4\xA6\xE0\xA5\x8B\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x8B\xE0\xA4\x82";
-        const std::string hebrew = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D \xD7\x97\xD7\x91\xD7\xA8\xD7\x99\xD7\x9D";
-        EXPECT_TRUE(captionTextAlreadyPureTargetLang("\xE8\xBF\x99\xE9\x87\x8C\xE5\x8C\x85\xE6\x8B\xAC""IPv4\xE5\x92\x8C""IPv6\xE3\x80\x82", "Simplified Chinese"));
-        EXPECT_TRUE(captionTextAlreadyPureTargetLang("\xE5\x9C\xA8""Win32\xE5\x92\x8C""macOS\xE4\xB8\x8A\xE6\xB5\x8B\xE8\xAF\x95""DDR5\xE5\x86\x85\xE5\xAD\x98\xE3\x80\x82", "Simplified Chinese"));
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("\xE8\xBF\x99\xE9\x87\x8C\xE7\x9A\x84 network protocol \xE5\xBE\x88\xE5\xA5\xBD\xE3\x80\x82", "Simplified Chinese"));
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("Hola amigos, \xE4\xBB\x8A\xE5\xA4\xA9 el proyecto.", "Simplified Chinese"));
-        for (const std::string& s : { thai, hindi, hebrew }) {
-            EXPECT_FALSE(captionTextAlreadyPureTargetLang(s, "Simplified Chinese"));
-            EXPECT_FALSE(captionTextAlreadyPureTargetLang(s, "English"));
-            EXPECT_TRUE(isUntranslatedCaptionEcho(s, s, "Simplified Chinese"));
-        }
-
-        EXPECT_TRUE(captionVerifiedApiSameLanguage("zh", "Simplified Chinese", "\xE4\xBB\x8A\xE5\xA4\xA9\xE7\x94\xA8 AI \xE5\x92\x8C GPU \xE5\x8A\xA0\xE9\x80\x9F\xE3\x80\x82"));
-        EXPECT_FALSE(captionVerifiedApiSameLanguage("zh", "Simplified Chinese", "\xE8\xBF\x99\xE4\xB8\xAA feature in Python is awesome"));
-        EXPECT_FALSE(captionVerifiedApiSameLanguage("en", "English", "Okay \xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE8\xAE\xB2 transformers"));
-
-        EXPECT_TRUE(isUntranslatedCaptionEcho(
-            "\xED\x95\x98 \xEC\xA0\x9C\xEA\xB0\x80 \xEB\x98\x90 \xEC\x95\x88 \xEC\xBC\x9C\xEB\x8B\xA4",
-            "\xEC\x95\x84 \xEC\xA0\x9C\xEA\xB0\x80 \xEB\x98\x90 \xEC\xBC\x9C\xEB\x8B\xA4", "Simplified Chinese"));
-        // Even 1-2 leaked Hangul/Kana characters embedded inside Chinese must be flagged as untranslated echo
-        EXPECT_TRUE(isUntranslatedCaptionEcho("완강 구덩이 들어왔어", "我进完강坑了", "Simplified Chinese"));
-        EXPECT_TRUE(isUntranslatedCaptionEcho("こんにちは世界", "你好にち世界", "Simplified Chinese"));
-        EXPECT_TRUE(isUntranslatedCaptionEcho("Hello world", "Hello world", "Simplified Chinese"));
-        EXPECT_FALSE(isUntranslatedCaptionEcho("0.907", "0.907", "Simplified Chinese"));
-        EXPECT_FALSE(isUntranslatedCaptionEcho("\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94.", "\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA5\xBD\xE3\x80\x82", "Simplified Chinese"));
         EXPECT_TRUE(isSameLanguageCaptionSentinel("[SAME]"));
         EXPECT_FALSE(isSameLanguageCaptionSentinel("\xE4\xBD\xA0\xE5\xA5\xBD"));
 
@@ -670,48 +628,8 @@ void testCaptionDeltaParsersAndLanguageRouting() {
 }
 
 void testCaptionStage2AdapterAndPostParseParity() {
-    // 1) Multi-sentence history expansion, foreign Hangul same_lang rejection, & ExternalLocal target flags
+    // 1) Stage-2 target capabilities (Cloud / Ollama / LAN local / Dedicated-MT)
     {
-        {
-            CaptionStage2RequestInput blReqIn;
-            blReqIn.destLang = "Simplified Chinese";
-            blReqIn.activeModel = "qwen3.8-flash";
-            blReqIn.originalText = "너네 2층 없어?";
-            blReqIn.priorDialoguePairs = {
-                { "연막길 다 쳐봐. 내가 칠게.", "把烟雾弹通道全打一遍。我来封。" }
-            };
-            ai_detail::ChatCallRequest blChatReq;
-            bool sentDraft = false;
-            buildCaptionStage2AdapterRequest(
-                CaptionStage2AdapterKind::LocalStructuredLines, blReqIn, false, false, blChatReq, sentDraft);
-            EXPECT_EQ(blChatReq.historyTurns.size(), static_cast<size_t>(1));
-            if (!blChatReq.historyTurns.empty()) {
-                JsonValue histAsst;
-                EXPECT_TRUE(JsonValue::parse(blChatReq.historyTurns[0].second, histAsst));
-                EXPECT_EQ(histAsst.get("lines").asArray().size(), static_cast<size_t>(2));
-            }
-            CaptionStage2WireParsed spSameWire;
-            parseCaptionStage2WireOutput(
-                CaptionStage2AdapterKind::LocalStructuredLines,
-                R"({"same_lang":true,"merge_prev":false,"lines":[]})",
-                blReqIn, true, spSameWire);
-            const CaptionStage2Decision spSameDec = resolveCaptionStage2Decision(
-                spSameWire, blReqIn, false, false, true, false, true, false);
-            EXPECT_EQ(spSameDec.action, CaptionStage2Decision::Action::RetryStrictTargetLanguage);
-        }
-
-        CaptionLiveDeltaParsed inlineTagParsed;
-        EXPECT_TRUE(parseCaptionLiveDeltaJson(
-            "O:나이스! 왼쪽 이층에 두 명 있어! T:漂亮！左边二楼有两个人\nR:泰宗，扔烟雾弹直接冲",
-            inlineTagParsed, "나이스! 왼쪽 이층에 두 명 있어! 태종아 연막 깔고 바로 푸시해", "", false));
-        EXPECT_EQ(inlineTagParsed.completed.size(), static_cast<size_t>(1));
-        if (!inlineTagParsed.completed.empty()) {
-            EXPECT_EQ(inlineTagParsed.completed[0].orig, std::string("나이스! 왼쪽 이층에 두 명 있어!"));
-            EXPECT_EQ(inlineTagParsed.completed[0].trans, std::string("漂亮！左边二楼有两个人"));
-        }
-        EXPECT_EQ(inlineTagParsed.liveOp, std::string("replace"));
-        EXPECT_EQ(inlineTagParsed.liveText, std::string("泰宗，扔烟雾弹直接冲"));
-
         AppConfig extCfg;
         extCfg.ai.enabled = true;
         extCfg.ai.provider = "external_local";
@@ -721,126 +639,21 @@ void testCaptionStage2AdapterAndPostParseParity() {
         extRoute.translateEndpoint = "http://localhost:11434/api/chat";
         extRoute.translateModel = "qwen3.5:4b";
         const CaptionTranslateTarget ollamaTgt = buildCaptionTranslateTarget(extCfg, extRoute);
-        EXPECT_TRUE(ollamaTgt.isLocalServer && ollamaTgt.useLocalLinesSchema);
+        EXPECT_TRUE(ollamaTgt.isLocalServer && isStructuredCaptionTranslateTarget(ollamaTgt));
 
         extRoute.translateEndpoint = "http://192.168.1.50:8080/v1/chat/completions";
         extRoute.translateModel = "qwen3.5-4b";
         const CaptionTranslateTarget lanTgt = buildCaptionTranslateTarget(extCfg, extRoute);
-        EXPECT_TRUE(lanTgt.isLocalServer && lanTgt.useLocalLinesSchema);
+        EXPECT_TRUE(lanTgt.isLocalServer && isStructuredCaptionTranslateTarget(lanTgt));
 
         extRoute.translateIsDedicatedMt = true;
         extRoute.translateModel = "hy-mt3";
         const CaptionTranslateTarget mtTgt = buildCaptionTranslateTarget(extCfg, extRoute);
-        EXPECT_FALSE(mtTgt.useLocalLinesSchema);
+        EXPECT_FALSE(isStructuredCaptionTranslateTarget(mtTgt));
     }
 
-    // 2) LocalStructuredLines request builder: real multi-line history pairing (zero synthetic content or word-count gates)
+    // 2) SinglePassLocalOmni multi-pair O:/T: splitting & Bailian/Gemini route/session config contracts
     {
-        CaptionStage2RequestInput in;
-        in.destLang = "Simplified Chinese";
-        in.activeModel = "qwen3.5-4b";
-        in.originalText = "First clause grows naturally";
-        ai_detail::ChatCallRequest req;
-        bool sentDraft = false;
-        buildCaptionStage2AdapterRequest(CaptionStage2AdapterKind::LocalStructuredLines, in, true, false, req, sentDraft);
-        EXPECT_FALSE(sentDraft);
-        EXPECT_TRUE(req.historyTurns.empty());
-        EXPECT_EQ(req.userText, std::string("<speech>\nFirst clause grows naturally\n</speech>"));
-
-        in.priorDialoguePairs = {
-            { "First completed thought,", "\xE7\xAC\xAC\xE4\xB8\x80\xE4\xB8\xAA\xE5\xAE\x8C\xE6\x95\xB4\xE6\x83\xB3\xE6\xB3\x95\xEF\xBC\x8C" },
-            { "and second completed thought.", "\xE4\xBB\xA5\xE5\x8F\x8A\xE7\xAC\xAC\xE4\xBA\x8C\xE4\xB8\xAA\xE5\xAE\x8C\xE6\x95\xB4\xE6\x83\xB3\xE6\xB3\x95\xE3\x80\x82" }
-        };
-        buildCaptionStage2AdapterRequest(CaptionStage2AdapterKind::LocalStructuredLines, in, true, false, req, sentDraft);
-        EXPECT_EQ(req.historyTurns.size(), static_cast<size_t>(1));
-        JsonValue h0;
-        EXPECT_TRUE(JsonValue::parse(req.historyTurns[0].second, h0));
-        EXPECT_EQ(h0.get("lines").asArray().size(), static_cast<size_t>(2));
-    }
-
-    // 3) Unified post-parse parity across Gemini & Local (`merge_prev` auto-prepend, `<prev>` repeat strip, omitted tail, echo safety)
-    {
-        CaptionStage2RequestInput in;
-        in.destLang = "Simplified Chinese";
-        in.prevMergeSegId = 42;
-        in.prevMergeOriginal = "Because the cache";
-        in.originalText = "was cold, latency spiked, and users noticed.";
-
-        // Local `merge_prev: true` where `lines[0].o` omitted `<prev>` -> auto-prepends `<prev>` instead of failing!
-        CaptionStage2WireParsed wpLocMerge;
-        parseCaptionStage2WireOutput(
-            CaptionStage2AdapterKind::LocalStructuredLines,
-            R"({"same_lang":false,"merge_prev":true,"lines":[{"o":"was cold, latency spiked,","t":"\u56e0\u4e3a\u7f13\u5b58\u662f\u51b7\u7684\uff0c\u5ef6\u8fdf\u98d9\u5347\uff0c"},{"o":"and users noticed.","t":"\u7528\u6237\u4e5f\u6ce8\u610f\u5230\u4e86\u3002"}]})",
-            in, /*isFinalJob=*/true, wpLocMerge);
-        const auto decMerge = resolveCaptionStage2Decision(
-            wpLocMerge, in, false, false, true, false, false, false);
-        EXPECT_EQ(decMerge.action, CaptionStage2Decision::Action::EmitCommittedSplit);
-        EXPECT_TRUE(decMerge.didMergePrev);
-        EXPECT_EQ(decMerge.committedSplit.size(), static_cast<size_t>(2));
-        if (decMerge.committedSplit.size() == 2u) {
-            EXPECT_EQ(decMerge.committedSplit[0].orig, std::string("Because the cache was cold, latency spiked,"));
-        }
-
-        // Accidental `<prev>` repetition when `merge_prev == false` stripped identically on CloudJsonDelta & Local
-        in.prevMergeOriginal = "Earlier finished sentence.";
-        in.originalText = "Brand new thought starts here.";
-        CaptionStage2WireParsed wpGemDup;
-        parseCaptionStage2WireOutput(
-            CaptionStage2AdapterKind::CloudJsonDelta,
-            R"({"merge_prev":false,"completed":[{"o":"Earlier finished sentence.","t":"OLD"},{"o":"Brand new thought starts here.","t":"\u5168\u65b0\u60f3\u6cd5\u3002"}],"live_op":"keep","live_t":""})",
-            in, /*isFinalJob=*/true, wpGemDup);
-        const auto decGemDup = resolveCaptionStage2Decision(
-            wpGemDup, in, false, false, true, false, false, false);
-        EXPECT_EQ(decGemDup.committedSplit.size(), static_cast<size_t>(1));
-        if (!decGemDup.committedSplit.empty()) {
-            EXPECT_EQ(decGemDup.committedSplit[0].orig, std::string("Brand new thought starts here."));
-        }
-
-        // Local omitting unfinished trailing speech (`lines.size() == 1` + leftover tail) -> `EmitCommittedSplit`
-        CaptionStage2RequestInput tailIn;
-        tailIn.destLang = "Simplified Chinese";
-        tailIn.originalText = "People write millions of papers every year, and nobody can";
-        CaptionStage2WireParsed wpOmitTail;
-        parseCaptionStage2WireOutput(
-            CaptionStage2AdapterKind::LocalStructuredLines,
-            R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"People write millions of papers every year,","t":"\u4eba\u4eec\u6bcf\u5e74\u5199\u6570\u767e\u4e07\u7bc7\u8bba\u6587\uff0c"}]})",
-            tailIn, /*isFinalJob=*/false, wpOmitTail);
-        const auto decOmitTail = resolveCaptionStage2Decision(
-            wpOmitTail, tailIn, false, false, false, false, false, false);
-        EXPECT_EQ(decOmitTail.action, CaptionStage2Decision::Action::EmitCommittedSplit);
-        EXPECT_EQ(decOmitTail.committedSplit.size(), static_cast<size_t>(1));
-        EXPECT_TRUE(decOmitTail.finalTrans.empty());
-
-        // Live vs Final partition peeling on 3-clause Local output
-        tailIn.originalText = "People write millions of papers, and nobody reads them all, so we built tools";
-        const char* kThreeLinesJson =
-            R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"People write millions of papers,","t":"\u4eba\u4eec\u5199\u4e86\u6570\u767e\u4e07\u7bc7\u8bba\u6587\uff0c"},{"o":"and nobody reads them all,","t":"\u6ca1\u4eba\u80fd\u5168\u8bfb\u5b8c\uff0c"},{"o":"so we built tools","t":"\u6240\u4ee5\u6211\u4eec\u9020\u4e86\u5de5\u5177"}]})";
-        CaptionStage2WireParsed wpThree;
-        parseCaptionStage2WireOutput(CaptionStage2AdapterKind::LocalStructuredLines, kThreeLinesJson, tailIn, false, wpThree);
-        const auto decLive3 = resolveCaptionStage2Decision(
-            wpThree, tailIn, false, false, /*isFinalJob=*/false, false, false, false);
-        EXPECT_EQ(decLive3.action, CaptionStage2Decision::Action::EmitCommittedSplit);
-        EXPECT_EQ(decLive3.committedSplit.size(), static_cast<size_t>(2));
-        EXPECT_EQ(decLive3.finalTrans, std::string("\xE6\x89\x80\xE4\xBB\xA5\xE6\x88\x91\xE4\xBB\xAC\xE9\x80\xA0\xE4\xBA\x86\xE5\xB7\xA5\xE5\x85\xB7"));
-        const auto decFinal3 = resolveCaptionStage2Decision(
-            wpThree, tailIn, false, false, /*isFinalJob=*/true, false, false, false);
-        EXPECT_EQ(decFinal3.committedSplit.size(), static_cast<size_t>(3));
-        EXPECT_TRUE(decFinal3.finalTrans.empty());
-
-        // Multi-line verbatim foreign echo must suppress (`suppressedEcho=true`), NEVER emit empty-trans `sameLanguage` rows!
-        CaptionStage2WireParsed wpForeignEcho;
-        parseCaptionStage2WireOutput(
-            CaptionStage2AdapterKind::LocalStructuredLines,
-            R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"People write millions of papers,","t":"People write millions of papers,"},{"o":"and nobody reads them all.","t":"and nobody reads them all."}]})",
-            tailIn, /*isFinalJob=*/true, wpForeignEcho);
-        const auto decForeignEcho = resolveCaptionStage2Decision(
-            wpForeignEcho, tailIn, false, false, true, false, false, false);
-        EXPECT_TRUE(decForeignEcho.suppressedEcho && !decForeignEcho.isSameLang && decForeignEcho.committedSplit.empty());
-    }
-
-    // 4) SinglePassLocalOmni multi-pair O:/T: splitting & Bailian route/session config contracts
-    {
-        // Repeated O:/T: pairs in Omni output preserve all lines instead of overwriting line 1
         const ParsedCaptionTurn omniPairs = parseCaptionProtocolText(
             "O: First sentence is done.\nT: \xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82\n"
             "O: Second sentence follows.\nT: \xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE7\xB4\xA7\xE9\x9A\x8F\xE5\x85\xB6\xE5\x90\x8E\xE3\x80\x82",
@@ -883,34 +696,33 @@ void testCaptionStage2AdapterAndPostParseParity() {
         EXPECT_TRUE(rcfg1.initialPromptHint.find("Topic: Korean PUBG stream on Bilibili") != std::string::npos);
         EXPECT_TRUE(rcfg1.initialPromptHint.find("HoverDict") != std::string::npos);
         EXPECT_TRUE(rcfg1.initialPromptHint.find("\xED\x83\x9C\xEC\xA2\x85") != std::string::npos);
-        // Ungrounded visual warmup must NOT bias Bailian ASR
+
         CaptionSessionContext ungroundedCtx = ctx;
         ungroundedCtx.speechGrounded = false;
         EXPECT_FALSE(buildRealtimeRouteSessionConfig(blCapCfg, blRoute, CaptionDisplayMode::Bilingual, ungroundedCtx, rcfgUngrounded).empty());
         EXPECT_TRUE(rcfgUngrounded.initialPromptHint.empty());
-        // Gemini route must keep initialLanguageCodes empty even when OCR sourceLanguages has 3 entries
+
         AppConfig gemCapCfg = blCapCfg;
         applyOfficialCloudApiMode(gemCapCfg.ai, CloudApiMode::GeminiOfficial);
         gemCapCfg.ai.cloudApiKey = "AIza-test";
         const ResolvedCaptionRoute gemRoute = resolveCaptionRoute(gemCapCfg, dummyMgr);
         EXPECT_FALSE(buildRealtimeRouteSessionConfig(gemCapCfg, gemRoute, CaptionDisplayMode::Bilingual, ctx, rcfgGem).empty());
         EXPECT_TRUE(rcfgGem.initialLanguageCodes.empty());
-        // Comma-separated Hangul=Hangul identity pairs are rejected cleanly while valid terms survive
+
         JsonValue ltIdTest;
         EXPECT_TRUE(JsonValue::parse(
             buildBailianLiveTranslateSetupJson("qwen3.8-livetranslate-flash-realtime", "zh", false,
-                                               "Glossary: 재현=재현, Salute=Salute, 2층=二楼"), ltIdTest));
+                                               "Glossary: \xEC\x9E\xAC\xED\x98\x84=\xEC\x9E\xAC\xED\x98\x84, Salute=Salute, 2\xEC\xB8\xB5=\xE4\xBA\x8C\xE6\xA5\xBC"), ltIdTest));
         const auto& cleanPhrases = ltIdTest.get("session").get("translation").get("corpus").get("phrases");
-        EXPECT_FALSE(cleanPhrases.has("재현"));
+        EXPECT_FALSE(cleanPhrases.has("\xEC\x9E\xAC\xED\x98\x84"));
         EXPECT_EQ(cleanPhrases.get("Salute").asString(), std::string("Salute"));
-        EXPECT_EQ(cleanPhrases.get("2층").asString(), std::string("二楼"));
+        EXPECT_EQ(cleanPhrases.get("2\xEC\xB8\xB5").asString(), std::string("\xE4\xBA\x8C\xE6\xA5\xBC"));
 
         blCapCfg.captionUseLiveTranslate = true;
         EXPECT_FALSE(buildRealtimeRouteSessionConfig(blCapCfg, blRoute, CaptionDisplayMode::Bilingual, ctx, rcfg2).empty());
         EXPECT_EQ(rcfg2.kind, RealtimeStreamKind::BailianLiveTranslate);
         EXPECT_EQ(rcfg2.targetLanguageCode, std::string("zh"));
 
-        // Traditional Chinese disables BailianLiveTranslate so 2-stage qwen3-asr + qwen4-35b-a3b preserves Traditional script
         blCapCfg.targetLanguage = "Traditional Chinese";
         EXPECT_FALSE(buildRealtimeRouteSessionConfig(blCapCfg, blRoute, CaptionDisplayMode::Bilingual, ctx, rcfg3).empty());
         EXPECT_EQ(rcfg3.kind, RealtimeStreamKind::BailianRealtimeTranscribe);
@@ -918,5 +730,8 @@ void testCaptionStage2AdapterAndPostParseParity() {
         applyForcedRestCaptionFallback(blRoute);
         EXPECT_EQ(blRoute.kind, CaptionRouteKind::TwoStageOpenAiCloud);
         EXPECT_EQ(blRoute.providerBadge, std::string("Bailian ASR"));
+
+        const CaptionTranslateTarget blTgt = buildCaptionTranslateTarget(blCapCfg, blRoute);
+        EXPECT_TRUE(isStructuredCaptionTranslateTarget(blTgt));
     }
 }

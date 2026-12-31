@@ -1,6 +1,5 @@
 #include "caption/realtime_caption_session.h"
 #include "common/cancel_signal.h"
-#include "caption/caption_reconciler.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
 #include "common/log.h"
@@ -55,17 +54,28 @@ uint64_t RealtimeCaptionSession::nextProtocolFlushDeadlineMs(GeminiLiveWireMode 
             return 0ULL;
         }
         std::lock_guard<std::mutex> plk(parseMu_);
-        if (!liveTransInAccum_.empty() && !hearingSpeech_.load(std::memory_order_acquire) &&
-            liveTransLastUpdateMs_ > 0) {
+        if (hearingSpeech_.load(std::memory_order_acquire)) return 0ULL;
+        const uint64_t lastRx = lastServerRxMs_.load(std::memory_order_acquire);
+        uint64_t earliest = 0ULL;
+        auto consider = [&](uint64_t dl) {
+            if (dl > 0 && (earliest == 0ULL || dl < earliest)) earliest = dl;
+        };
+        if (!liveTransInAccum_.empty() && liveTransLastUpdateMs_ > 0) {
             const bool sameLang = !liveTransLastInLang_.empty() &&
                                   bcp47MatchesTargetLanguage(liveTransLastInLang_, cfg_.targetLanguageCode);
             const uint64_t idleLimitMs = (liveTransInputFinished_ && (!liveTransOutAccum_.empty() || sameLang))
                 ? 1200ULL : 2500ULL;
-            const uint64_t anchorMs = std::max(liveTransLastUpdateMs_,
-                                               lastServerRxMs_.load(std::memory_order_acquire));
-            return anchorMs + idleLimitMs;
+            consider(std::max(liveTransLastUpdateMs_, lastRx) + idleLimitMs);
         }
-        return 0ULL;
+        for (const auto& slot : bailianLtSlots_) {
+            if ((slot.inConfirmed.empty() && slot.inStash.empty()) || slot.lastUpdateMs == 0) continue;
+            const bool sameLang = !slot.detectedLang.empty() &&
+                                  bcp47MatchesTargetLanguage(slot.detectedLang, cfg_.targetLanguageCode);
+            const uint64_t idleLimitMs = (slot.inputFinished && (!slot.outAccum.empty() || sameLang))
+                ? 1200ULL : 2500ULL;
+            consider(std::max(slot.lastUpdateMs, lastRx) + idleLimitMs);
+        }
+        return earliest;
     }
     if (!isGeminiRealtimeKind(cfg_.kind)) {
         if (!hasOpenAiPendingFlush_.load(std::memory_order_acquire)) return 0ULL;
@@ -116,7 +126,10 @@ void RealtimeCaptionSession::resetPerConnectionParserState() {
     activeOpenAiItemRxMs_ = 0;
     liveTransInAccum_.clear(); liveTransOutAccum_.clear(); liveTransLastInLang_.clear();
     liveTransTurnId_ = liveTransLastUpdateMs_ = liveTransLastInMs_ = 0;
-    liveTransInputFinished_ = false;
+    liveTransInputFinished_ = liveTransOutputFinished_ = false;
+    bailianLtSlots_.clear();
+    retiredLtItemIds_.clear();
+    retiredLtRespIds_.clear();
 }
 
 void RealtimeCaptionSession::emitTurnUpdateLocked(const CaptionTurnUpdate& update) {

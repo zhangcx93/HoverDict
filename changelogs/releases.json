@@ -2,6 +2,77 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.8.1",
+      "date": "2027-01-01",
+      "highlights": {
+        "en": [
+          "Reactive zero-heuristic Live Caption architecture and flicker-free 60+ FPS translation rendering: replaced procedural content-heuristic caption reconcilers with an observable CaptionCenter domain model (CaptionPieceObj, Myers/LCS CaptionAsrTurn range-partition projection, MergeCheckpoint rollback, structured ASR language-tag fast path, and reactive LlmTranslationWatcher with zero-HTTP PromoteToFinal); enforced multi-job SSE prefix monotonicity, clean null focus translation slots, split-child cluster conservation, and bilingual mid-stream holds so live translations stream and refine smoothly without flash-deletions, re-typing animations, or vertical focus jumps",
+          "Unified TOON (Token-Oriented Object Notation) structured LLM wire protocol powered by CToon: migrated structured AI prompts and incremental SSE stream decoders across hover word/phrase lookup, bilingual sentence/paragraph word alignment, context reasoning, and Live Caption to compact TOON tables and mappings — significantly reducing prompt/output token overhead while replacing fragile hand-rolled JSON stream parsers with fault-tolerant CToon decoding",
+          "macOS Settings stability fix: fixed an Objective-C ARC selector return-type mismatch when constructing TTS voice selector rows in macOS Settings"
+        ],
+        "zh-Hans": [
+          "纯响应式零启发式实时字幕架构与无闪烁高帧率译文渲染：以可观测领域模型 CaptionCenter（CaptionPieceObj、基于 Myers/LCS 的 CaptionAsrTurn 区间切分投影、MergeCheckpoint O(1) 合并回滚、ASR 语言标签直通快路径，以及支持零额外请求 PromoteToFinal 的响应式 LlmTranslationWatcher）全面替代旧版基于内容启发式的字幕拼接器；新增跨任务 SSE 流式前缀单调性约束、纯净空焦点译文槽位、分句字簇守恒与双语流式防闪空保护，彻底消除实时译文更新时的闪删闪烁、整句重打字动画与垂直焦点跳动",
+          "基于 CToon 的全链路 TOON（面向 Token 的对象表示法）结构化大模型通信协议：将悬停查词、双语整句/段落逐词对齐、上下文推理与实时字幕的结构化提示词及增量 SSE 流式解码统一迁移至紧凑型 TOON 表格与键值格式，在显著降低输入/输出 Token 开销的同时，以高容错 CToon 解析器替代手写 JSON 流式解析代码",
+          "macOS 设置界面稳定性修复：修复 macOS 设置页构建 TTS 音色选择行时的 Objective-C ARC 方法返回类型不匹配问题"
+        ],
+        "zh-Hant": [
+          "純響應式零啟發式即時字幕架構與無閃爍高幀率譯文渲染：以可觀測領域模型 CaptionCenter（CaptionPieceObj、基於 Myers/LCS 的 CaptionAsrTurn 區間切分投影、MergeCheckpoint O(1) 合併回滾、ASR 語言標籤直通快路徑，以及支援零額外請求 PromoteToFinal 的響應式 LlmTranslationWatcher）全面取代舊版基於內容啟發式的字幕拼接器；新增跨任務 SSE 串流前綴單調性約束、純淨空焦點譯文槽位、分句字簇守恆與雙語串流防閃空保護，徹底消除即時譯文更新時的閃刪閃爍、整句重打字動畫與垂直焦點跳動",
+          "基於 CToon 的全鏈路 TOON（面向 Token 的物件表示法）結構化大型語言模型通訊協定：將懸停查詞、雙語整句／段落逐詞對齊、上下文推理與即時字幕的結構化提示詞及增量 SSE 串流解碼統一遷移至緊湊型 TOON 表格與鍵值格式，在顯著降低輸入／輸出 Token 開銷的同時，以高容錯 CToon 解析器取代手寫 JSON 串流解析程式碼",
+          "macOS 設定介面穩定性修復：修復 macOS 設定頁建構 TTS 音色選擇列時的 Objective-C ARC 方法回傳型別不匹配問題"
+        ],
+        "tr": [
+          "Sezgisiz reaktif Canlı Altyazı mimarisi ve titreşimsiz akıcı çeviri işleme: içerik sezgilerine dayalı eski altyazı uzlaştırıcıları gözlemlenebilir CaptionCenter alan modeliyle (CaptionPieceObj, Myers/LCS tabanlı CaptionAsrTurn aralık projeksiyonu, MergeCheckpoint geri alma, yapılandırılmış ASR dil etiketi hızlı yolu ve sıfır ek HTTP istekli PromoteToFinal destekli reaktif LlmTranslationWatcher) değiştirildi; çoklu görev SSE önek monotonluğu, temiz odak çeviri yuvaları, bölünen satırlarda görünür karakter korunumu ve iki dilli akış tutma koruması eklenerek canlı çevirilerdeki anlık silinme-yanıp sönme, baştan yazma animasyonları ve dikey odak sıçramaları giderildi",
+          "CToon tabanlı birleşik TOON (Token-Oriented Object Notation) yapılandırılmış LLM iletişim protokolü: üzerine gelerek kelime/ifade arama, iki dilli cümle/paragraf kelime hizalama, bağlam çıkarımı ve Canlı Altyazı genelindeki yapılandırılmış istemler ile artımlı SSE akış çözücüleri kompakt TOON tablolarına taşındı — istem ve çıktı token maliyetini önemli ölçüde azaltırken kırılgan el yapımı JSON akış ayrıştırıcılarının yerini hataya dayanıklı CToon çözümlemesi aldı",
+          "macOS Ayarlar kararlılık düzeltmesi: macOS Ayarlar penceresinde TTS ses seçici satırları oluşturulurken oluşan Objective-C ARC dönüş türü uyuşmazlığı düzeltildi"
+        ],
+        "ja": [
+          "ゼロヒューリスティックのリアクティブ・ライブ字幕アーキテクチャとちらつきのない滑らかな訳文描画：コンテンツ依存ヒューリスティックによる従来の字幕調整層を、観測可能な CaptionCenter ドメインモデル（CaptionPieceObj、Myers/LCS ベースの CaptionAsrTurn 区間分割投影、MergeCheckpoint ロールバック、ASR 言語タグ高速パス、追加 HTTP ゼロの PromoteToFinal を備えたリアクティブ LlmTranslationWatcher）へ刷新。複数ジョブ間の SSE プレフィックス単調性、フォーカス行の空訳スロット化、文分割時の表示クラスタ保存、二言語ストリーミング保持を導入し、更新時の訳文の一瞬消去・再タイピングアニメーション・縦方向の視点ジャンプを解消しました",
+          "CToon による統一 TOON（Token-Oriented Object Notation）構造化 LLM 通信プロトコル：ホバー辞書検索、二言語文・段落の単語アライメント、文脈推論、ライブ字幕の構造化プロンプトおよび逐次 SSE ストリームデコーダをコンパクトな TOON テーブル形式へ統合し、入出力トークン消費を大幅に削減するとともに、手書き JSON ストリームパーサを耐障害性の高い CToon デコーダへ置き換えました",
+          "macOS 設定画面の安定性修正：macOS 設定の TTS 音声選択行構築時における Objective-C ARC セレクタ戻り値型の不一致を修正しました"
+        ],
+        "ko": [
+          "제로 휴리스틱 리액티브 실시간 자막 아키텍처 및 깜빡임 없는 부드러운 번역 렌더링: 콘텐츠 휴리스틱에 의존하던 기존 자막 조정기를 관찰 가능한 CaptionCenter 도메인 모델(CaptionPieceObj, Myers/LCS 기반 CaptionAsrTurn 구간 분할 투영, MergeCheckpoint 롤백, 구조화된 ASR 언어 태그 고속 경로, 추가 HTTP 요청 없는 PromoteToFinal을 지원하는 리액티브 LlmTranslationWatcher)로 전면 교체하고, 다중 작업 SSE 접두사 단조성·빈 포커스 번역 슬롯·문장 분할 시 표시 클러스터 보존·이중 언어 스트리밍 유지 보호를 적용해 실시간 번역의 순간 삭제 깜빡임, 전체 재타이핑 애니메이션 및 세로 시선 점프를 해결했습니다",
+          "CToon 기반 통합 TOON(Token-Oriented Object Notation) 구조화 LLM 프로토콜: 호버 단어/구문 검색, 이중 언어 문장/문단 단어 정렬, 문맥 추론 및 실시간 자막의 구조화 프롬프트와 증분 SSE 스트림 디코더를 간결한 TOON 테이블·매핑 형식으로 일원화하여 입출력 토큰 오버헤드를 크게 줄이고 수동 JSON 스트림 파서를 내결함성 CToon 디코더로 대체했습니다",
+          "macOS 설정 안정성 수정: macOS 설정에서 TTS 음성 선택 행을 생성할 때 발생하던 Objective-C ARC 셀렉터 반환 타입 불일치를 수정했습니다"
+        ],
+        "es": [
+          "Arquitectura reactiva de Subtítulos en vivo sin heurísticas de contenido y renderizado fluido sin parpadeos: se reemplazaron los reconciliadores procedimentales basados en heurísticas por el modelo de dominio observable CaptionCenter (CaptionPieceObj, proyección de particiones Myers/LCS en CaptionAsrTurn, reversión MergeCheckpoint, vía rápida por etiqueta de idioma ASR y LlmTranslationWatcher reactivo con PromoteToFinal sin peticiones HTTP adicionales); se añadieron monotonía de prefijos SSE entre trabajos, ranuras de foco limpias, conservación de caracteres al dividir frases y retención bilingüe en curso para eliminar borrados fugaces, reanimaciones completas y saltos verticales de lectura",
+          "Protocolo estructurado TOON (Token-Oriented Object Notation) unificado mediante CToon: se migraron los prompts estructurados y decodificadores incrementales SSE en consulta al pasar el cursor, alineación bilingüe de palabras/párrafos, razonamiento de contexto y Subtítulos en vivo a tablas y mapas TOON compactos — reduciendo significativamente el consumo de tokens y sustituyendo los analizadores JSON manuales por decodificación CToon tolerante a fallos",
+          "Corrección de estabilidad en Ajustes de macOS: se corrigió una discrepancia de tipo de retorno bajo Objective-C ARC al construir las filas del selector de voz TTS en macOS"
+        ],
+        "fr": [
+          "Architecture réactive de Sous-titres en direct sans heuristiques de contenu et rendu fluide sans clignotement : remplacement des réconciliateurs procéduraux par le modèle de domaine observable CaptionCenter (CaptionPieceObj, projection de partitions Myers/LCS dans CaptionAsrTurn, retour arrière MergeCheckpoint, voie rapide par balise de langue ASR et LlmTranslationWatcher réactif avec PromoteToFinal sans requête HTTP supplémentaire) ; ajout de la monotonie des préfixes SSE inter-requêtes, d'emplacements de traduction focus propres, de la conservation des grappes affichées lors des découpages et du maintien bilingue en flux pour éliminer les effacements éclairs, les réanimations complètes et les sauts verticaux du regard",
+          "Protocole LLM structuré TOON (Token-Oriented Object Notation) unifié via CToon : migration des invites structurées et des décodeurs SSE incrémentaux pour la recherche au survol, l'alignement lexical bilingue de phrases/paragraphes, le raisonnement contextuel et les Sous-titres en direct vers des tables et mappages TOON compacts — réduisant fortement la consommation de tokens tout en remplaçant les analyseurs JSON manuels par un décodage CToon tolérant aux fautes",
+          "Correctif de stabilité des Réglages macOS : correction d'une incompatibilité de type de retour Objective-C ARC lors de la création des lignes de sélection de voix TTS sur macOS"
+        ],
+        "de": [
+          "Reaktive heuristikfreie Live-Untertitel-Architektur und flackerfreies flüssiges Übersetzungs-Rendering: prozedurale inhaltsheuristische Untertitel-Reconciler wurden durch das beobachtbare Domänenmodell CaptionCenter ersetzt (CaptionPieceObj, Myers/LCS-basierte CaptionAsrTurn-Bereichsprojektion, MergeCheckpoint-Rollback, strukturierter ASR-Sprachtag-Schnellpfad und reaktiver LlmTranslationWatcher mit HTTP-freiem PromoteToFinal); Job-übergreifende SSE-Präfix-Monotonie, saubere Fokus-Slots, Graphem-Erhalt bei Satzteilungen und zweisprachige Stream-Haltung verhindern kurzzeitiges Löschen/Aufblitzen, erneutes Eintippen ganzer Zeilen und vertikale Blicksprünge",
+          "Einheitliches strukturiertes TOON-(Token-Oriented Object Notation)-LLM-Protokoll auf Basis von CToon: strukturierte KI-Prompts und inkrementelle SSE-Stream-Decoder für Hover-Wortsuche, zweisprachige Satz-/Absatz-Wortausrichtung, Kontextanalyse und Live-Untertitel auf kompakte TOON-Tabellen umgestellt — senkt den Token-Overhead deutlich und ersetzt handgeschriebene JSON-Stream-Parser durch fehlertolerantes CToon-Decoding",
+          "Stabilitätskorrektur für macOS-Einstellungen: Rückgabetyp-Inkonsistenz unter Objective-C ARC beim Aufbau der TTS-Stimmenauswahlzeilen in den macOS-Einstellungen behoben"
+        ],
+        "ru": [
+          "Реактивная архитектура Живых субтитров без контентных эвристик и плавная отрисовка перевода без мерцания: процедурные эвристические согласователи заменены наблюдаемой доменной моделью CaptionCenter (CaptionPieceObj, проекция разбиений Myers/LCS в CaptionAsrTurn, откат MergeCheckpoint, быстрый путь по языковым тегам ASR и реактивный LlmTranslationWatcher с PromoteToFinal без лишних HTTP-запросов); добавлены межзапросная монотонность SSE-префиксов, чистый слот фокусной строки, сохранение видимых кластеров при разбиении предложений и удержание двуязычного потока — без мгновенных стираний, повторного набора строки и вертикальных скачков фокуса",
+          "Единый структурированный LLM-протокол TOON (Token-Oriented Object Notation) на базе CToon: структурированные промпты и потоковые SSE-декодеры в переводе по наведению, двуязычном пословном выравнивании предложений и абзацев, контекстном анализе и Живых субтитрах переведены на компактные таблицы TOON — это ощутимо снижает расход токенов и заменяет ручные потоковые JSON-парсеры отказоустойчивым декодером CToon",
+          "Исправление стабильности Настроек macOS: устранено несоответствие возвращаемого типа селектора под Objective-C ARC при создании строк выбора голоса TTS на macOS"
+        ],
+        "ar": [
+          "بنية ترجمة فورية تفاعلية خالية من الاستدلالات النصية وعرض سلس دون وميض: استبدال خوارزميات المطابقة الإجرائية بنموذج النطاق التفاعلي CaptionCenter (مع CaptionPieceObj، وإسقاط تقسيم النطاقات بـ Myers/LCS في CaptionAsrTurn، والتراجع الفوري MergeCheckpoint، والمسار السريع لوسوم لغة ASR، والمراقب التفاعلي LlmTranslationWatcher مع ترقية PromoteToFinal دون طلبات HTTP إضافية)؛ مع فرض رتابة بادئات البث SSE عبر المهام، وتفريغ خانة التركيز، وحفظ العناقيد المرئية عند تقسيم الجمل، وتثبيت السطر ثنائي اللغة لمنع الحذف الخاطف وإعادة كتابة السطر وقفزات التركيز العمودية",
+          "توحيد بروتوكول TOON (الترميز الكائني الموجّه للرموز) المهيكل لنماذج اللغة عبر CToon: ترحيل المطالبات المهيكلة ومفككات البث التدريجي SSE في البحث بالتمرير، ومحاذاة الكلمات ثنائية اللغة للجمل والفقرات، وتحليل السياق، والترجمة الفورية إلى جداول TOON المدمجة — مما يخفض استهلاك الرموز بشكل ملحوظ ويستبدل محللات JSON اليدوية بمفكك CToon المتسامح مع الأخطاء",
+          "إصلاح استقرار إعدادات macOS: معالجة تعارض نوع الإرجاع تحت Objective-C ARC عند إنشاء صفوف اختيار أصوات TTS في إعدادات macOS"
+        ],
+        "pt": [
+          "Arquitetura reativa de Legendas ao vivo sem heurísticas de conteúdo e renderização fluida sem cintilação: substituídos os reconciliadores procedurais baseados em heurísticas pelo modelo de domínio observável CaptionCenter (CaptionPieceObj, projeção de partições Myers/LCS em CaptionAsrTurn, reversão MergeCheckpoint, via rápida por tag de idioma ASR e LlmTranslationWatcher reativo com PromoteToFinal sem requisições HTTP extras); adicionados monotonia de prefixo SSE entre tarefas, slots de foco limpos, conservação de clusters visíveis ao dividir frases e retenção bilíngue em fluxo para eliminar apagamentos repentinos, reanimações completas e saltos verticais de leitura",
+          "Protocolo estruturado TOON (Token-Oriented Object Notation) unificado via CToon: migrados os prompts estruturados e decodificadores incrementais SSE na consulta ao passar o cursor, alinhamento bilíngue de palavras/parágrafos, raciocínio de contexto e Legendas ao vivo para tabelas e mapeamentos TOON compactos — reduzindo significativamente o custo de tokens e substituindo analisadores JSON manuais pela decodificação CToon tolerante a falhas",
+          "Correção de estabilidade nas Configurações do macOS: corrigida uma incompatibilidade de tipo de retorno sob Objective-C ARC ao montar as linhas do seletor de voz TTS no macOS"
+        ],
+        "it": [
+          "Architettura reattiva dei Sottotitoli live priva di euristiche sul contenuto e rendering fluido senza sfarfallii: sostituiti i riconciliatori procedurali basati su euristiche con il modello di dominio osservabile CaptionCenter (CaptionPieceObj, proiezione di partizioni Myers/LCS in CaptionAsrTurn, rollback MergeCheckpoint, corsia rapida tramite tag lingua ASR e LlmTranslationWatcher reattivo con PromoteToFinal a zero richieste HTTP extra); introdotti monotonia dei prefissi SSE tra job successivi, slot focus puliti, conservazione dei cluster visibili nelle divisioni di frase e mantenimento bilingue in streaming per eliminare cancellazioni lampo, rianimazioni dell'intera riga e salti verticali dello sguardo",
+          "Protocollo LLM strutturato TOON (Token-Oriented Object Notation) unificato tramite CToon: migrati i prompt strutturati e i decoder incrementali SSE per ricerca al passaggio del mouse, allineamento bilingue parola per parola di frasi e paragrafi, analisi del contesto e Sottotitoli live verso tabelle e mappe TOON compatte — riducendo sensibilmente il consumo di token e sostituendo i parser JSON manuali con la decodifica CToon tollerante agli errori",
+          "Correzione di stabilità delle Impostazioni macOS: risolto un disallineamento del tipo di ritorno sotto Objective-C ARC nella creazione delle righe del selettore voce TTS su macOS"
+        ]
+      }
+    },
+    {
       "version": "1.8.0",
       "date": "2026-12-31",
       "highlights": {

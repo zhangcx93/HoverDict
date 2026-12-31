@@ -2,8 +2,8 @@
 #include "ai/ai_internal.h"
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
-#include "common/json_lite.h"
 #include "common/log.h"
+#include "common/toon.h"
 #include "common/utf8.h"
 #include "ocr/sentence_extractor.h"
 
@@ -132,19 +132,17 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
         buildTextLookupPrompts(ep.isCloud, looksLikeSentence, targetLang, altLang, effectiveDest,
                                trimmed, initialDict, sysPrompt, userPrompt);
 
-        const AiJsonSchemaKind textSchema = looksLikeSentence
-            ? AiJsonSchemaKind::SentenceTranslate : AiJsonSchemaKind::WordExplain;
         ChatCallResponse textRes = executeChatCompletion({
             endpoint, model, apiKey, sysPrompt, userPrompt, nullptr,
-            ep.isCloud ? 4096 : 1536, cfg.ai.timeoutMs, cancelFlag, textSchema, nullptr
+            ep.isCloud ? 4096 : 1536, cfg.ai.timeoutMs, cancelFlag, AiJsonSchemaKind::Toon, nullptr
         });
         if (textRes.ok) {
             OcrHit synthetic;
             synthetic.word = looksLikeSentence ? "" : trimmed;
             synthetic.sentence = looksLikeSentence ? trimmed : "";
             const std::string fallbackTag = ep.sourceTag;
-            auto st = parseAiExplainJsonDetailed(textRes.assistantText, synthetic, res);
-            if (st == LlmJsonParseStatus::Ok || st == LlmJsonParseStatus::OkSalvaged) {
+            auto st = parseAiExplainToonDetailed(textRes.assistantText, synthetic, res);
+            if (st == LlmToonParseStatus::Ok || st == LlmToonParseStatus::OkSalvaged) {
                 if (looksLikeSentence) {
                     res.sentence.text = trimmed;
                     res.sentence.highlights.clear();
@@ -156,9 +154,13 @@ AiExplainResult AiClient::explainOrTranslateText(const AppConfig& cfg,
                 res.providerLabel = formatProviderLabel(ep.sourceTag + " \xC2\xB7 " + model, fallbackTag);
             } else {
                 std::string plain = trimAscii(stripThinkBlocks(textRes.assistantText));
-                if (textRes.truncated && !plain.empty() && plain.front() == '{') {
+                const bool looksStructuredPrefix = !plain.empty() &&
+                    (plain.front() == '{' || plain.rfind("word:", 0) == 0 || plain.rfind("translation:", 0) == 0);
+                if (looksStructuredPrefix) {
                     res.ok = false;
-                    res.errorMessage = "Model response truncated before JSON completed";
+                    res.errorMessage = textRes.truncated
+                        ? "Model response truncated before TOON completed"
+                        : "Could not parse model TOON output";
                 } else {
                     res.ok = true;
                     res.sentence.text = trimmed;
@@ -196,22 +198,23 @@ bool AiClient::alignSentencePair(const AppConfig& cfg,
     }
     if (endpoint.empty() || model.empty()) return false;
 
-    std::string userMsg = "S: " + sentence.text + "\nT: " + translation.text;
+    ToonWriter uw;
+    uw.setStr("s", sentence.text);
+    uw.setStr("t", translation.text);
+    const std::string userMsg = uw.encode(ToonDelimiter::Pipe);
     auto t0 = std::chrono::steady_clock::now();
     const int alignTimeout = std::min(std::max(cfg.ai.timeoutMs, 10000), 20000);
     ChatCallResponse alignRes = executeChatCompletion({
         endpoint, model, apiKey, getAlignSystemPrompt(), userMsg, nullptr, ep.isCloud ? 2048 : 1024,
-        alignTimeout, cancelFlag, AiJsonSchemaKind::WordAlign, nullptr
+        alignTimeout, cancelFlag, AiJsonSchemaKind::Toon, nullptr
     });
     if (!alignRes.ok || (cancelFlag && cancelFlag->load(std::memory_order_acquire))) return false;
 
-    JsonValue root;
-    if (!parseLlmJsonObject(alignRes.assistantText, root) || !root.isObject()) return false;
-    const JsonValue* arrVal = (root.has("a") && root.get("a").isArray()) ? &root.get("a")
-        : ((root.has("alignments") && root.get("alignments").isArray()) ? &root.get("alignments") : nullptr);
-    if (!arrVal) return false;
-
-    auto rawPairs = parseRawAlignmentPairs(*arrVal);
+    ToonDoc doc;
+    if (!ToonDoc::parseLlm(alignRes.assistantText, doc) || !doc.root().isObj()) return false;
+    const ToonVal root = doc.root();
+    if (!root.has("a") && !root.has("alignments")) return false;
+    auto rawPairs = root.getPairs("a", "alignments");
     // Focused Phase-2 LLM alignment runs on the finalized (S, T) pair across all languages uniformly.
     outAlignments = resolveWordAlignments(sentence, translation, rawPairs, /*preferPhase1Highlight=*/false);
     logInfo("AI alignment refined in " + std::to_string(static_cast<int>(elapsedMsSince(t0))) +

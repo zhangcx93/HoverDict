@@ -530,21 +530,18 @@ void CaptionContextAccumulator::workerLoop() {
         if (cancel->load(std::memory_order_acquire)) continue;
 
         const bool isHeliumCtx = !isLocal && ai_detail::isGeminiHeliumModel(model);
-        // On Gemini Helium Vision calls, `AiJsonSchemaKind::GenericJson` emits `responseMimeType: "application/json"`
-        // (without `responseSchema`), suppressing 140-500 hidden vision thinking tokens!
-        const bool useHeliumJson = isHeliumCtx && hasScreenshot;
         ai_detail::ChatCallRequest req;
         req.endpoint = ep; req.model = model; req.apiKey = apiKey;
         req.maxTokens = isLocal ? 260 : 640; req.timeoutMs = 12000;
         req.cancelFlag = cancel.get();
-        req.schema = useHeliumJson ? ai_detail::AiJsonSchemaKind::GenericJson : ai_detail::AiJsonSchemaKind::None;
+        req.schema = ai_detail::AiJsonSchemaKind::Toon;
         req.allowLocalTransientRetry = false;
         req.preferLowThinking = false;
         req.allowHedge = false;
         if (hasScreenshot) { req.jpegImage = &jpeg; req.imageDetail = (isLocal || isHeliumCtx) ? "low" : "medium"; }
         buildCaptionContextReasonerPrompts(cfg.targetLanguage, hardWipePrior ? CaptionSessionContext{} : prevCtx,
                                            recentDialogue, hasScreenshot, req.systemPrompt, req.userText,
-                                           windowContextLine, useHeliumJson);
+                                           windowContextLine);
 
         const uint64_t t0 = platform::monotonicMs();
         ai_detail::ChatCallResponse resp = ai_detail::executeChatCompletion(req);

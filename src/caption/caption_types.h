@@ -38,37 +38,41 @@ struct CaptionSegment {
     bool streaming = false;
     bool isContinuation = false;
     uint64_t updatedAtMs = 0;
-    bool sameLanguage = false; // True only when confirmed already in target language (no translation needed)
-    uint64_t createdAtMs = 0;  // Creation timestamp for measuring inter-turn pause gaps independent of turn duration
-    uint64_t transRevision = 0; // Monotonic translation revision (guards against out-of-order async callbacks)
-    uint64_t sourceUpdatedAtMs = 0; // Stage-1 ASR timestamp (never mutated by Stage-2 async translation callbacks)
-    bool sourceFinalized = false;   // True once Stage-1 ASR has sealed `original`
-    bool mergedFromPrev = false; // True once a subsequent pause-split turn has been folded into this row
-    bool splitTail = false;      // True when spawned as the live tail of an intra-turn semantic split
+    bool sameLanguage = false;     // Confirmed already in target language (no translation line needed)
+    uint64_t createdAtMs = 0;      // Speech onset timestamp
+    uint64_t transRevision = 0;    // Applied LLM job ID
+    uint64_t sourceUpdatedAtMs = 0;// Stage-1 ASR timestamp (never mutated by Stage-2 async callbacks)
+    bool sourceFinalized = false;  // True once Stage-1 ASR has sealed `original`
+    bool mergedFromPrev = false;   // True once a subsequent pause-split turn folded into this row
+    bool splitTail = false;        // True when spawned as a child of an intra-turn split
+    bool asrProvenSame = false;    // True when `sameLanguage` came directly from structured ASR metadata
+    uint64_t splitFromId = 0;      // Parent piece ID if spawned by split (0 otherwise)
+    std::vector<uint64_t> mergedFromIds; // Absorbed neighbor piece IDs folded into this piece
 
     bool empty() const { return original.empty() && translation.empty(); }
 };
 
-// Canonical turn-level update emitted by every distinct speech model adapter
-// (Local Qwen3-ASR, Gemini Live, OpenAI Realtime).
-// The adapter explicitly owns `turnId` and `isFinal`; `stablePrefix` marks any leading text
-// natively guaranteed immutable by the model (e.g. Qwen3-ASR assistant-prefilled prefix).
 struct CaptionCommittedLine {
     std::string orig;
     std::string trans;
 };
 
+// Canonical turn-level update emitted by Stage-1 speech adapters
+// (Local Qwen3-ASR/Whisper, Gemini Live, OpenAI Realtime, DashScope Fun-ASR / LiveTranslate).
 struct CaptionTurnUpdate {
     uint64_t turnId = 0;
     std::string stablePrefix = {};
     std::string fullText = {};
     bool isFinal = false;
     bool hasNativeTranslation = false;
-    std::string nativeTranslation = {}; // Populated directly by native simultaneous-translate adapters (e.g. gemini-4-live-translate)
-    bool atomicTurnRow = false;    // Keep 1 API turn = 1 subtitle row (never split speculative punctuation mid-turn)
-    std::string detectedLanguageCode = {}; // Native BCP-47 language code reported by ASR API (e.g. "zh", "en")
-    bool speakerPaused = false;    // Pure acoustic VAD breath/clause pause -> translate settled tail immediately without severing turn
-    bool retractOpenTurn = false;  // Authoritative empty/non-speech ASR final -> retract & discard speculative open turn
+    std::string nativeTranslation = {};
+    bool atomicTurnRow = false;
+    std::string detectedLanguageCode = {};
+    bool speakerPaused = false;
+    bool retractOpenTurn = false;
+    bool hasDualTrackFinality = false;
+    bool inputFinalized = false;
+    bool outputFinalized = false;
 };
 
 enum class CaptionErrorKind : uint8_t {
@@ -122,27 +126,26 @@ inline CaptionErrorKind classifyCaptionError(const std::string& rawError, bool i
 }
 
 struct CaptionViewSnapshot {
+    uint64_t epoch = 1;
+    uint64_t version = 0;
     bool active = false;
     bool paused = false;
     bool warmingUp = false;
-    bool hearingSpeech = false; // Instant (<30ms) speech-detected indicator
-    bool transcribing = false;  // Active ASR or translation indicator
+    bool hearingSpeech = false;
+    bool transcribing = false;
     AudioCaptureSource source = AudioCaptureSource::System;
     CaptionDisplayMode displayMode = CaptionDisplayMode::Bilingual;
     float meterLevel = 0.0f;
-    std::string statusText;     // Non-empty when warming up, paused, idle hint, or error
+    std::string statusText;
     bool isErrorStatus = false;
-    std::string errorMessage;   // Active error surfaced cleanly even when segments exist
+    std::string errorMessage;
     CaptionErrorKind errorKind = CaptionErrorKind::None;
-    bool errorIsTranslation = false; // True when Stage-2 translation failed while ASR may stay live
+    bool errorIsTranslation = false;
     std::string providerBadge;
     uint64_t lastSpeechMs = 0;
     std::vector<CaptionSegment> segments;
 };
 
-// Tracks Stage-1 (ASR/capture/route) and Stage-2 (translation) errors independently so healthy
-// ASR turns never clobber a translation 503 error, recovery clears it automatically, and
-// dismissing an error suppresses repeated alerts of the same kind until recovery/retry/config change.
 struct CaptionErrorState {
     std::string asrError;
     bool asrUnconfigured = false;

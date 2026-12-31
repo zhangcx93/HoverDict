@@ -1,6 +1,6 @@
 #include "caption/realtime_caption_session.h"
 #include "ai/ai_chat_transport.h"
-#include "caption/caption_reconciler.h"
+#include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
 #include "common/json_lite.h"
 #include "common/log.h"
@@ -387,7 +387,7 @@ void RealtimeCaptionSession::handleBailianLiveTranslateIncomingJson(
         noteServerRx(nowMs);
         return;
     }
-    if (type == "input_audio_buffer.speech_stopped" || type == "input_audio_buffer.committed") {
+    if (type == "input_audio_buffer.speech_stopped") {
         oaiServerInSpeech_.store(false, std::memory_order_release);
         noteServerRx(nowMs);
         return;
@@ -404,14 +404,18 @@ void RealtimeCaptionSession::handleBailianLiveTranslateIncomingJson(
         }
     }
 
-    const bool isInDelta = (type == "conversation.item.input_audio_transcription.delta");
-    const bool isInText  = (type == "conversation.item.input_audio_transcription.text");
-    const bool isInDone  = (type == "conversation.item.input_audio_transcription.completed");
+    const bool isCommitted = (type == "input_audio_buffer.committed");
+    const bool isRespCreated = (type == "response.created");
+    const bool isInDelta  = (type == "conversation.item.input_audio_transcription.delta");
+    const bool isInText   = (type == "conversation.item.input_audio_transcription.text");
+    const bool isInDone   = (type == "conversation.item.input_audio_transcription.completed");
     const bool isOutDelta = (type == "response.text.delta" || type == "response.audio_transcript.delta");
     const bool isOutDone  = (type == "response.text.done" || type == "response.audio_transcript.done");
     const bool isRespDone = (type == "response.done");
 
-    if (!isInDelta && !isInText && !isInDone && !isOutDelta && !isOutDone && !isRespDone) {
+    if (isCommitted) oaiServerInSpeech_.store(false, std::memory_order_release);
+    if (!isCommitted && !isRespCreated && !isInDelta && !isInText && !isInDone &&
+        !isOutDelta && !isOutDone && !isRespDone) {
         return;
     }
 
@@ -421,108 +425,216 @@ void RealtimeCaptionSession::handleBailianLiveTranslateIncomingJson(
     bool emit = false;
     {
         std::lock_guard<std::mutex> plk(parseMu_);
-        const std::string lang = root.get("language").asString();
-        if (!lang.empty()) liveTransLastInLang_ = lang;
+        auto pushRetired = [](std::deque<std::string>& q, const std::string& id) {
+            if (id.empty()) return;
+            if (std::find(q.begin(), q.end(), id) == q.end()) q.push_back(id);
+            while (q.size() > 24u) q.pop_front();
+        };
+        auto retireSlotIdx = [&](size_t idx) {
+            if (idx >= bailianLtSlots_.size()) return;
+            pushRetired(retiredLtItemIds_, bailianLtSlots_[idx].userItemId);
+            pushRetired(retiredLtRespIds_, bailianLtSlots_[idx].responseId);
+            bailianLtSlots_.erase(bailianLtSlots_.begin() + static_cast<std::ptrdiff_t>(idx));
+            hasLiveTransAccum_.store(!bailianLtSlots_.empty() || !liveTransInAccum_.empty(),
+                                     std::memory_order_release);
+        };
+        auto getOrCreateInputSlot = [&](const std::string& itemId) -> int {
+            if (!itemId.empty() &&
+                std::find(retiredLtItemIds_.begin(), retiredLtItemIds_.end(), itemId) != retiredLtItemIds_.end()) {
+                return -1;
+            }
+            if (!itemId.empty()) {
+                for (size_t i = 0; i < bailianLtSlots_.size(); ++i) {
+                    if (bailianLtSlots_[i].userItemId == itemId) return static_cast<int>(i);
+                }
+                for (size_t i = 0; i < bailianLtSlots_.size(); ++i) {
+                    if (bailianLtSlots_[i].userItemId.empty() && !bailianLtSlots_[i].inputFinished) {
+                        bailianLtSlots_[i].userItemId = itemId;
+                        return static_cast<int>(i);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < bailianLtSlots_.size(); ++i) {
+                    if (!bailianLtSlots_[i].inputFinished) return static_cast<int>(i);
+                }
+            }
+            while (bailianLtSlots_.size() >= 8u) retireSlotIdx(0);
+            LiveTransTurnSlot s;
+            s.turnId = ++nextTurnId_;
+            s.userItemId = itemId;
+            s.lastUpdateMs = nowMs;
+            bailianLtSlots_.push_back(std::move(s));
+            hasLiveTransAccum_.store(true, std::memory_order_release);
+            return static_cast<int>(bailianLtSlots_.size() - 1u);
+        };
+        auto getOrCreateOutputSlot = [&](const std::string& respId, bool allowCreate) -> int {
+            if (!respId.empty() &&
+                std::find(retiredLtRespIds_.begin(), retiredLtRespIds_.end(), respId) != retiredLtRespIds_.end()) {
+                return -1;
+            }
+            if (!respId.empty()) {
+                for (size_t i = 0; i < bailianLtSlots_.size(); ++i) {
+                    if (bailianLtSlots_[i].responseId == respId) return static_cast<int>(i);
+                }
+                for (size_t i = 0; i < bailianLtSlots_.size(); ++i) {
+                    if (bailianLtSlots_[i].responseId.empty() && !bailianLtSlots_[i].outputFinished) {
+                        bailianLtSlots_[i].responseId = respId;
+                        return static_cast<int>(i);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < bailianLtSlots_.size(); ++i) {
+                    if (!bailianLtSlots_[i].outputFinished) return static_cast<int>(i);
+                }
+            }
+            if (!allowCreate) return -1;
+            while (bailianLtSlots_.size() >= 8u) retireSlotIdx(0);
+            LiveTransTurnSlot s;
+            s.turnId = ++nextTurnId_;
+            s.responseId = respId;
+            s.lastUpdateMs = nowMs;
+            bailianLtSlots_.push_back(std::move(s));
+            hasLiveTransAccum_.store(true, std::memory_order_release);
+            return static_cast<int>(bailianLtSlots_.size() - 1u);
+        };
 
-        bool changed = false;
-        if (isInDelta) {
-            const std::string d = root.get("delta").asString();
-            if (!d.empty()) {
-                liveTransInAccum_ += d;
-                liveTransLastInMs_ = liveTransLastUpdateMs_ = nowMs;
-                hasLiveTransAccum_.store(true, std::memory_order_release);
-                changed = true;
+        auto extractRespId = [&]() -> std::string {
+            std::string rid = root.get("response_id").asString();
+            if (rid.empty() && root.get("response").isObject()) {
+                rid = root.get("response").get("id").asString();
             }
-        } else if (isInText) {
-            const std::string full = root.get("text").asString() + root.get("stash").asString();
-            if (!full.empty() && full != liveTransInAccum_) {
-                liveTransInAccum_ = full;
-                liveTransLastInMs_ = liveTransLastUpdateMs_ = nowMs;
-                hasLiveTransAccum_.store(true, std::memory_order_release);
-                changed = true;
-            }
-        } else if (isInDone) {
-            const std::string tr = root.get("transcript").asString();
-            if (!tr.empty()) {
-                liveTransInAccum_ = tr;
-                hasLiveTransAccum_.store(true, std::memory_order_release);
-                changed = true;
-            }
-            liveTransInputFinished_ = true;
-            liveTransLastUpdateMs_ = nowMs;
-        } else if (isOutDelta) {
-            const std::string d = root.get("delta").asString();
-            if (!d.empty()) {
-                liveTransOutAccum_ += d;
-                liveTransLastUpdateMs_ = nowMs;
-                changed = true;
-            }
-        } else if (isOutDone) {
-            const std::string t = root.get("text").asString().empty()
-                ? root.get("transcript").asString() : root.get("text").asString();
-            if (!t.empty()) {
-                liveTransOutAccum_ = t;
-                changed = true;
-            }
-            liveTransOutputFinished_ = true;
-            liveTransLastUpdateMs_ = nowMs;
-        } else if (isRespDone) {
-            liveTransOutputFinished_ = true;
+            return rid;
+        };
+
+        if (isCommitted) {
+            const std::string iid = root.get("item_id").asString();
+            if (!iid.empty()) getOrCreateInputSlot(iid);
+            return;
+        }
+        if (isRespCreated) {
+            const std::string rid = extractRespId();
+            if (!rid.empty()) getOrCreateOutputSlot(rid, /*allowCreate=*/true);
+            return;
         }
 
-        const bool readyToFinalize =
-            (liveTransOutputFinished_ && (liveTransInputFinished_ || isRespDone)) ||
-            (isInDone && liveTransInAccum_.empty() && liveTransTurnId_ != 0);
-
-        if (readyToFinalize) {
-            const std::string cleanIn = sanitizeCaptionTranscript(liveTransInAccum_, /*streamingPartial=*/false);
-            std::string cleanOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/false, /*isTranslation=*/true);
-            if (!cleanIn.empty() && !cleanOut.empty() &&
-                normalizeCaptionCompareKey(cleanIn) == normalizeCaptionCompareKey(cleanOut)) {
-                cleanOut.clear(); // Same-language input echoed verbatim -> suppress duplicate translation row
+        int slotIdx = -1;
+        bool changed = false;
+        if (isInDelta || isInText || isInDone) {
+            slotIdx = getOrCreateInputSlot(root.get("item_id").asString());
+            if (slotIdx < 0) return;
+            auto& slot = bailianLtSlots_[static_cast<size_t>(slotIdx)];
+            const std::string lang = root.get("language").asString();
+            if (!lang.empty()) slot.detectedLang = lang;
+            if (isInDelta) {
+                const std::string d = root.get("delta").asString();
+                if (!d.empty()) {
+                    slot.inConfirmed += d;
+                    slot.lastUpdateMs = nowMs;
+                    changed = true;
+                }
+            } else if (isInText) {
+                const std::string txt = root.get("text").asString();
+                const std::string st = root.get("stash").asString();
+                if ((!txt.empty() || !st.empty()) && (txt != slot.inConfirmed || st != slot.inStash)) {
+                    slot.inConfirmed = txt;
+                    slot.inStash = st;
+                    slot.lastUpdateMs = nowMs;
+                    changed = true;
+                }
+            } else if (isInDone) {
+                if (root.get("transcript").isString()) {
+                    slot.inConfirmed = root.get("transcript").asString();
+                }
+                slot.inStash.clear(); // Discard unconfirmed trailing VAD stash on `.completed`
+                slot.inputFinished = true;
+                slot.lastUpdateMs = nowMs;
+                changed = true;
             }
-            const std::string cleanLang = liveTransLastInLang_;
-            const uint64_t tid = (liveTransTurnId_ != 0) ? liveTransTurnId_ : ++nextTurnId_;
-            const bool hadOpenTurn = (liveTransTurnId_ != 0);
-            liveTransTurnId_ = 0;
-            liveTransInAccum_.clear();
-            liveTransOutAccum_.clear();
-            liveTransLastUpdateMs_ = liveTransLastInMs_ = 0;
-            liveTransInputFinished_ = liveTransOutputFinished_ = false;
-            hasLiveTransAccum_.store(false, std::memory_order_release);
+        } else {
+            slotIdx = getOrCreateOutputSlot(extractRespId(), /*allowCreate=*/!isRespDone);
+            if (slotIdx < 0) return;
+            auto& slot = bailianLtSlots_[static_cast<size_t>(slotIdx)];
+            if (isOutDelta) {
+                const std::string d = root.get("delta").asString();
+                if (!d.empty()) {
+                    slot.outAccum += d;
+                    slot.lastUpdateMs = nowMs;
+                    changed = true;
+                }
+            } else if (isOutDone) {
+                const std::string t = root.get("text").asString().empty()
+                    ? root.get("transcript").asString() : root.get("text").asString();
+                if (!t.empty()) slot.outAccum = t;
+                slot.outputFinished = true;
+                slot.lastUpdateMs = nowMs;
+                changed = true;
+            } else if (isRespDone) {
+                if (!slot.outputFinished) changed = true;
+                slot.outputFinished = true;
+                slot.lastUpdateMs = nowMs;
+            }
+        }
 
-            if (!cleanIn.empty()) {
-                upd.turnId = tid;
-                upd.stablePrefix = cleanIn;
-                upd.fullText = cleanIn;
-                upd.isFinal = true;
-                upd.hasNativeTranslation = true;
-                upd.nativeTranslation = std::move(cleanOut);
-                upd.atomicTurnRow = true;
-                upd.detectedLanguageCode = cleanLang;
-                emit = true;
-            } else if (hadOpenTurn) {
+        auto& slot = bailianLtSlots_[static_cast<size_t>(slotIdx)];
+        const std::string rawIn = slot.inputFinished ? slot.inConfirmed : (slot.inConfirmed + slot.inStash);
+        const std::string cleanIn = sanitizeCaptionTranscript(rawIn, /*streamingPartial=*/!slot.inputFinished);
+
+        if (slot.inputFinished && cleanIn.empty()) {
+            const uint64_t tid = slot.turnId;
+            const bool hadOpenTurn = slot.hadEmitted;
+            retireSlotIdx(static_cast<size_t>(slotIdx));
+            if (hadOpenTurn) {
                 upd.turnId = tid;
                 upd.isFinal = true;
                 upd.hasNativeTranslation = true;
                 upd.atomicTurnRow = true;
                 upd.retractOpenTurn = true;
+                upd.hasDualTrackFinality = true;
+                upd.inputFinalized = true;
+                upd.outputFinalized = true;
                 emit = true;
             }
-        } else if (changed && !liveTransInAccum_.empty()) {
-            const std::string liveIn = sanitizeCaptionTranscript(liveTransInAccum_, /*streamingPartial=*/true);
-            std::string liveOut = sanitizeCaptionTranscript(liveTransOutAccum_, /*streamingPartial=*/true, /*isTranslation=*/true);
-            if (!liveIn.empty()) {
-                if (liveTransTurnId_ == 0) liveTransTurnId_ = ++nextTurnId_;
-                upd.turnId = liveTransTurnId_;
-                upd.fullText = liveIn;
-                upd.isFinal = false;
-                upd.hasNativeTranslation = true;
-                upd.nativeTranslation = std::move(liveOut);
-                upd.atomicTurnRow = true;
-                upd.detectedLanguageCode = liveTransLastInLang_;
-                emit = true;
+        } else if (slot.inputFinished && slot.outputFinished) {
+            std::string cleanOut = sanitizeCaptionTranscript(
+                slot.outAccum, /*streamingPartial=*/false, /*isTranslation=*/true);
+            if (!slot.detectedLang.empty() &&
+                bcp47MatchesTargetLanguage(slot.detectedLang, cfg_.targetLanguageCode)) {
+                cleanOut.clear();
             }
+            upd.turnId = slot.turnId;
+            upd.stablePrefix = cleanIn;
+            upd.fullText = cleanIn;
+            upd.isFinal = true;
+            upd.hasNativeTranslation = true;
+            upd.nativeTranslation = std::move(cleanOut);
+            upd.atomicTurnRow = true;
+            upd.detectedLanguageCode = slot.detectedLang;
+            upd.hasDualTrackFinality = true;
+            upd.inputFinalized = true;
+            upd.outputFinalized = true;
+            retireSlotIdx(static_cast<size_t>(slotIdx));
+            emit = true;
+        } else if (changed && !cleanIn.empty()) {
+            const std::string cleanStable = sanitizeCaptionTranscript(slot.inConfirmed, /*streamingPartial=*/false);
+            std::string liveOut = sanitizeCaptionTranscript(
+                slot.outAccum, /*streamingPartial=*/!slot.outputFinished, /*isTranslation=*/true);
+            if (!slot.detectedLang.empty() &&
+                bcp47MatchesTargetLanguage(slot.detectedLang, cfg_.targetLanguageCode)) {
+                liveOut.clear();
+            }
+            slot.hadEmitted = true;
+            upd.turnId = slot.turnId;
+            upd.stablePrefix = cleanStable;
+            upd.fullText = cleanIn;
+            upd.isFinal = false;
+            upd.hasNativeTranslation = true;
+            upd.nativeTranslation = std::move(liveOut);
+            upd.atomicTurnRow = true;
+            upd.detectedLanguageCode = slot.detectedLang;
+            upd.hasDualTrackFinality = true;
+            upd.inputFinalized = slot.inputFinished;
+            upd.outputFinalized = slot.outputFinished;
+            emit = true;
         }
     }
 
@@ -919,86 +1031,6 @@ bool RealtimeCaptionSession::sendBailianOutboundItem(
         cbs_.onWireTrace("TX_CTRL", frameJson);
     }
     return true;
-}
-
-void RealtimeCaptionSession::drainBailianInferenceBeforeClose(
-    platform::WebSocketClient& ws,
-    const std::shared_ptr<WsConnState>& connState,
-    GeminiLiveWireMode wireMode,
-    uint64_t maxWaitMs) {
-    if (!connState || !connState->bailianInferenceTask) return;
-    std::string taskId;
-    bool needWait = false;
-    {
-        std::lock_guard<std::mutex> wlk(connState->mu);
-        if (connState->peerClosed || connState->bailianTaskId.empty()) return;
-        taskId = std::move(connState->bailianTaskId);
-        connState->bailianTaskId.clear();
-        needWait = (maxWaitMs > 0) && (connState->bailianUnflushedAudibleSamples16k > 0);
-    }
-    if (maxWaitMs > 0 && !needWait) needWait = hasActiveUnfinalizedTurn(wireMode);
-    const uint64_t preFinal = serverFinalSeq_.load(std::memory_order_acquire);
-    std::string finErr;
-    if (!ws.sendText(buildBailianInferenceFinishTaskJson(taskId), finErr)) return;
-    if (!needWait) return;
-    const uint64_t deadline = platform::monotonicMs() + maxWaitMs;
-    while (!stopRequested_.load(std::memory_order_acquire) &&
-           !paused_.load(std::memory_order_acquire) &&
-           serverFinalSeq_.load(std::memory_order_acquire) == preFinal &&
-           platform::monotonicMs() < deadline) {
-        {
-            std::lock_guard<std::mutex> wlk(connState->mu);
-            if (connState->peerClosed) break;
-        }
-        platform::sleepMs(15);
-    }
-}
-
-bool RealtimeCaptionSession::evaluateContextRefreshNeed(
-    bool isLiveTrans,
-    bool nearFreshRollover,
-    uint64_t sessionStartMs,
-    uint64_t vocabRefreshMinAgeMs,
-    uint64_t nowMs,
-    uint64_t& ioActivePromptSeq,
-    std::string& ioActivePromptHint,
-    std::string& ioActiveGlossaryHint,
-    const std::vector<std::string>& activeLanguageCodes,
-    uint64_t& outLatestPromptSeq,
-    std::string& outLatestHintSnap,
-    std::vector<std::string>& outLatestLangsSnap) {
-    outLatestHintSnap.clear();
-    outLatestLangsSnap.clear();
-    outLatestPromptSeq = promptHintSeq_.load(std::memory_order_acquire);
-    if (outLatestPromptSeq == ioActivePromptSeq) return false;
-
-    std::string latestGlossary;
-    {
-        std::lock_guard<std::mutex> mlk(metaMu_);
-        outLatestHintSnap = promptHint_;
-        latestGlossary = glossaryHint_;
-        outLatestLangsSnap = languageCodes_;
-    }
-    const bool hintDiff = !outLatestHintSnap.empty() && outLatestHintSnap != ioActivePromptHint;
-    const bool glossDiff = isLiveTrans && !latestGlossary.empty() && latestGlossary != ioActiveGlossaryHint;
-    const bool langDiff = (outLatestLangsSnap != activeLanguageCodes);
-    if (!hintDiff && !glossDiff && !langDiff) {
-        if (outLatestHintSnap.empty()) ioActivePromptHint.clear();
-        if (isLiveTrans && latestGlossary.empty()) ioActiveGlossaryHint.clear();
-        ioActivePromptSeq = outLatestPromptSeq;
-        return false;
-    }
-    const bool firstDiscovery = (hintDiff && ioActivePromptHint.empty()) ||
-                                (glossDiff && ioActiveGlossaryHint.empty()) ||
-                                (langDiff && activeLanguageCodes.empty() && !outLatestLangsSnap.empty());
-    const bool majorCtxShift = langDiff ||
-                               (hintDiff && isSignificantRealtimeVocabUpdate(ioActivePromptHint, outLatestHintSnap)) ||
-                               (glossDiff && isSignificantRealtimeVocabUpdate(ioActiveGlossaryHint, latestGlossary));
-    if ((!firstDiscovery && !majorCtxShift) || nearFreshRollover) {
-        ioActivePromptSeq = outLatestPromptSeq;
-        return false;
-    }
-    return nowMs >= sessionStartMs + vocabRefreshMinAgeMs;
 }
 
 } // namespace hoverdict

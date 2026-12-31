@@ -130,15 +130,19 @@ void testSmartCloudRoutingAndDecisions() {
     EXPECT_TRUE(dr.ok && dr.chosenSenseIndex == 1 && dr.senseConfidence > 0.95 && dr.hasInSentence && !dr.inSentence);
     EXPECT_FALSE(parseGeminiHoverDecisionResponse("not-json", playSenses.size(), badDr));
 
-    // 3. Structural deferAlignments=true schema invariant (HoverExplainFast omits alignments; HoverExplain includes it)
+    // 3. Structural deferAlignments=true prompt & TOON wire payload invariant
     ChatCallRequest sReq;
     sReq.endpoint = "https://generativelanguage.googleapis.com/v1beta";
     sReq.model = "gemini-2.5-flash";
     sReq.userText = "usr";
-    sReq.schema = AiJsonSchemaKind::HoverExplainFast;
-    EXPECT_FALSE(buildGeminiNativePayload(sReq).get("generationConfig").get("responseSchema").get("properties").has("alignments"));
-    sReq.schema = AiJsonSchemaKind::HoverExplain;
-    EXPECT_TRUE(buildGeminiNativePayload(sReq).get("generationConfig").get("responseSchema").get("properties").has("alignments"));
+    sReq.schema = AiJsonSchemaKind::Toon;
+    const JsonValue sPayload = buildGeminiNativePayload(sReq);
+    EXPECT_FALSE(sPayload.get("generationConfig").has("responseSchema"));
+    EXPECT_FALSE(sPayload.get("generationConfig").has("responseMimeType"));
+    const std::string fastSys = buildCloudHoverSystemPrompt("Simplified Chinese", false, "", "", "", /*includeAlignments=*/false, false);
+    const std::string fullSys = buildCloudHoverSystemPrompt("Simplified Chinese", false, "", "", "", /*includeAlignments=*/true, false);
+    EXPECT_TRUE(fastSys.find("alignments") == std::string::npos);
+    EXPECT_TRUE(fullSys.find("alignments[|]{i|s|t}") != std::string::npos);
 }
 
 void testSmartCloudConcurrentPipelineInvariants() {
@@ -190,10 +194,10 @@ void testSmartCloudConcurrentPipelineInvariants() {
             ++decisionHits;
             if (decMode.load(std::memory_order_acquire) == 1) {
                 return MockHttpReply::json(200,
-                    R"json({"choices":[{"message":{"content":"{\"sense_idx\":0,\"sense_conf\":0.35,\"in_sentence\":true,\"already_target_lang\":false}"}}]})json");
+                    R"json({"choices":[{"message":{"content":"sense_idx: 0\nsense_conf: 0.35\nin_sentence: true\nalready_target_lang: false"}}]})json");
             }
             return MockHttpReply::json(200,
-                R"json({"choices":[{"message":{"content":"{\"sense_idx\":1,\"sense_conf\":0.96,\"in_sentence\":false,\"already_target_lang\":false}"}}]})json");
+                R"json({"choices":[{"message":{"content":"sense_idx: 1\nsense_conf: 0.96\nin_sentence: false\nalready_target_lang: false"}}]})json");
         }
         if (model == "gemini-helium") {
             ++translateHits;
@@ -201,15 +205,15 @@ void testSmartCloudConcurrentPipelineInvariants() {
                 return MockHttpReply::holdUntilCancel();
             }
             return MockHttpReply::sse({
-                R"json({"choices":[{"delta":{"content":"{\"m\":\"\u575a\u97e7\u7684\uff08\u6297\u632b\uff09\","}}]})json",
-                R"json({"choices":[{"delta":{"content":"\"s\":\"She remained [[resilient]] despite the setback.\","}}]})json",
-                R"json({"choices":[{"delta":{"content":"\"t\":\"\u5c3d\u7ba1\u906d\u9047\u632b\u6298\uff0c\u5979\u4f9d\u7136\u4fdd\u6301[[\u575a\u97e7]]\u3002\"}"}}]})json"
+                R"json({"choices":[{"delta":{"content":"m: \u575a\u97e7\u7684\uff08\u6297\u632b\uff09\n"}}]})json",
+                R"json({"choices":[{"delta":{"content":"s: She remained [[resilient]] despite the setback.\n"}}]})json",
+                R"json({"choices":[{"delta":{"content":"t: \u5c3d\u7ba1\u906d\u9047\u632b\u6298\uff0c\u5979\u4f9d\u7136\u4fdd\u6301[[\u575a\u97e7]]\u3002"}}]})json"
             });
         }
         ++fullVlmHits;
         if (req.body.find("image_url") != std::string::npos) sawVisionFallbackImg.store(true);
         return MockHttpReply::json(200,
-            R"json({"choices":[{"message":{"content":"{\"word\":\"\u521d\u7d1a\",\"phonetic\":\"\u3057\u3087\u304d\u3085\u3046\",\"dict_def\":\"n. \u521d\u5b66\u8005\",\"context_meaning\":\"\u521d\u7ea7\u5b66\u751f\",\"in_sentence\":true,\"sentence\":\"\u65e5\u672c\u5927\u5b66[[\u521d\u7d1a]]\u5b66\u751f\u306e\u8ab2\u7a0b\",\"translation\":\"\u65e5\u672c\u5927\u5b66[[\u521d\u7ea7]]\u5b66\u751f\u7684\u8bfe\u7a0b\",\"highlight_in_translation\":\"\u521d\u7ea7\"}"}}]})json");
+            R"json({"choices":[{"message":{"content":"word: \u521d\u7d1a\nlang: ja\nphonetic: \u3057\u3087\u304d\u3085\u3046\ndict_def: n. \u521d\u5b66\u8005\ncontext_meaning: \u521d\u7ea7\u5b66\u751f\nin_sentence: true\nsentence: \u65e5\u672c\u5927\u5b66[[\u521d\u7d1a]]\u5b66\u751f\u306e\u8ab2\u7a0b\ntranslation: \u65e5\u672c\u5927\u5b66[[\u521d\u7ea7]]\u5b66\u751f\u7684\u8bfe\u7a0b\nhighlight_in_translation: \u521d\u7ea7"}}]})json");
     });
     EXPECT_TRUE(started);
 
@@ -347,17 +351,16 @@ void testAiClientSingleSplitAndMtContracts() {
                     return MockHttpReply::json(200,
                         R"({"model":"hy-mt3:7b","message":{"role":"assistant","content":"\u8fd9\u662f\u4e13\u7528\u7ffb\u8bd1\u6a21\u578b\u8f93\u51fa\u3002"},"done":true})");
                 }
-                const auto& props = b.get("format").get("properties");
-                if (props.has("translation") && !props.has("word")) {
+                if (req.body.find("This is a full sentence to translate.") != std::string::npos) {
                     return MockHttpReply::json(200,
-                        R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"{\"translation\":\"\u6574\u53e5\u7ffb\u8bd1\u6210\u529f\u3002\",\"context_meaning\":\"\u8bed\u5883\u8bf4\u660e\"}"},"done":true})");
+                        R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"translation: \u6574\u53e5\u7ffb\u8bd1\u6210\u529f\u3002\ncontext_meaning: \u8bed\u5883\u8bf4\u660e"},"done":true})");
                 }
-                if (props.has("sentence") && !props.has("translation")) {
+                if (md == "qwen2.5vl:3b") {
                     return MockHttpReply::json(200,
-                        R"({"model":"qwen2.5vl:3b","message":{"role":"assistant","content":"{\"word\":\"resilient\",\"phonetic\":\"r\u026a\u02c8z\u026ali\u0259nt\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"\u6709\u97e7\u6027\u7684\",\"in_sentence\":true,\"sentence\":\"She remained [[resilient]] despite the setback.\"}"},"done":true})");
+                        R"({"model":"qwen2.5vl:3b","message":{"role":"assistant","content":"word: resilient\nphonetic: r\u026a\u02c8z\u026ali\u0259nt\nlemma: null\ndict_def: null\ncontext_meaning: \u6709\u97e7\u6027\u7684\nin_sentence: true\nsentence: She remained [[resilient]] despite the setback."},"done":true})");
                 }
                 return MockHttpReply::json(200,
-                    R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"{\"word\":\"resilient\",\"phonetic\":\"r\u026a\u02c8z\u026ali\u0259nt\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"\u6709\u97e7\u6027\u7684\",\"in_sentence\":true,\"sentence\":\"She remained [[resilient]] despite the setback.\",\"translation\":\"\u5c3d\u7ba1\u906d\u9047\u632b\u6298\uff0c\u5979\u4f9d\u7136\u4fdd\u6301[[\u575a\u97e7]]\u3002\",\"highlight_in_translation\":\"\u575a\u97e7\"}"},"done":true})");
+                    R"({"model":"qwen3.5:4b","message":{"role":"assistant","content":"word: resilient\nphonetic: r\u026a\u02c8z\u026ali\u0259nt\nlemma: null\ndict_def: null\ncontext_meaning: \u6709\u97e7\u6027\u7684\nin_sentence: true\nsentence: She remained [[resilient]] despite the setback.\ntranslation: \u5c3d\u7ba1\u906d\u9047\u632b\u6298\uff0c\u5979\u4f9d\u7136\u4fdd\u6301[[\u575a\u97e7]]\u3002\nhighlight_in_translation: \u575a\u97e7"},"done":true})");
             }
             return MockHttpReply::text(404, "not found");
         });
@@ -433,7 +436,7 @@ void testAiClientSingleSplitAndMtContracts() {
         EXPECT_TRUE(!rMiss.ok && rMiss.errorMessage.find("404") != std::string::npos);
     }
 
-    // 2. Local OpenAI: json_schema 400 -> json_object + finish_reason:"length" retry (max_tokens >= 3072) + empty Vision dismissal
+    // 2. Local OpenAI: TOON omits response_format + finish_reason:"length" retry (max_tokens >= 3072) + empty Vision dismissal
     {
         resetEndpointCapCacheForTests();
         httpResetConnectionPool();
@@ -445,19 +448,17 @@ void testAiClientSingleSplitAndMtContracts() {
             const JsonValue b = req.json();
             const int mt = b.get("max_tokens").asInt(0);
             lastMaxTokens.store(mt);
-            if (b.get("response_format").get("type").asString() == "json_schema") {
-                return MockHttpReply::json(400, R"({"error":{"message":"json_schema unsupported"}})");
-            }
+            EXPECT_FALSE(b.has("response_format"));
             if (returnEmptyVision.load()) {
                 return MockHttpReply::json(200,
-                    R"({"choices":[{"message":{"content":"{\"word\":\"\",\"phonetic\":\"\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"\",\"in_sentence\":false,\"sentence\":\"\",\"translation\":\"\",\"highlight_in_translation\":\"\",\"alignments\":[]}"},"finish_reason":"stop"}]})");
+                    R"({"choices":[{"message":{"content":"word: null\nphonetic: null\nlemma: null\ndict_def: null\ncontext_meaning: null\nin_sentence: false\nsentence: null\ntranslation: null\nhighlight_in_translation: null"},"finish_reason":"stop"}]})");
             }
             if (mt <= 2048) {
                 return MockHttpReply::json(200,
-                    R"({"choices":[{"message":{"content":"{\"word\":\"glyph\",\"context_meaning\":\"\u5b57\u5f62\",\"in_sentence\":true,\"sentence\":\"Add [[glyph]]"},"finish_reason":"length"}]})");
+                    R"({"choices":[{"message":{"content":"word: glyph\ncontext_meaning: \u5b57\u5f62\nin_sentence: true\nsentence: Add [[glyph]]"},"finish_reason":"length"}]})");
             }
             return MockHttpReply::json(200,
-                R"({"choices":[{"message":{"content":"{\"word\":\"glyph\",\"phonetic\":\"\u0261l\u026af\",\"lemma\":\"\",\"dict_def\":\"\",\"context_meaning\":\"\u5b57\u5f62\",\"in_sentence\":true,\"sentence\":\"Add [[glyph]] matcher.\",\"translation\":\"\u6dfb\u52a0[[\u5b57\u5f62]]\u5339\u914d\u5668\u3002\",\"highlight_in_translation\":\"\u5b57\u5f62\",\"alignments\":[{\"s\":\"glyph\",\"t\":\"\u5b57\u5f62\"}]}"},"finish_reason":"stop"}]})");
+                R"({"choices":[{"message":{"content":"word: glyph\nphonetic: \u0261l\u026af\nlemma: null\ndict_def: null\ncontext_meaning: \u5b57\u5f62\nin_sentence: true\nsentence: Add [[glyph]] matcher.\ntranslation: \u6dfb\u52a0[[\u5b57\u5f62]]\u5339\u914d\u5668\u3002\nhighlight_in_translation: \u5b57\u5f62\nalignments[1|]{i|s|t}:\n  1|glyph|\u5b57\u5f62"},"finish_reason":"stop"}]})");
         });
 
         AppConfig cfg;
@@ -471,7 +472,7 @@ void testAiClientSingleSplitAndMtContracts() {
         const AiExplainResult r = AiClient::explainAndTranslate(cfg, hit, {});
         EXPECT_TRUE(r.ok && r.word == "glyph");
         EXPECT_TRUE(lastMaxTokens.load() >= 3072);
-        EXPECT_EQ(srv.requestCountForPath("/v1/chat/completions"), static_cast<size_t>(3));
+        EXPECT_EQ(srv.requestCountForPath("/v1/chat/completions"), static_cast<size_t>(2));
 
         returnEmptyVision.store(true);
         const AiExplainResult rEmpty = AiClient::explainAndTranslate(cfg, OcrHit{}, {});

@@ -6,6 +6,7 @@
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/json_lite.h"
+#include "common/toon.h"
 #include "ui/settings_presets.h"
 
 #include <fstream>
@@ -126,15 +127,14 @@ void testAiEndpointNormalizationAndConnectors() {
 void testAiPayloadBuildersAndResponseParsers() {
     const std::vector<uint8_t> dummyJpeg{ 0xFF, 0xD8, 0xFF, 0xD9 };
 
-    // 1. Gemini Native wire schemas, Helium & Vision mediaResolution rules
+    // 1. Gemini Native wire payloads: TOON omits responseSchema/responseMimeType; Ping/GenericJson keep JSON format
     {
-        // Helium text vs Vision: no temperature, no responseSchema, text omits responseMimeType, Vision keeps MIME + LOW res
         ChatCallRequest helReq;
         helReq.endpoint = "https://generativelanguage.googleapis.com/v1beta";
         helReq.model = "gemini-helium";
         helReq.userText = "hello";
         helReq.maxTokens = 320;
-        helReq.schema = AiJsonSchemaKind::FastHoverTranslate;
+        helReq.schema = AiJsonSchemaKind::Toon;
         helReq.serviceTier = "flex";
         JsonValue pHelTxt = buildGeminiNativePayload(helReq);
         const auto& gHelTxt = pHelTxt.get("generationConfig");
@@ -144,27 +144,31 @@ void testAiPayloadBuildersAndResponseParsers() {
         EXPECT_EQ(pHelTxt.get("serviceTier").asString(), std::string("flex"));
 
         helReq.jpegImage = &dummyJpeg;
-        helReq.schema = AiJsonSchemaKind::HoverExplainFast;
         helReq.serviceTier = nullptr;
-        JsonValue pHelVis = buildGeminiNativePayload(helReq);
-        const auto& gHelVis = pHelVis.get("generationConfig");
-        EXPECT_EQ(gHelVis.get("responseMimeType").asString(), std::string("application/json"));
-        EXPECT_FALSE(gHelVis.has("responseSchema"));
-        EXPECT_EQ(gHelVis.get("mediaResolution").asString(), std::string("MEDIA_RESOLUTION_LOW"));
+        JsonValue pHelVisToon = buildGeminiNativePayload(helReq);
+        const auto& gHelVisToon = pHelVisToon.get("generationConfig");
+        EXPECT_FALSE(gHelVisToon.has("responseMimeType"));
+        EXPECT_FALSE(gHelVisToon.has("responseSchema"));
+        EXPECT_EQ(gHelVisToon.get("mediaResolution").asString(), std::string("MEDIA_RESOLUTION_LOW"));
 
-        // HoverExplain 12-key schema + Vision MEDIA_RESOLUTION_LOW / MEDIUM + FastHoverTranslate 5-key schema + Ping >= 512
+        helReq.schema = AiJsonSchemaKind::GenericJson;
+        JsonValue pHelVisJson = buildGeminiNativePayload(helReq);
+        EXPECT_EQ(pHelVisJson.get("generationConfig").get("responseMimeType").asString(),
+                  std::string("application/json"));
+        EXPECT_FALSE(pHelVisJson.get("generationConfig").has("responseSchema"));
+
         ChatCallRequest stdReq;
         stdReq.endpoint = "https://generativelanguage.googleapis.com/v1beta";
         stdReq.model = "gemini-3.5-flash-lite";
         stdReq.systemPrompt = "sys";
         stdReq.userText = "usr";
-        stdReq.schema = AiJsonSchemaKind::HoverExplain;
+        stdReq.schema = AiJsonSchemaKind::Toon;
         stdReq.maxTokens = 512;
         JsonValue pHover = buildGeminiNativePayload(stdReq);
         EXPECT_TRUE(pHover.has("systemInstruction") && pHover.has("contents"));
-        const auto& rsHover = pHover.get("generationConfig").get("responseSchema");
-        EXPECT_EQ(rsHover.get("propertyOrdering").asArray().size(), static_cast<size_t>(12));
-        EXPECT_EQ(rsHover.get("properties").get("alignments").get("maxItems").asInt(0), 64);
+        EXPECT_FALSE(pHover.get("generationConfig").has("responseSchema"));
+        EXPECT_FALSE(pHover.get("generationConfig").has("responseMimeType"));
+        EXPECT_EQ(pHover.get("generationConfig").get("temperature").asDouble(1.0), 0.0);
         EXPECT_FALSE(pHover.get("generationConfig").has("mediaResolution"));
 
         stdReq.jpegImage = &dummyJpeg;
@@ -175,26 +179,18 @@ void testAiPayloadBuildersAndResponseParsers() {
         EXPECT_EQ(buildGeminiNativePayload(stdReq).get("generationConfig").get("mediaResolution").asString(),
                   std::string("MEDIA_RESOLUTION_MEDIUM"));
 
-        stdReq.jpegImage = nullptr;
-        stdReq.model = "gemini-2.5-flash";
-        stdReq.schema = AiJsonSchemaKind::FastHoverTranslate;
-        const JsonValue pFast = buildGeminiNativePayload(stdReq);
-        const auto& rsFast = pFast.get("generationConfig").get("responseSchema");
-        EXPECT_EQ(rsFast.get("propertyOrdering").asArray().size(), static_cast<size_t>(5));
-        EXPECT_TRUE(rsFast.get("properties").has("context_meaning") &&
-                    rsFast.get("properties").has("in_sentence") &&
-                    rsFast.get("properties").has("sentence") &&
-                    rsFast.get("properties").has("translation") &&
-                    rsFast.get("properties").has("highlight_in_translation"));
-
         ChatCallRequest pingReq = stdReq;
+        pingReq.jpegImage = nullptr;
         pingReq.maxTokens = 128;
         pingReq.schema = AiJsonSchemaKind::Ping;
         pingReq.model = "gemini-2.5-pro";
-        EXPECT_TRUE(buildGeminiNativePayload(pingReq).get("generationConfig").get("maxOutputTokens").asInt(0) >= 512);
+        const JsonValue pPing = buildGeminiNativePayload(pingReq);
+        EXPECT_TRUE(pPing.get("generationConfig").get("maxOutputTokens").asInt(0) >= 512);
+        EXPECT_EQ(pPing.get("generationConfig").get("responseMimeType").asString(), std::string("application/json"));
+        EXPECT_TRUE(pPing.get("generationConfig").get("responseSchema").get("properties").has("ok"));
     }
 
-    // 2. OpenAI-compatible & Ollama Native payload builders
+    // 2. OpenAI-compatible & Ollama Native payload builders (Toon vs Ping / GenericJson)
     {
         ChatCallRequest req;
         req.endpoint = "https://api.openai.com/v1/chat/completions";
@@ -203,49 +199,46 @@ void testAiPayloadBuildersAndResponseParsers() {
         req.userText = "usr";
         req.jpegImage = &dummyJpeg;
         req.imageDetail = "low";
-        req.schema = AiJsonSchemaKind::HoverExplain;
+        req.schema = AiJsonSchemaKind::Toon;
         req.maxTokens = 512;
 
         JsonValue p4o = buildOpenAiCompatiblePayload(req, CloudConnectorKind::OpenAiNative);
         EXPECT_EQ(p4o.get("max_tokens").asInt(), 512);
-        EXPECT_FALSE(p4o.has("max_completion_tokens") || p4o.has("reasoning_effort"));
-        EXPECT_EQ(p4o.get("response_format").get("type").asString(), std::string("json_schema"));
-        EXPECT_TRUE(p4o.get("response_format").get("json_schema").get("strict").asBool());
-        const auto& oaiSchema = p4o.get("response_format").get("json_schema").get("schema");
-        EXPECT_FALSE(oaiSchema.get("additionalProperties").asBool(true));
-        EXPECT_FALSE(oaiSchema.get("properties").get("alignments").has("maxItems"));
+        EXPECT_EQ(p4o.get("temperature").asDouble(1.0), 0.0);
+        EXPECT_FALSE(p4o.has("max_completion_tokens") || p4o.has("reasoning_effort") || p4o.has("response_format"));
         EXPECT_EQ(p4o.get("messages").asArray()[1].get("content").asArray()[1].get("image_url").get("detail").asString(),
                   std::string("low"));
 
         req.model = "gpt-5-mini";
         JsonValue p5 = buildOpenAiCompatiblePayload(req, CloudConnectorKind::OpenAiNative);
         EXPECT_TRUE(p5.get("max_completion_tokens").asInt(0) >= 512);
-        EXPECT_FALSE(p5.has("max_tokens") || p5.has("temperature"));
+        EXPECT_FALSE(p5.has("max_tokens") || p5.has("temperature") || p5.has("response_format"));
         EXPECT_EQ(p5.get("reasoning_effort").asString(), std::string("minimal"));
-        EXPECT_EQ(p5.get("response_format").get("type").asString(), std::string("json_schema"));
 
         ChatCallRequest oaiPing = req;
         oaiPing.jpegImage = nullptr;
         oaiPing.maxTokens = 128;
         oaiPing.schema = AiJsonSchemaKind::Ping;
         oaiPing.model = "o3-mini";
-        EXPECT_TRUE(buildOpenAiCompatiblePayload(oaiPing, CloudConnectorKind::OpenAiNative).get("max_completion_tokens").asInt(0) >= 512);
+        const JsonValue pO3Ping = buildOpenAiCompatiblePayload(oaiPing, CloudConnectorKind::OpenAiNative);
+        EXPECT_TRUE(pO3Ping.get("max_completion_tokens").asInt(0) >= 512);
+        EXPECT_EQ(pO3Ping.get("response_format").get("type").asString(), std::string("json_schema"));
+        EXPECT_TRUE(pO3Ping.get("response_format").get("json_schema").get("strict").asBool());
 
         req.endpoint = "https://api.deepseek.com/v1/chat/completions";
         req.model = "deepseek-chat";
-        JsonValue pDs = buildOpenAiCompatiblePayload(req, CloudConnectorKind::DeepSeek);
-        EXPECT_TRUE(pDs.get("messages").asArray()[1].get("content").isString());
-        EXPECT_EQ(pDs.get("response_format").get("type").asString(), std::string("json_object"));
-        EXPECT_FALSE(pDs.has("reasoning_effort"));
+        JsonValue pDsToon = buildOpenAiCompatiblePayload(req, CloudConnectorKind::DeepSeek);
+        EXPECT_TRUE(pDsToon.get("messages").asArray()[1].get("content").isString());
+        EXPECT_FALSE(pDsToon.has("response_format") || pDsToon.has("reasoning_effort"));
+        req.schema = AiJsonSchemaKind::Ping;
+        EXPECT_EQ(buildOpenAiCompatiblePayload(req, CloudConnectorKind::DeepSeek).get("response_format").get("type").asString(),
+                  std::string("json_object"));
 
         req.model = "deepseek-reasoner";
         JsonValue pDsR = buildOpenAiCompatiblePayload(req, CloudConnectorKind::DeepSeek);
         EXPECT_TRUE(pDsR.get("max_tokens").asInt(0) >= 1024);
         EXPECT_FALSE(pDsR.has("temperature") || pDsR.has("response_format"));
 
-        // Bailian / DashScope: enable_thinking:false (or budget:256 on preferLowThinking), strict json_schema,
-        // `detail:"medium"` omission (prevents HTTP 400 MultiModalMessage), CaptionLiveDelta json_object fast path,
-        // text-only alias image omission, and Data-URI input_audio formatting
         ChatCallRequest blReq;
         blReq.endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
         blReq.model = "qwen4-35b-a3b";
@@ -253,11 +246,11 @@ void testAiPayloadBuildersAndResponseParsers() {
         blReq.userText = "usr";
         blReq.jpegImage = &dummyJpeg;
         blReq.imageDetail = "medium";
-        blReq.schema = AiJsonSchemaKind::HoverExplain;
+        blReq.schema = AiJsonSchemaKind::Toon;
         blReq.maxTokens = 512;
         JsonValue pBl = buildOpenAiCompatiblePayload(blReq, CloudConnectorKind::Bailian);
         EXPECT_TRUE(pBl.has("enable_thinking") && !pBl.get("enable_thinking").asBool(true));
-        EXPECT_EQ(pBl.get("response_format").get("type").asString(), std::string("json_schema"));
+        EXPECT_FALSE(pBl.has("response_format"));
         EXPECT_TRUE(pBl.get("messages").asArray()[1].get("content").isArray());
         EXPECT_FALSE(pBl.get("messages").asArray()[1].get("content").asArray()[0].get("image_url").has("detail"));
 
@@ -266,19 +259,14 @@ void testAiPayloadBuildersAndResponseParsers() {
         EXPECT_EQ(pBlLowImg.get("messages").asArray()[1].get("content").asArray()[0].get("image_url").get("detail").asString(),
                   std::string("low"));
 
-        ChatCallRequest blDelta = blReq;
-        blDelta.jpegImage = nullptr;
-        blDelta.model = "qwen3.8-flash";
-        blDelta.schema = AiJsonSchemaKind::CaptionLiveDelta;
-        EXPECT_EQ(buildOpenAiCompatiblePayload(blDelta, CloudConnectorKind::Bailian).get("response_format").get("type").asString(),
-                  std::string("json_object"));
-
         blReq.preferLowThinking = true;
-        JsonValue pBlLow = buildOpenAiCompatiblePayload(blReq, CloudConnectorKind::Bailian, false, /*omitJsonSchema=*/true);
+        blReq.schema = AiJsonSchemaKind::GenericJson;
+        JsonValue pBlLow = buildOpenAiCompatiblePayload(blReq, CloudConnectorKind::Bailian);
         EXPECT_TRUE(pBlLow.get("enable_thinking").asBool(false));
         EXPECT_EQ(pBlLow.get("thinking_budget").asInt(0), 256);
         EXPECT_EQ(pBlLow.get("response_format").get("type").asString(), std::string("json_object"));
 
+        blReq.schema = AiJsonSchemaKind::Toon;
         blReq.model = "qwen-flash"; // Legacy text-only alias omits image_url cleanly
         EXPECT_TRUE(buildOpenAiCompatiblePayload(blReq, CloudConnectorKind::Bailian).get("messages").asArray()[1].get("content").isString());
         blReq.model = "qwen4-35b-a3b";
@@ -298,12 +286,15 @@ void testAiPayloadBuildersAndResponseParsers() {
         ChatCallRequest genReq;
         genReq.model = "qwen3.5-4b";
         genReq.userText = "usr";
-        genReq.schema = AiJsonSchemaKind::HoverExplain;
+        genReq.schema = AiJsonSchemaKind::Toon;
         genReq.endpoint = "http://127.0.0.1:18080/v1/chat/completions";
         JsonValue pLoc = buildOpenAiCompatiblePayload(genReq, CloudConnectorKind::GenericOpenAi);
-        EXPECT_EQ(pLoc.get("response_format").get("type").asString(), std::string("json_schema"));
+        EXPECT_FALSE(pLoc.has("response_format"));
         EXPECT_TRUE(pLoc.get("cache_prompt").asBool(false));
 
+        genReq.schema = AiJsonSchemaKind::Ping;
+        EXPECT_EQ(buildOpenAiCompatiblePayload(genReq, CloudConnectorKind::GenericOpenAi).get("response_format").get("type").asString(),
+                  std::string("json_schema"));
         genReq.endpoint = "https://openrouter.ai/api/v1/chat/completions";
         EXPECT_EQ(buildOpenAiCompatiblePayload(genReq, CloudConnectorKind::GenericOpenAi).get("response_format").get("type").asString(),
                   std::string("json_object"));
@@ -313,36 +304,105 @@ void testAiPayloadBuildersAndResponseParsers() {
         olReq.model = "qwen3.5:4b";
         olReq.userText = "usr";
         olReq.jpegImage = &dummyJpeg;
-        olReq.schema = AiJsonSchemaKind::HoverExplain;
+        olReq.schema = AiJsonSchemaKind::Toon;
         olReq.maxTokens = 512;
         JsonValue pOl = buildOllamaNativePayload(olReq, false, true, nullptr, false, false, 0);
         EXPECT_FALSE(pOl.get("stream").asBool(true));
         EXPECT_TRUE(pOl.get("think").isBool() && !pOl.get("think").asBool(true));
-        EXPECT_TRUE(pOl.get("format").isObject() && pOl.get("format").get("properties").has("word"));
+        EXPECT_FALSE(pOl.has("format"));
+        EXPECT_EQ(pOl.get("options").get("temperature").asDouble(1.0), 0.0);
         const std::string olImg0 = pOl.get("messages").asArray().back().get("images").asArray()[0].asString();
         EXPECT_TRUE(!olImg0.empty() && olImg0.rfind("data:", 0) != 0);
 
+        olReq.schema = AiJsonSchemaKind::Ping;
+        JsonValue pOlPing = buildOllamaNativePayload(olReq, false, true, nullptr, false, false, 0);
+        EXPECT_TRUE(pOlPing.get("format").isObject() && pOlPing.get("format").get("properties").has("ok"));
         JsonValue pOlLow = buildOllamaNativePayload(olReq, false, true, "low", true, false, 1536);
         EXPECT_EQ(pOlLow.get("think").asString(), std::string("low"));
         EXPECT_EQ(pOlLow.get("format").asString(), std::string("json"));
         EXPECT_TRUE(pOlLow.get("options").get("num_predict").asInt(0) >= 1536);
+    }
 
-        // Streaming Ollama omits `format` for general lookups, but emits structured `format` for Live Caption lines
-        EXPECT_FALSE(buildOllamaNativePayload(olReq, true, true, nullptr, false, false, 0).has("format"));
-        olReq.jpegImage = nullptr;
-        olReq.schema = AiJsonSchemaKind::CaptionLocalLines;
-        JsonValue pOlCapStream = buildOllamaNativePayload(olReq, true, true, nullptr, false, false, 0);
-        EXPECT_TRUE(pOlCapStream.get("stream").asBool(false));
-        EXPECT_TRUE(pOlCapStream.get("format").isObject() &&
-                    pOlCapStream.get("format").get("properties").has("lines"));
+    // 3. Shared CToon codec invariants (indexed pipe tables, missing-delimiter inference, backslashes, leading dialogue quotes, salvage)
+    {
+        ToonWriter w;
+        w.setStr("word", "cache.db");
+        w.setStr("path", "C:\\Users\\pi\\cache.db");
+        ToonMutArr arr = w.addArray("a");
+        arr.addObj().setInt("i", 1).setStr("s", "true").setStr("t", "真");
+        arr.addObj().setInt("i", 2).setStr("s", "C:\\Users\\pi").setStr("t", "用户目录");
+        const std::string encoded = w.encode(ToonDelimiter::Pipe);
 
-        // LAN GenericOpenAi (`192.168.x.x`) still emits strict `json_schema` for `CaptionLocalLines`
-        genReq.endpoint = "http://192.168.1.50:8080/v1/chat/completions";
-        genReq.schema = AiJsonSchemaKind::CaptionLocalLines;
-        JsonValue pLanCap = buildOpenAiCompatiblePayload(genReq, CloudConnectorKind::GenericOpenAi);
-        EXPECT_EQ(pLanCap.get("response_format").get("type").asString(), std::string("json_schema"));
-        EXPECT_EQ(pLanCap.get("response_format").get("json_schema").get("name").asString(),
-                  std::string("caption_local_lines"));
+        ToonDoc rt;
+        EXPECT_TRUE(ToonDoc::parse(encoded, rt));
+        EXPECT_EQ(rt.root().getStr("path"), std::string("C:\\Users\\pi\\cache.db"));
+        const auto rtPairs = rt.root().getPairs("a");
+        EXPECT_EQ(rtPairs.size(), static_cast<size_t>(2));
+        if (rtPairs.size() == 2) {
+            EXPECT_EQ(rtPairs[0].first, std::string("true"));
+            EXPECT_EQ(rtPairs[1].first, std::string("C:\\Users\\pi"));
+        }
+
+        // Non-strict LLM output: `<think>`, omitted `|` in `[2]{i|s|t}:`, quoted Windows path, dialogue starting with `"`, truncated tail
+        ToonDoc llmDoc;
+        bool salvaged = false;
+        const std::string rawLlm =
+            "<think>reasoning</think>\n"
+            "path: \"C:\\Users\\pi\\cache.db\"\n"
+            "quote: \"Hello,\" she said with \\alpha_0.\n"
+            "glossary[3]{i|s|t}:\n"
+            "  1|CUDA|CUDA架构\n"
+            "  2|std::vector|标准向量\n"
+            "  3|truncated_without_delims";
+        EXPECT_TRUE(ToonDoc::parseLlm(rawLlm, llmDoc, nullptr, &salvaged));
+        EXPECT_TRUE(salvaged);
+        EXPECT_EQ(llmDoc.root().getStr("path"), std::string("C:\\Users\\pi\\cache.db"));
+        EXPECT_EQ(llmDoc.root().getStr("quote"), std::string("\"Hello,\" she said with \\alpha_0."));
+        EXPECT_EQ(llmDoc.root().getPairs("glossary").size(), static_cast<size_t>(2));
+
+        // Non-strict count-free `[|]` and symbolic `[N|]` array header recovery
+        ToonDoc symNDoc, countFreeDoc;
+        EXPECT_TRUE(ToonDoc::parseLlm(
+            "translation: 春花转瞬即逝的美数日内便凋零。\n"
+            "alignments[N|]{i|s|t}:\n"
+            "  1|ephemeral|转瞬即逝\n"
+            "  2|fades|凋零",
+            symNDoc));
+        EXPECT_EQ(symNDoc.root().getPairs("alignments").size(), static_cast<size_t>(2));
+        EXPECT_TRUE(ToonDoc::parseLlm(
+            "a[|]{i|s|t}:\n"
+            "  1|political|政治\n"
+            "  2|institutions|制度\n"
+            "  3|Edo|江户\n"
+            "  4|period|时代",
+            countFreeDoc));
+        EXPECT_EQ(countFreeDoc.root().getPairs("a").size(), static_cast<size_t>(4));
+
+        // Wild LLM pipe-table variations: trailing `||` empty cells, Markdown `|...|` border pipes,
+        // unescaped `|` in last cell, empty tail cell `4|of|`, 1-space indent, and leading-quote prose.
+        ToonDoc wildTabDoc;
+        EXPECT_TRUE(ToonDoc::parseLlm(
+            "translation: 春花转瞬即逝，娇艳之美数日便凋零。\n"
+            "context_meaning: \"ephemeral\"强调短暂易逝，译文用\"转瞬即逝\"传达其意。\n"
+            "alignments[|]{i|s|t}:\n"
+            "  1|The||\n"
+            "  | 2 | ephemeral | 转瞬即逝 |\n"
+            " 3|spring|春\n"
+            "  4|of|\n"
+            "  5|prob|p(y|x)",
+            wildTabDoc));
+        EXPECT_EQ(wildTabDoc.root().getStr("translation"), std::string("春花转瞬即逝，娇艳之美数日便凋零。"));
+        EXPECT_TRUE(wildTabDoc.root().getStr("context_meaning").find("\"ephemeral\"") == 0);
+        const auto wildPairs = wildTabDoc.root().getPairs("alignments");
+        EXPECT_EQ(wildPairs.size(), static_cast<size_t>(3));
+        if (wildPairs.size() == 3) {
+            EXPECT_EQ(wildPairs[0].first, std::string("ephemeral"));
+            EXPECT_EQ(wildPairs[0].second, std::string("转瞬即逝"));
+            EXPECT_EQ(wildPairs[1].first, std::string("spring"));
+            EXPECT_EQ(wildPairs[1].second, std::string("春"));
+            EXPECT_EQ(wildPairs[2].first, std::string("prob"));
+            EXPECT_EQ(wildPairs[2].second, std::string("p(y|x)"));
+        }
     }
 
     // 3. Gemini Native, OpenAI, and Ollama response parsers

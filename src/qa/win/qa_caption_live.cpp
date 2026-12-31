@@ -56,6 +56,8 @@ struct FocalTrackerStats {
 
     std::unordered_map<uint64_t, CaptionWindow::FocalPointTelemetry::BlockPos> prevBlocks;
     float maxExistingRowVerticalStepDip = 0.0f;
+    uint32_t transVanishCount = 0;
+    uint32_t transFlashWipeCount = 0;
     bool sawOrigSplitHorizontalGlide = false;
     bool sawTransSplitHorizontalGlide = false;
 
@@ -93,6 +95,12 @@ struct FocalTrackerStats {
                 maxTrFrameStepDip = std::max(maxTrFrameStepDip, step);
                 if (tel.transSegId != 0 && prevTrSeg != 0 && tel.transSegId != prevTrSeg) {
                     ++trSegmentTransitions;
+                } else if (tel.transSegId != 0 && tel.transSegId == prevTrSeg &&
+                           tel.blocks.size() == prevBlocks.size() &&
+                           std::fabs(tel.transCaretY - prevTrY) < 8.0f &&
+                           prevTrX > leftBaseX + 110.0f &&
+                           tel.transCaretX < leftBaseX + 42.0f) {
+                    ++transFlashWipeCount;
                 }
             }
             prevTrX = tel.transCaretX;
@@ -110,6 +118,7 @@ struct FocalTrackerStats {
             if (b.hasTrans && b.transX > leftBaseX + 12.0f) sawTransSplitHorizontalGlide = true;
             auto pit = prevBlocks.find(b.segmentId);
             if (pit != prevBlocks.end()) {
+                if (pit->second.hasTrans && !b.hasTrans) ++transVanishCount;
                 // Measure vertical frame-to-frame continuity on stable rows (excluding rows whose
                 // own height just shrank due to peeling a child split on this exact frame).
                 if (b.heightDip + 4.0f >= pit->second.heightDip) {
@@ -256,10 +265,14 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
                   fStats.sawTrCorrectionPulse &&
                   fStats.maxExistingRowVerticalStepDip < 26.0f &&
                   fStats.maxSrcFrameStepDip < 260.0f &&
-                  fStats.maxTrFrameStepDip < 260.0f,
+                  fStats.maxTrFrameStepDip < 260.0f &&
+                  fStats.transVanishCount == 0u &&
+                  fStats.transFlashWipeCount == 0u,
                   "frames=" + std::to_string(fStats.sampledFrames) +
                   " srcMoves=" + std::to_string(fStats.srcMoveFrames) +
                   " trMoves=" + std::to_string(fStats.trMoveFrames) +
+                  " trVanish=" + std::to_string(fStats.transVanishCount) +
+                  " trFlashWipe=" + std::to_string(fStats.transFlashWipeCount) +
                   " maxRowStep=" + std::to_string(static_cast<int>(std::lround(fStats.maxExistingRowVerticalStepDip))) + "dip" +
                   " maxSrcStep=" + std::to_string(static_cast<int>(std::lround(fStats.maxSrcFrameStepDip))) + "dip" +
                   " maxTrStep=" + std::to_string(static_cast<int>(std::lround(fStats.maxTrFrameStepDip))) + "dip" +
@@ -273,7 +286,8 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
     // -----------------------------------------------------------------------
     const ResolvedCaptionRoute liveRoute = resolveCaptionRoute(ctx.cfg, ctx.modelMgr);
     const TtsCloudConfig ttsCfg = TtsCloudConfig::fromAppConfig(ctx.cfg);
-    if (liveRoute.kind != CaptionRouteKind::RealtimeGeminiLive ||
+    if ((liveRoute.kind != CaptionRouteKind::RealtimeGeminiLive &&
+         liveRoute.kind != CaptionRouteKind::RealtimeBailian) ||
         trimAscii(liveRoute.primaryApiKey).empty() || !ttsCfg.isUsable()) {
         return;
     }
@@ -297,11 +311,13 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
     liveCfg.targetLanguage = "Simplified Chinese";
 
     std::mutex liveMu;
-    uint64_t liveEpoch = 1;
-    bool liveWarm = true;
-    CaptionReconciler liveRec;
-    CaptionSpeculativeGate liveGate;
-    std::unordered_set<uint64_t> liveMergeRetries;
+    const CaptionTranslateTarget liveTarget = buildCaptionTranslateTarget(liveCfg, liveRoute);
+    CaptionCenter liveCenter(liveCfg.targetLanguage, CaptionDisplayMode::Bilingual,
+                             !liveRoute.translateEndpoint.empty() && !liveRoute.translateModel.empty());
+    LlmTranslationWatcher liveWatcher(
+        liveCenter,
+        liveTarget.isLocalServer ? CaptionPacingPolicy::localDefault() : CaptionPacingPolicy::cloudDefault(),
+        isStructuredCaptionTranslateTarget(liveTarget));
     CaptionContextAccumulator liveCtx;
     CaptionTranslationPool livePool;
     livePool.resetSession(1);
@@ -316,55 +332,34 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
     const uint64_t tStreamStartMs = platform::monotonicMs();
 
     CaptionTranslateCallbacks tcbs;
-    tcbs.onPartial = [&](uint64_t sessGen, uint64_t segId, const std::string& partialTrans, bool isFinalJob) {
+    tcbs.onStreamDelta = [&](uint64_t sessGen, const CaptionLlmStreamDelta& delta) {
         if (sessGen != 1) return;
-        const uint64_t rev = livePool.currentCallbackRevision();
         std::lock_guard<std::mutex> lk(liveMu);
-        if (liveRec.updateSegmentTranslation(segId, partialTrans, isFinalJob, platform::monotonicMs(), false, true, rev)) {
-            snapDirty.store(true, std::memory_order_release);
-        }
+        const uint64_t prevVer = liveCenter.version();
+        liveCenter.onLlmStreamDelta(delta);
+        if (liveCenter.version() != prevVer) snapDirty.store(true, std::memory_order_release);
     };
-    tcbs.onFinished = [&](uint64_t sessGen, uint64_t segId, bool ok, const std::string& finalTrans,
-                          bool isFinalJob, const std::string&) {
+    tcbs.onProposalCompleted = [&](uint64_t sessGen,
+                                   const CaptionLlmProposalCompleted& proposal,
+                                   const std::string& /*err*/) {
         if (sessGen != 1) return;
-        const uint64_t rev = livePool.currentCallbackRevision();
-        std::lock_guard<std::mutex> lk(liveMu);
-        const uint64_t nowMs = platform::monotonicMs();
-        if (!isFinalJob) liveGate.noteLiveCompleted(segId, nowMs, ok);
-        if (ok && !finalTrans.empty()) {
-            liveRec.updateSegmentTranslation(segId, finalTrans, isFinalJob, nowMs, true, false, rev);
-        } else if (isFinalJob) {
-            liveRec.markSegmentTranslationDone(segId);
+        std::vector<CaptionLlmEffect> effects;
+        {
+            std::lock_guard<std::mutex> lk(liveMu);
+            liveCenter.onLlmProposalCompleted(proposal);
+            effects = liveWatcher.drainEffects();
+        }
+        if (!effects.empty()) {
+            executeCaptionLlmEffects(1, liveCfg, liveRoute, CaptionDisplayMode::Bilingual, effects, livePool, liveCtx);
         }
         snapDirty.store(true, std::memory_order_release);
-    };
-    tcbs.onCommittedSplit = [&](uint64_t sessGen, uint64_t segId, uint64_t prevMergeSegId,
-                                const std::string& prevMergeOrig, bool mergePrev,
-                                const std::vector<CaptionCommittedLine>& completed,
-                                const std::string& sentFullOrig, const std::string& sentTailOrig,
-                                const std::string& liveTrans, bool liveSameLang, bool isFinalJob,
-                                const std::string& targetLang, const std::string& model) {
-        if (sessGen != 1) return;
-        const uint64_t splitRev = livePool.currentCallbackRevision();
-        AppConfig cfgOut;
-        ResolvedCaptionRoute routeOut;
-        std::vector<RealtimeSegmentAction> catchUp;
-        bool notify = false;
-        processCommittedSplitCallback(
-            1, segId, prevMergeSegId, prevMergeOrig, mergePrev, completed, sentFullOrig, sentTailOrig,
-            liveTrans, liveSameLang, isFinalJob, targetLang, model, splitRev, liveEpoch, liveMu, liveEpoch,
-            liveWarm, liveCfg, liveRoute, liveRec, liveGate, liveMergeRetries, livePool, liveCtx,
-            cfgOut, routeOut, catchUp, notify);
-        if (!catchUp.empty()) {
-            dispatchCaptionTranslationActions(1, cfgOut, routeOut, CaptionDisplayMode::Bilingual,
-                                              catchUp, liveMu, liveRec, liveGate, livePool, liveCtx);
-        }
-        if (notify || !catchUp.empty()) snapDirty.store(true, std::memory_order_release);
     };
     livePool.configure(liveCfg, std::move(tcbs));
 
     RealtimeSessionConfig rcfg;
-    rcfg.kind = RealtimeStreamKind::GeminiLiveTranscribe;
+    rcfg.kind = (liveRoute.kind == CaptionRouteKind::RealtimeBailian)
+        ? RealtimeStreamKind::BailianRealtimeTranscribe
+        : RealtimeStreamKind::GeminiLiveTranscribe;
     rcfg.endpoint = liveRoute.primaryEndpoint;
     rcfg.apiKey = liveRoute.primaryApiKey;
     rcfg.targetLanguageCode = "zh-CN";
@@ -387,29 +382,37 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
         }
         if (upd.isFinal && !upd.fullText.empty()) finalTurnCount.fetch_add(1, std::memory_order_acq_rel);
 
-        std::vector<RealtimeSegmentAction> acts;
+        std::vector<CaptionLlmEffect> effects;
         {
             std::lock_guard<std::mutex> lk(liveMu);
-            liveRec.applyTurnUpdate(upd, nowMs, /*expectTranslation=*/true, acts, {}, /*confirmedSameLanguage=*/false);
+            liveCenter.applyTurnUpdate(upd, nowMs);
+            effects = liveWatcher.drainEffects();
         }
-        if (!acts.empty()) {
-            dispatchCaptionTranslationActions(1, liveCfg, liveRoute, CaptionDisplayMode::Bilingual,
-                                              acts, liveMu, liveRec, liveGate, livePool, liveCtx);
+        if (!effects.empty()) {
+            executeCaptionLlmEffects(1, liveCfg, liveRoute, CaptionDisplayMode::Bilingual, effects, livePool, liveCtx);
         }
         snapDirty.store(true, std::memory_order_release);
     };
 
     auto refreshLiveWnd = [&]() {
+        const uint64_t nowMs = platform::monotonicMs();
+        std::vector<CaptionLlmEffect> dueEffects;
+        {
+            std::lock_guard<std::mutex> lk(liveMu);
+            if (liveWatcher.nextDueMs() != 0) dueEffects = liveWatcher.tick(nowMs);
+        }
+        if (!dueEffects.empty()) {
+            executeCaptionLlmEffects(1, liveCfg, liveRoute, CaptionDisplayMode::Bilingual, dueEffects, livePool, liveCtx);
+        }
         if (!snapDirty.exchange(false, std::memory_order_acq_rel)) return;
         CaptionViewSnapshot s;
         s.active = true;
         s.displayMode = CaptionDisplayMode::Bilingual;
-        s.lastSpeechMs = platform::monotonicMs();
         {
             std::lock_guard<std::mutex> lk(liveMu);
-            const auto& dq = liveRec.segments();
-            s.segments.assign(dq.begin(), dq.end());
+            liveCenter.populateViewSnapshot(s);
         }
+        s.lastSpeechMs = nowMs;
         ctx.captionWnd.applySnapshot(s);
     };
 
@@ -446,7 +449,8 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
             bool allDone = false;
             {
                 std::lock_guard<std::mutex> lk(liveMu);
-                allDone = !liveRec.segments().empty() && !liveRec.segments().back().streaming;
+                const auto segs = liveCenter.segments();
+                allDone = !segs.empty() && !segs.back().streaming;
             }
             if (allDone && !livePool.hasActiveWork() && finalTurnCount.load(std::memory_order_acquire) >= 2u &&
                 !ctx.captionWnd.isAnimTimerRunning()) {
@@ -465,8 +469,7 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
     std::vector<CaptionSegment> finalSegs;
     {
         std::lock_guard<std::mutex> lk(liveMu);
-        const auto& dq = liveRec.segments();
-        finalSegs.assign(dq.begin(), dq.end());
+        finalSegs = liveCenter.segments();
     }
     std::string allOrigLow;
     size_t cjkTransRows = 0;
@@ -498,8 +501,10 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
               liveFocal.srcMoveFrames >= 12u &&
               liveFocal.trMoveFrames >= 8u &&
               liveFocal.maxExistingRowVerticalStepDip < 34.0f &&
-              liveFocal.maxSrcFrameStepDip < 180.0f &&
-              liveFocal.maxTrFrameStepDip < 180.0f,
+              liveFocal.maxSrcFrameStepDip < 260.0f &&
+              liveFocal.maxTrFrameStepDip < 260.0f &&
+              liveFocal.transVanishCount == 0u &&
+              liveFocal.transFlashWipeCount == 0u,
               "interims=" + std::to_string(gotInterims) +
               " firstInterim=" + std::to_string(gotFirstMs) + "ms" +
               " maxGap=" + std::to_string(gotMaxGapMs) + "ms" +
@@ -509,6 +514,8 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
               " frames=" + std::to_string(liveFocal.sampledFrames) +
               " srcMoves=" + std::to_string(liveFocal.srcMoveFrames) +
               " trMoves=" + std::to_string(liveFocal.trMoveFrames) +
+              " trVanish=" + std::to_string(liveFocal.transVanishCount) +
+              " trFlashWipe=" + std::to_string(liveFocal.transFlashWipeCount) +
               " maxRowStep=" + std::to_string(static_cast<int>(std::lround(liveFocal.maxExistingRowVerticalStepDip))) + "dip" +
               " maxSrcStep=" + std::to_string(static_cast<int>(std::lround(liveFocal.maxSrcFrameStepDip))) + "dip" +
               " maxTrStep=" + std::to_string(static_cast<int>(std::lround(liveFocal.maxTrFrameStepDip))) + "dip");

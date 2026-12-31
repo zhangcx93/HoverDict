@@ -6,6 +6,15 @@
 namespace hoverdict {
 namespace ui {
 
+namespace {
+
+bool syncAnimatorWithSnapshot(CaptionPresentationState& st,
+                              const CaptionViewSnapshot& nextSnap) {
+    return st.textAnim.syncFromSegments(nextSnap.segments, /*snapImmediate=*/false, nextSnap.displayMode);
+}
+
+} // namespace
+
 void CaptionPresentationState::resetForShow(const CaptionViewSnapshot& initialSnap,
                                             bool initialTransparent,
                                             uint64_t nowMs,
@@ -72,9 +81,10 @@ bool CaptionPresentationState::receiveSnapshot(const CaptionViewSnapshot& snap,
         }
     }
     displayedSnapshot = snap;
-    if (!chromeOrStructDiff && !segContentOrFlagDiff) return false;
-    const bool animImmediate = textAnim.syncFromSegments(
-        displayedSnapshot.segments, /*snapImmediate=*/false, displayedSnapshot.displayMode);
+    if (!chromeOrStructDiff && !segContentOrFlagDiff) {
+        return false;
+    }
+    const bool animImmediate = syncAnimatorWithSnapshot(*this, displayedSnapshot);
     if (outImmediateVisualChange) *outImmediateVisualChange = chromeOrStructDiff || animImmediate;
     return true;
 }
@@ -86,7 +96,7 @@ bool CaptionPresentationState::setHoverFreeze(bool frozen, bool& outThawedSnapsh
     if (!frozen && hasPendingFrozenSnapshot) {
         hasPendingFrozenSnapshot = false;
         displayedSnapshot = liveSnapshot;
-        textAnim.syncFromSegments(displayedSnapshot.segments, /*snapImmediate=*/false, displayedSnapshot.displayMode);
+        syncAnimatorWithSnapshot(*this, displayedSnapshot);
         outThawedSnapshot = true;
     }
     return true;

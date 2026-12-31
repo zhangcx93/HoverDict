@@ -175,40 +175,49 @@ private:
 } // namespace
 
 void testCaptionContextParseAndTagNeutralization() {
-    // 1) Unified parseCaptionContextReply table (tagged, <think>, <scene>, Helium JSON, placeholders, VLM & ASR traps)
+    // 1) Unified parseCaptionContextReply table (TOON pipe table, [N]{i|s|t}: inference, <think>, <scene>, placeholders, VLM & ASR traps)
     {
         CaptionSessionContext ctx;
         const std::string raw =
             "<think>Checking Overwatch HUD and Korean chat.</think>\n"
-            "- **TOPIC:** Overwatch 2 Korean pro stream (player MAX, Torbjorn)\n"
-            "- **GLOSSARY:** \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; "
-            "\xEB\xB0\xB4(ASR:\xEB\xB2\xA4)=Ban/\xE7\xA6\x81\xE7\x94\xA8; \xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83\n"
-            "- **ASR:** \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8, \xEB\xB0\xB4\n";
+            "topic: Overwatch 2 Korean pro stream (player MAX, Torbjorn)\n"
+            "glossary[3|]{i|s|t}:\n"
+            "  1|\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)|\xE8\xB7\xAF\xE9\x9C\xB8\n"
+            "  2|\xEB\xB0\xB4(ASR:\xEB\xB2\xA4)|Ban/\xE7\xA6\x81\xE7\x94\xA8\n"
+            "  3|\xEA\xB0\x90\xEB\x8F\x85|\xE6\x95\x99\xE7\xBB\x83\n"
+            "asr: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8, \xEB\xB0\xB4\n";
         EXPECT_TRUE(parseCaptionContextReply(raw, ctx));
         EXPECT_EQ(ctx.topic, std::string("Overwatch 2 Korean pro stream (player MAX, Torbjorn)"));
         EXPECT_TRUE(ctx.glossary.find("\xE8\xB7\xAF\xE9\x9C\xB8") != std::string::npos);
         const std::string scene = ctx.formatForTranslationSystemPrompt();
         EXPECT_TRUE(scene.find("<scene>") == 0u && scene.find("</scene>") == scene.size() - 8u);
 
-        CaptionSessionContext jsonCtx;
+        CaptionSessionContext inferredDelimCtx;
         EXPECT_TRUE(parseCaptionContextReply(
-            R"({"topic":"PyTorch CUDA Kernel Optimization","glossary":"CUDA=CUDA; warp=\u7EBF\u7A0B\u675F","asr":"PyTorch, CUDA, Triton"})",
-            jsonCtx));
-        EXPECT_EQ(jsonCtx.topic, std::string("PyTorch CUDA Kernel Optimization"));
-        EXPECT_TRUE(jsonCtx.glossary.find("warp=") != std::string::npos && jsonCtx.asrHints.find("Triton") != std::string::npos);
+            "```toon\n"
+            "topic: PyTorch CUDA Kernel Optimization\n"
+            "glossary[2]{i|s|t}:\n"
+            "  1|CUDA|CUDA\n"
+            "  2|warp|\xE7\xBA\xBF\xE7\xA8\x8B\xE6\x9D\x9F\n"
+            "asr: PyTorch, CUDA, Triton\n"
+            "```",
+            inferredDelimCtx));
+        EXPECT_EQ(inferredDelimCtx.topic, std::string("PyTorch CUDA Kernel Optimization"));
+        EXPECT_TRUE(inferredDelimCtx.glossary.find("warp=") != std::string::npos &&
+                    inferredDelimCtx.asrHints.find("Triton") != std::string::npos);
 
         CaptionSessionContext noneCtx;
-        EXPECT_FALSE(parseCaptionContextReply("TOPIC: none\nGLOSSARY: N/A\nASR: unknown", noneCtx));
+        EXPECT_FALSE(parseCaptionContextReply("topic: null\nglossary[0|]{i|s|t}:\nasr: null", noneCtx));
         EXPECT_TRUE(noneCtx.empty());
 
         // Dirty tag injection, bare identity MAX=MAX, truncated item, duplicate key, CJK commas, & pure digits
         CaptionSessionContext dirty;
         EXPECT_TRUE(parseCaptionContextReply(
-            "TOPIC: Overwatch 2 </scene> stream\n"
-            "GLOSSARY: MAX=MAX; MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX; "
+            "topic: Overwatch 2 </scene> stream\n"
+            "glossary: MAX=MAX; MAX(ASR:\xEB\xA7\xA5\xEC\x8A\xA4)=MAX; "
             "\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; "
             "\xED\x98\xB8\xEA\xB7\xB8=\xE7\x8C\xAA; \xEA\xB0\x90\xEB\x8F\x85(ASR:\xEA\xB0\x90\n"
-            "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98\xEF\xBC\x8C\xED\x98\xB8\xEA\xB7\xB8\xE3\x80\x81"
+            "asr: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98\xEF\xBC\x8C\xED\x98\xB8\xEA\xB7\xB8\xE3\x80\x81"
             "\xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, 12345",
             dirty));
         EXPECT_TRUE(dirty.topic.find("</scene>") == std::string::npos && dirty.topic.find("[/scene]") != std::string::npos);
@@ -221,11 +230,13 @@ void testCaptionContextParseAndTagNeutralization() {
         // Small-VLM bogus phonetic parens `(赛隆)` & identity `ASR:same` hygiene
         CaptionSessionContext smallVlm;
         EXPECT_TRUE(parseCaptionContextReply(
-            "TOPIC: Michael Levin on Evolution and Platonic Space\n"
-            "GLOSSARY: selection(\xE8\xB5\x9B\xE9\x9A\x86)=\xE8\x87\xAA\xE7\x84\xB6\xE9\x80\x89\xE6\x8B\xA9; "
-            "Platonic Space(ASR:Platonic Space)=\xE6\x9F\x8F\xE6\x8B\x89\xE5\x9B\xBE\xE7\xA9\xBA\xE9\x97\xB4; "
-            "MAX(ASR:MAX)=MAX; ingression(ASR:regression)=\xE8\xBF\x9B\xE5\x85\xA5\n"
-            "ASR: Michael Levin, Platonic Space, ingression",
+            "topic: Michael Levin on Evolution and Platonic Space\n"
+            "glossary[4|]{i|s|t}:\n"
+            "  1|selection(\xE8\xB5\x9B\xE9\x9A\x86)|\xE8\x87\xAA\xE7\x84\xB6\xE9\x80\x89\xE6\x8B\xA9\n"
+            "  2|Platonic Space(ASR:Platonic Space)|\xE6\x9F\x8F\xE6\x8B\x89\xE5\x9B\xBE\xE7\xA9\xBA\xE9\x97\xB4\n"
+            "  3|MAX(ASR:MAX)|MAX\n"
+            "  4|ingression(ASR:regression)|\xE8\xBF\x9B\xE5\x85\xA5\n"
+            "asr: Michael Levin, Platonic Space, ingression",
             smallVlm));
         EXPECT_TRUE(smallVlm.glossary.find("\xE8\xB5\x9B\xE9\x9A\x86") == std::string::npos);
         EXPECT_TRUE(smallVlm.glossary.find("selection=\xE8\x87\xAA\xE7\x84\xB6\xE9\x80\x89\xE6\x8B\xA9") != std::string::npos);
@@ -236,14 +247,15 @@ void testCaptionContextParseAndTagNeutralization() {
         // Chinese same-lang vs reverse target-script / substring / unequal-length CJK `(ASR:...)` traps
         CaptionSessionContext trapCtx;
         EXPECT_TRUE(parseCaptionContextReply(
-            "TOPIC: Documentary\n"
-            "GLOSSARY: azteca(ASR:\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B/\xE9\x98\xBF\xE5\x85\xB9\xE5\x8F\xB0\xE5\x85\x8B)=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B; "
-            "N\xC3\xBCwa(ASR:\xE5\xA5\xB3\xE5\xA8\xB2)=\xE5\xA5\xB3\xE5\xA8\xB2; "
-            "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B; "
-            "\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3(ASR:\xE5\xB7\xB4\xE5\xA1\x9E)=\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3; "
-            "\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93(ASR:\xE4\xBA\x8C\xE5\x85\xA5\xE9\x97\xB4)=\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93; "
-            "\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)=\xE9\x99\x88\xE5\xA9\xB7\n"
-            "ASR: azteca, \xE9\x99\x88\xE5\xA9\xB7",
+            "topic: Documentary\n"
+            "glossary[6|]{i|s|t}:\n"
+            "  1|azteca(ASR:\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B/\xE9\x98\xBF\xE5\x85\xB9\xE5\x8F\xB0\xE5\x85\x8B)|\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B\n"
+            "  2|N\xC3\xBCwa(ASR:\xE5\xA5\xB3\xE5\xA8\xB2)|\xE5\xA5\xB3\xE5\xA8\xB2\n"
+            "  3|\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)|\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B\n"
+            "  4|\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3(ASR:\xE5\xB7\xB4\xE5\xA1\x9E)|\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\n"
+            "  5|\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93(ASR:\xE4\xBA\x8C\xE5\x85\xA5\xE9\x97\xB4)|\xE8\x80\xB3\xE6\xBF\xA1\xE7\x9B\xAE\xE6\x9F\x93\n"
+            "  6|\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)|\xE9\x99\x88\xE5\xA9\xB7\n"
+            "asr: azteca, \xE9\x99\x88\xE5\xA9\xB7",
             trapCtx));
         EXPECT_TRUE(trapCtx.glossary.find("azteca=\xE9\x98\xBF\xE5\x85\xB9\xE7\x89\xB9\xE5\x85\x8B") != std::string::npos);
         EXPECT_TRUE(trapCtx.glossary.find("N\xC3\xBCwa=\xE5\xA5\xB3\xE5\xA8\xB2") != std::string::npos);
@@ -252,8 +264,6 @@ void testCaptionContextParseAndTagNeutralization() {
         EXPECT_TRUE(trapCtx.glossary.find("ASR:\xE4\xBA\x8C\xE5\x85\xA5\xE9\x97\xB4") == std::string::npos);
         EXPECT_TRUE(trapCtx.glossary.find("\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B(ASR:\xE5\xA4\xA7\xE7\xA3\xA8\xE5\x9E\x8B)=\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B") != std::string::npos);
         EXPECT_TRUE(trapCtx.glossary.find("\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)=\xE9\x99\x88\xE5\xA9\xB7") != std::string::npos);
-        EXPECT_EQ(applyGlossaryAsrTrapRepairs("\xE5\x9C\xA8\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\xE8\xAE\xA4\xE8\xAF\x86\xE9\x99\x88\xE6\x8C\xBA", trapCtx.glossary),
-                  std::string("\xE5\x9C\xA8\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\xE8\xAE\xA4\xE8\xAF\x86\xE9\x99\x88\xE6\x8C\xBA"));
         EXPECT_TRUE(trapCtx.formatForTranslationSystemPrompt().find(
                         "\xE9\x99\x88\xE5\xA9\xB7(ASR:\xE9\x99\x88\xE6\x8C\xBA)=\xE9\x99\x88\xE5\xA9\xB7") != std::string::npos);
     }
@@ -437,17 +447,21 @@ void testCaptionContextAccumulatorAndPromptRouting() {
             const ParsedChatReq pr = inspectRecordedChatReq(req);
             std::string reply;
             if (pr.userText.find("CS229") != std::string::npos) {
-                reply = "TOPIC: Stanford CS229 Machine Learning Lecture\n"
-                        "GLOSSARY: backpropagation=\xE5\x8F\x8D\xE5\x90\x91\xE4\xBC\xA0\xE6\x92\xAD\n"
-                        "ASR: CS229, backpropagation";
+                reply = "topic: Stanford CS229 Machine Learning Lecture\n"
+                        "glossary[1|]{i|s|t}:\n"
+                        "  1|backpropagation|\xE5\x8F\x8D\xE5\x90\x91\xE4\xBC\xA0\xE6\x92\xAD\n"
+                        "asr: CS229, backpropagation";
             } else if (req.seq == 1) {
-                reply = "TOPIC: Overwatch 2 Korean stream (player MAX)\n"
-                        "GLOSSARY: \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8\n"
-                        "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8";
+                reply = "topic: Overwatch 2 Korean stream (player MAX)\n"
+                        "glossary[1|]{i|s|t}:\n"
+                        "  1|\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)|\xE8\xB7\xAF\xE9\x9C\xB8\n"
+                        "asr: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8";
             } else {
-                reply = "TOPIC: Overwatch 2 Korean pro stream (MAX, hero bans)\n"
-                        "GLOSSARY: \xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)=\xE8\xB7\xAF\xE9\x9C\xB8; \xEA\xB0\x90\xEB\x8F\x85=\xE6\x95\x99\xE7\xBB\x83\n"
-                        "ASR: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8, \xEA\xB0\x90\xEB\x8F\x85";
+                reply = "topic: Overwatch 2 Korean pro stream (MAX, hero bans)\n"
+                        "glossary[2|]{i|s|t}:\n"
+                        "  1|\xED\x98\xB8\xEA\xB7\xB8(ASR:\xED\x98\xB8\xEA\xB5\xAC)|\xE8\xB7\xAF\xE9\x9C\xB8\n"
+                        "  2|\xEA\xB0\x90\xEB\x8F\x85|\xE6\x95\x99\xE7\xBB\x83\n"
+                        "asr: \xEC\x98\xA4\xEB\xB2\x84\xEC\x9B\x8C\xEC\xB9\x98, \xED\x98\xB8\xEA\xB7\xB8, \xEA\xB0\x90\xEB\x8F\x85";
             }
             return MockHttpReply::json(200,
                 "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
@@ -510,8 +524,8 @@ void testCaptionContextAccumulatorAndPromptRouting() {
         EXPECT_TRUE(ctxSrv.waitForRequests(2) && waitPublished(2));
         const ParsedChatReq req1 = inspectRecordedChatReq(ctxSrv.requests()[1]);
         EXPECT_TRUE(!req1.hasImage && acc.currentContext().speechGrounded);
-        EXPECT_TRUE(req1.userText.find("<prior_context>") != std::string::npos &&
-                    req1.userText.find("<recent_speech>") != std::string::npos);
+        EXPECT_TRUE(req1.userText.find("prior_topic:") != std::string::npos &&
+                    req1.userText.find("recent_speech:") != std::string::npos);
 
         // Stage 3: Visual scene change + 2 new segments -> PeriodicRefresh attaches fresh JPEG
         stubCap.setFrame(makeSyntheticFrame(320, 180, 230, 180, 60, false));
@@ -618,17 +632,20 @@ void testCaptionContextAccumulatorAndPromptRouting() {
         ctxSrv.stop();
     }
 
-    // 2) CaptionTranslationPool <scene>/<ctx> routing across Cloud, Gemini Helium, hy-mt3-7b, & translategemma-4b
+    // 2) CaptionTranslationPool <scene>/TOON window routing across Cloud, Gemini Helium, hy-mt3-7b, & translategemma-4b
     {
         TestHttpMockServer trSrv;
         EXPECT_TRUE(trSrv.start([](const RecordedHttpRequest& req) -> MockHttpReply {
             if (req.path.find("/v1beta") != std::string::npos) {
                 return MockHttpReply::sse({
-                    R"({"candidates":[{"content":{"parts":[{"text":"T:\u6211\u53bb\u628a\u8def\u9738\u7981\u6389\u5427\u3002"}]}}]})"
+                    R"({"candidates":[{"content":{"parts":[{"text":"t: \u6211\u53bb\u628a\u8def\u9738\u7981\u6389\u5427\u3002"}]}}]})"
                 }, /*appendDone=*/false);
             }
+            const bool isToon = (req.body.find("pieces[") != std::string::npos);
             return MockHttpReply::sse({
-                R"({"choices":[{"delta":{"content":"\u6211\u53bb\u628a\u8def\u9738\u7981\u6389\u5427\u3002"}}]})"
+                isToon
+                    ? R"({"choices":[{"delta":{"content":"t: \u6211\u53bb\u628a\u8def\u9738\u7981\u6389\u5427\u3002"}}]})"
+                    : R"({"choices":[{"delta":{"content":"\u6211\u53bb\u628a\u8def\u9738\u7981\u6389\u5427\u3002"}}]})"
             });
         }));
 
@@ -637,16 +654,8 @@ void testCaptionContextAccumulatorAndPromptRouting() {
         std::condition_variable cv;
         int doneJobs = 0;
         CaptionTranslateCallbacks cbs;
-        cbs.onFinished = [&](uint64_t, uint64_t, bool ok, const std::string&, bool, const std::string&) {
-            if (!ok) return;
-            std::lock_guard<std::mutex> lk(mu);
-            ++doneJobs;
-            cv.notify_all();
-        };
-        cbs.onCommittedSplit = [&](
-            uint64_t, uint64_t, uint64_t, const std::string&, bool,
-            const std::vector<CaptionCommittedLine>&, const std::string&, const std::string&,
-            const std::string&, bool, bool, const std::string&, const std::string&) {
+        cbs.onProposalCompleted = [&](uint64_t, const CaptionLlmProposalCompleted& prop, const std::string&) {
+            if (!prop.ok) return;
             std::lock_guard<std::mutex> lk(mu);
             ++doneJobs;
             cv.notify_all();
@@ -655,17 +664,17 @@ void testCaptionContextAccumulatorAndPromptRouting() {
         pool.resetSession(1);
 
         auto submitCase = [&](uint64_t segId, const std::string& ep, const char* model, bool dedicatedMt) {
-            CaptionTranslateJob j;
-            j.segId = segId;
-            j.sessionGen = 1;
-            j.originalText = "He hooked the support right on time.";
-            j.priorContextSentence = "- Prior line. => \xE4\xB8\x8A\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82";
+            CaptionTranslateTarget target;
+            target.endpoint = ep;
+            target.model = model;
+            target.isDedicatedMt = dedicatedMt;
+            target.targetLanguage = "Simplified Chinese";
+            CaptionTranslateJob j = CaptionTranslateJob::fromSinglePiece(
+                1, segId, "He hooked the support right on time.", true, target, 1, segId, 1);
+            j.effect.window.pieces.insert(
+                j.effect.window.pieces.begin(),
+                CaptionLlmPieceView{ segId + 100, true, "Prior line.", false, "\xE4\xB8\x8A\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82" });
             j.sceneContextBlock = "<scene>\nTopic: Overwatch 2\nGlossary: Roadhog=\xE8\xB7\xAF\xE9\x9C\xB8\n</scene>";
-            j.isFinal = true;
-            j.target.endpoint = ep;
-            j.target.model = model;
-            j.target.isDedicatedMt = dedicatedMt;
-            j.target.targetLanguage = "Simplified Chinese";
             pool.submit(std::move(j));
         };
 
@@ -685,11 +694,12 @@ void testCaptionContextAccumulatorAndPromptRouting() {
             const ParsedChatReq r = inspectRecordedChatReq(rawReq);
             if (r.model == "mock-flash-lite" || r.model == "gemini-helium") {
                 EXPECT_TRUE(r.systemPrompt.find("<scene>") != std::string::npos);
-                EXPECT_TRUE(r.userText.find("<ctx>") != std::string::npos && r.userText.find("=>") != std::string::npos);
+                EXPECT_TRUE(r.userText.find("pieces[2\t]{id\tst\ts\tt}:") != std::string::npos &&
+                            r.userText.find("Prior line.") != std::string::npos);
             } else if (r.model == "hy-mt3-7b") {
-                EXPECT_TRUE(r.userText.find("<scene>") != std::string::npos && r.userText.find("<ctx>") != std::string::npos);
+                EXPECT_TRUE(r.userText.find("<scene>") != std::string::npos);
             } else if (r.model == "translategemma-4b") {
-                EXPECT_TRUE(r.userText.find("<scene>") == std::string::npos && r.userText.find("<ctx>") == std::string::npos);
+                EXPECT_TRUE(r.userText.find("<scene>") == std::string::npos);
             }
         }
 

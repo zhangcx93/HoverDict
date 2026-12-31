@@ -2,10 +2,11 @@
 
 #include "ai/model_manager.h"
 #include "audio/audio_capture.h"
+#include "caption/caption_center.h"
 #include "caption/caption_client.h"
 #include "caption/caption_context.h"
 #include "caption/caption_fallback_pipeline.h"
-#include "caption/caption_reconciler.h"
+#include "caption/caption_stage2_coordinator.h"
 #include "caption/caption_translator.h"
 #include "caption/caption_types.h"
 #include "caption/local_speech_stream.h"
@@ -21,7 +22,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 namespace hoverdict {
@@ -99,13 +99,15 @@ private:
     void rotateClearCancelLocked();
     void flushDueSpeculativeTranslations();
 
+    void syncCenterRouteLocked(CaptionDisplayMode mode, bool allowTranslate, uint64_t nowMs = 0);
     void configureTranslationPoolLocked();
     void pushRealtimeContext(const CaptionSessionContext& ctx);
-    void submitTranslationActions(uint64_t gen,
-                                  const AppConfig& cfg,
-                                  const ResolvedCaptionRoute& route,
-                                  CaptionDisplayMode mode,
-                                  const std::vector<RealtimeSegmentAction>& actions);
+    void dispatchLlmEffects(uint64_t gen,
+                            const AppConfig& cfg,
+                            const ResolvedCaptionRoute& route,
+                            CaptionDisplayMode mode,
+                            const std::vector<CaptionLlmEffect>& effects,
+                            bool anyPieceFinalized = false);
     void handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate& update);
     void handleRealtimeSessionBoundary(uint64_t gen);
     void handleRealtimeFallbackToRest(uint64_t gen, const std::string& reason);
@@ -126,11 +128,8 @@ private:
     bool routeResolved_ = false;
     bool wsFallbackForced_ = false;
     bool forceAsrReconnect_ = false;
-    bool pendingBackfillOnRouteResolve_ = false;
-    bool streamSameLang_ = false;
-    CaptionReconciler reconciler_;
-    CaptionSpeculativeGate specGate_;
-    std::unordered_set<uint64_t> mergeRetrySegIds_;
+    CaptionCenter center_;
+    LlmTranslationWatcher llmWatcher_{ center_ };
     std::string statusText_;
     bool isErrorStatus_ = false;
     CaptionErrorState errorState_;

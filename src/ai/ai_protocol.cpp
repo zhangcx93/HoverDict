@@ -1,12 +1,13 @@
 #include "ai/ai_internal.h"
 #include "audio/tts_lang.h"
 #include "common/i18n.h"
-#include "common/json_lite.h"
 #include "common/log.h"
+#include "common/toon.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
 
+#include <cstring>
 #include <unordered_set>
 
 namespace hoverdict {
@@ -444,30 +445,6 @@ double computeHighlightRelPos(const HighlightedText& sent, double fallbackRelPos
     return (static_cast<double>(sp.start) + sp.length * 0.5) / static_cast<double>(sent.text.size());
 }
 
-std::vector<std::pair<std::string, std::string>> parseRawAlignmentPairs(const JsonValue& arrVal) {
-    std::vector<std::pair<std::string, std::string>> pairs;
-    if (!arrVal.isArray()) return pairs;
-    const auto& arr = arrVal.asArray();
-    pairs.reserve(arr.size());
-    for (const auto& item : arr) {
-        std::string sVal, tVal;
-        if (item.isObject()) {
-            if (item.get("s").isString()) sVal = item.get("s").asString();
-            else if (item.get("src").isString()) sVal = item.get("src").asString();
-            else if (item.get("source").isString()) sVal = item.get("source").asString();
-            if (item.get("t").isString()) tVal = item.get("t").asString();
-            else if (item.get("tgt").isString()) tVal = item.get("tgt").asString();
-            else if (item.get("target").isString()) tVal = item.get("target").asString();
-        } else if (item.isArray() && item.asArray().size() >= 2 &&
-                   item.asArray()[0].isString() && item.asArray()[1].isString()) {
-            sVal = item.asArray()[0].asString();
-            tVal = item.asArray()[1].asString();
-        }
-        if (!sVal.empty() && !tVal.empty()) pairs.emplace_back(std::move(sVal), std::move(tVal));
-    }
-    return pairs;
-}
-
 std::string sanitizeAiDictDef(const std::string& rawDef) {
     if (rawDef.empty()) return {};
     std::string s;
@@ -661,67 +638,89 @@ bool isBareSingleWordEcho(const std::string& plainSent, const std::string& targe
     return !ks.empty() && ks == kw;
 }
 
-LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
+LlmToonParseStatus parseAiExplainToonDetailed(const std::string& rawLlm,
                                               const OcrHit& ocrHit,
                                               AiExplainResult& out,
                                               std::string* outDiagError,
                                               size_t* outRawAlignCount) {
     if (outRawAlignCount) *outRawAlignCount = 0;
-    JsonValue obj;
+    ToonDoc doc;
     bool wasSalvaged = false;
     std::string diag;
-    if (!parseLlmJsonObject(rawLlm, obj, &diag, &wasSalvaged) || !obj.isObject()) {
-        if (outDiagError) *outDiagError = diag.empty() ? "Invalid JSON object" : diag;
-        return LlmJsonParseStatus::InvalidJson;
+    if (!ToonDoc::parseLlm(rawLlm, doc, &diag, &wasSalvaged) || !doc.root().isObj()) {
+        if (outDiagError) *outDiagError = diag.empty() ? "Invalid TOON object" : diag;
+        return LlmToonParseStatus::InvalidToon;
     }
+    const ToonVal obj = doc.root();
 
     const bool isCompact = !obj.has("word") && !obj.has("context_meaning") && (obj.has("w") || obj.has("m"));
-    auto strField = [&](const char* fullK, const char* shortK) -> const JsonValue& {
+    auto fieldVal = [&](const char* fullK, const char* shortK) -> ToonVal {
         return (isCompact && !obj.has(fullK)) ? obj.get(shortK) : obj.get(fullK);
     };
-    const bool hasWordField = isCompact
-        ? (obj.has("w") && obj.get("w").isString())
-        : (obj.has("word") && obj.get("word").isString());
-    std::string rawWord = hasWordField ? strField("word", "w").asString() : ocrHit.word;
+    auto stripSpatialPrefix = [&](std::string s) -> std::string {
+        static constexpr const char* kTags[] = { "[CUR] ", "[above] ", "[below] " };
+        for (const char* tag : kTags) {
+            const size_t n = std::strlen(tag);
+            if (s.size() > n && s.compare(0, n, tag) == 0 && ocrHit.sentence.find(tag) == std::string::npos) {
+                return trimAscii(s.substr(n));
+            }
+        }
+        return s;
+    };
+    auto hasUnclosedDoubleBracket = [](const std::string& s) -> bool {
+        const size_t openPos = s.find("[[");
+        return openPos != std::string::npos && s.find("]]", openPos + 2) == std::string::npos;
+    };
+
+    const bool hasWordKey = isCompact ? obj.has("w") : obj.has("word");
+    const ToonVal wordVal = fieldVal("word", "w");
+    const bool wordExplicitlyNullOrEmpty = hasWordKey && (wordVal.isNull() || (wordVal.isStr() && trimAscii(wordVal.asStr()).empty()));
+    const std::string rawWord = (hasWordKey && !wordVal.isNull()) ? wordVal.asStr(false) : (wordExplicitlyNullOrEmpty ? std::string{} : ocrHit.word);
     std::string word = sanitizeAiWord(rawWord);
-    std::string rawLang = strField("lang", "l").isString() ? trimAscii(strField("lang", "l").asString()) : "";
-    std::string rawTypoOf = strField("typo_of", "y").isString() ? strField("typo_of", "y").asString() : "";
+    std::string rawLang = fieldVal("lang", "l").asStr();
+    std::string rawTypoOf = fieldVal("typo_of", "y").asStr(false);
     std::string typoOf = sanitizeAiWord(rawTypoOf);
-    std::string rawPhonetic = strField("phonetic", "p").isString() ? trimAscii(strField("phonetic", "p").asString()) : "";
-    std::string rawLemma = strField("lemma", "b").isString() ? trimAscii(strField("lemma", "b").asString()) : "";
-    std::string rawDictDef = strField("dict_def", "d").isString() ? strField("dict_def", "d").asString() : "";
+    std::string rawPhonetic = fieldVal("phonetic", "p").asStr();
+    std::string rawLemma = fieldVal("lemma", "b").asStr();
+    std::string rawDictDef = fieldVal("dict_def", "d").asStr(false);
 
     const bool hasSentField = isCompact ? obj.has("s") : obj.has("sentence");
     std::string sent = hasSentField
-        ? (strField("sentence", "s").isString() ? collapseSentenceLineBreaks(trimAscii(strField("sentence", "s").asString())) : "")
+        ? stripSpatialPrefix(collapseSentenceLineBreaks(fieldVal("sentence", "s").asStr()))
         : (isCompact ? std::string{} : collapseSentenceLineBreaks(trimAscii(ocrHit.sentence)));
-    bool hasInSentenceField = obj.has("in_sentence") && obj.get("in_sentence").isBool();
-    bool inSentence = hasInSentenceField ? obj.get("in_sentence").asBool(true) : (isCompact ? !sent.empty() : true);
+    bool hasInSentenceField = false;
+    bool inSentence = obj.getBool("in_sentence", isCompact ? !sent.empty() : true, &hasInSentenceField);
     if (isCompact && !hasInSentenceField) hasInSentenceField = true;
-    std::string trans = collapseSentenceLineBreaks(trimAscii(strField("translation", "t").asString()));
-    std::string hlTrans = trimAscii(obj.get("highlight_in_translation").asString());
-    std::string ctx = trimAscii(strField("context_meaning", "m").asString());
+    std::string trans = stripSpatialPrefix(collapseSentenceLineBreaks(fieldVal("translation", "t").asStr()));
+    std::string hlTrans = obj.getStr("highlight_in_translation");
+    std::string ctx = fieldVal("context_meaning", "m").asStr();
 
     std::string cleanDictDef = sanitizeAiDictDef(rawDictDef);
 
-    // Completeness guard for salvaged (truncated / tail-corrupted) JSON:
-    // accept lossless recovery (e.g. cut off inside `alignments` or `highlight_in_translation`),
+    // Completeness guard for salvaged (truncated / tail-corrupted) TOON:
+    // accept lossless recovery (e.g. cut off inside `alignments` or after `highlight_in_translation`),
     // but reject if core fields (`sentence` / `translation` or `context_meaning`) were cut off mid-generation.
+    const bool hasPostTransKey = obj.has("highlight_in_translation") || obj.has("alignments") || obj.has("a");
+    if (hasUnclosedDoubleBracket(sent) || (hasUnclosedDoubleBracket(trans) && !hasPostTransKey)) {
+        if (outDiagError) *outDiagError = "Truncated inside [[...]] highlight marker";
+        return LlmToonParseStatus::InvalidToon;
+    }
     if (wasSalvaged) {
         const bool expectedSentence = (hasInSentenceField && inSentence) ||
                                       (!hasInSentenceField && !sent.empty());
-        if (expectedSentence && (trans.empty() || (hasInSentenceField && !obj.has("sentence")))) {
+        const bool midTranslationCut = !isCompact && !hasPostTransKey && trans.find("[[") == std::string::npos;
+        if (expectedSentence && (trans.empty() || (hasInSentenceField && !hasSentField) || midTranslationCut)) {
             if (outDiagError) *outDiagError = "Truncated before sentence/translation completed";
-            return LlmJsonParseStatus::InvalidJson;
+            return LlmToonParseStatus::InvalidToon;
         }
         if (!expectedSentence && ctx.empty() && cleanDictDef.empty() && trans.empty()) {
             if (outDiagError) *outDiagError = "Truncated before context_meaning completed";
-            return LlmJsonParseStatus::InvalidJson;
+            return LlmToonParseStatus::InvalidToon;
         }
     }
 
     if (!word.empty()) out.word = word;
-    else if (hasWordField && trimAscii(rawWord).empty() && ocrHit.word.empty()) out.word.clear();
+    else if (wordExplicitlyNullOrEmpty && ocrHit.word.empty()) out.word.clear();
     else out.word = ocrHit.word;
 
     if (!typoOf.empty() && !out.word.empty()) {
@@ -749,9 +748,9 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
          containsWholeWordUnicode(plainSentPreview, out.typoOf))
             ? out.typoOf : out.word;
     // Respect the LLM's explicit `in_sentence` decision across all scripts/languages; only guard against
-    // degenerate single-word echo (or non-sentence OCR hover fallback when a non-schema model omitted both fields).
+    // degenerate single-word echo (or non-sentence OCR hover fallback when a model omitted both fields).
     const bool usedFallbackOcrSent =
-        ocrHit.found && !ocrHit.word.empty() && !ocrHit.hasSentenceContext && !obj.has("sentence") && !hasInSentenceField;
+        ocrHit.found && !ocrHit.word.empty() && !ocrHit.hasSentenceContext && !hasSentField && !hasInSentenceField;
     bool suppressSentence = (hasInSentenceField && !inSentence) || sent.empty() || usedFallbackOcrSent ||
         (!sentenceTargetWord.empty() && isBareSingleWordEcho(plainSentPreview, sentenceTargetWord));
     if (suppressSentence) {
@@ -761,8 +760,8 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
         hlTrans.clear();
     }
     if (sent.empty() && trans.empty() && ctx.empty() && cleanDictDef.empty() && rawPhonetic.empty()) {
-        if (outDiagError) *outDiagError = "Valid JSON with empty fields (no readable word)";
-        return LlmJsonParseStatus::EmptyResponse;
+        if (outDiagError) *outDiagError = "Valid TOON with empty fields (no readable word)";
+        return LlmToonParseStatus::EmptyResponse;
     }
 
     out.sentence = HighlightedText{};
@@ -772,8 +771,8 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
     const double ocrRelPos = rebaseRelPosForCleanedSentence(ocrHit, plainSentForRebase);
 
     std::vector<std::pair<std::string, std::string>> rawAlignPairs;
-    if (!suppressSentence && obj.has("alignments") && obj.get("alignments").isArray()) {
-        rawAlignPairs = parseRawAlignmentPairs(obj.get("alignments"));
+    if (!suppressSentence) {
+        rawAlignPairs = obj.getPairs("alignments", "a");
     }
     if (outRawAlignCount) *outRawAlignCount = rawAlignPairs.size();
 
@@ -1028,17 +1027,17 @@ LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
         }
     }
     out.ok = true;
-    return wasSalvaged ? LlmJsonParseStatus::OkSalvaged : LlmJsonParseStatus::Ok;
+    return wasSalvaged ? LlmToonParseStatus::OkSalvaged : LlmToonParseStatus::Ok;
 }
 
 } // namespace ai_detail
 
-bool parseAiExplainJson(const std::string& rawLlm,
+bool parseAiExplainToon(const std::string& rawLlm,
                         const OcrHit& ocrHit,
                         AiExplainResult& out) {
-    auto st = ai_detail::parseAiExplainJsonDetailed(rawLlm, ocrHit, out);
-    return st == ai_detail::LlmJsonParseStatus::Ok ||
-           st == ai_detail::LlmJsonParseStatus::OkSalvaged;
+    auto st = ai_detail::parseAiExplainToonDetailed(rawLlm, ocrHit, out);
+    return st == ai_detail::LlmToonParseStatus::Ok ||
+           st == ai_detail::LlmToonParseStatus::OkSalvaged;
 }
 
 } // namespace hoverdict

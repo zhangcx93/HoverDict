@@ -1,7 +1,7 @@
 #pragma once
 
 #include "audio/audio_codec.h"
-#include "caption/caption_reconciler.h"
+#include "caption/caption_text_format.h"
 #include "caption/speech_runtime.h"
 #include "caption/vad_chunker.h"
 #include "common/types.h"

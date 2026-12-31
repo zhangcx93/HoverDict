@@ -631,8 +631,22 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
         }
 
         ctx.mainWnd.setQueryAndTrigger("The ephemeral beauty of spring blossoms fades within days.", healthy);
-        qa::pumpMessages(healthy ? 2500 : 180);
-        rep.check("MainWindow sentence translation capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_11_main_sentence.png"));
+        if (healthy) {
+            for (int wait = 0; wait < 80; ++wait) {
+                qa::pumpMessages(100);
+                if (!ctx.mainWnd.isAiLoadingForQa()) break;
+            }
+            qa::pumpMessages(120);
+        } else {
+            qa::pumpMessages(180);
+        }
+        const std::string mainSentTr = ctx.mainWnd.displayedTranslationForQa();
+        const bool mainSentClean = !healthy || (!mainSentTr.empty() &&
+                                                mainSentTr.find("translation:") == std::string::npos &&
+                                                mainSentTr.find("alignments") == std::string::npos);
+        rep.check("MainWindow sentence translation capture",
+                  qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_11_main_sentence.png") && mainSentClean,
+                  healthy ? ("tr='" + mainSentTr + "'") : "");
 
         ctx.capture.invalidate();
         ctx.popup.handleDisplayOrDpiChange();
@@ -980,6 +994,8 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
 
     // 4) Steady-state leak stress test
     if (qa::qaSectionEnabled(ctx, "leak", false)) {
+        ctx.caption.shutdownBlocking();
+        qa::pumpMessages(600);
         runLeakStressQa(ctx, rep, samples);
     }
 

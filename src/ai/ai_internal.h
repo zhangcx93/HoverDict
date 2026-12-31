@@ -169,24 +169,23 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& params,
                                           CloudConnectorKind kind,
                                           const std::function<void(const std::string&)>& onDelta);
 
-// LLM protocol & prompt helpers (ai_protocol.cpp / ai_stream_json.cpp / ai_prompts.cpp)
+// LLM TOON protocol & prompt helpers (ai_protocol.cpp / ai_stream_toon.cpp / ai_prompts.cpp)
 double computeOcrWordRelPos(const OcrHit& hit);
 double computeHighlightRelPos(const HighlightedText& sent, double fallbackRelPos);
-std::vector<std::pair<std::string, std::string>> parseRawAlignmentPairs(const JsonValue& arrVal);
 
-enum class LlmJsonParseStatus {
+enum class LlmToonParseStatus {
     Ok = 0,
-    OkSalvaged,     // Recovered valid core fields from a truncated / tail-corrupted JSON object
-    EmptyResponse,  // Valid JSON object where the model intentionally reported no word/content
-    InvalidJson     // Could not extract/parse usable JSON
+    OkSalvaged,     // Recovered valid core fields from a truncated / tail-corrupted TOON document
+    EmptyResponse,  // Valid TOON object where the model intentionally reported no word/content
+    InvalidToon     // Could not decode usable TOON object
 };
 
-LlmJsonParseStatus parseAiExplainJsonDetailed(const std::string& rawLlm,
+LlmToonParseStatus parseAiExplainToonDetailed(const std::string& rawLlm,
                                               const OcrHit& ocrHit,
                                               AiExplainResult& out,
                                               std::string* outDiagError = nullptr,
                                               size_t* outRawAlignCount = nullptr);
-bool tryExtractPartialStreamingHoverJson(const std::string& accumulatedJson,
+bool tryExtractPartialStreamingHoverToon(const std::string& accumulatedToon,
                                          const std::string& fallbackWord,
                                          AiExplainResult& outPartial);
 struct FastTranslateStreamState {
@@ -196,17 +195,17 @@ struct FastTranslateStreamState {
     HighlightedText cleanedSentence;
     HighlightedText partialTranslation;
 };
-bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson,
+bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedToon,
                                               const std::string& targetWord,
                                               FastTranslateStreamState& outState);
-bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedJson,
+bool tryExtractStreamingFastTranslateProgress(const std::string& accumulatedToon,
                                               std::string& outContextMeaning,
                                               HighlightedText& outPartialTranslation);
-bool tryExtractPartialFastTranslateJson(const std::string& accumulatedJson,
+bool tryExtractPartialFastTranslateToon(const std::string& accumulatedToon,
                                         std::string& outContextMeaning);
 
 std::string buildPromptExamplesForHover(const std::string& targetLang, bool includeAlignments = true);
-std::string buildPromptExampleJson(const std::string& targetLang);
+std::string buildPromptExampleToon(const std::string& targetLang);
 std::string buildLocalHoverSystemPrompt(const std::string& targetLang,
                                         bool hasImage,
                                         const std::string& sourceHintLine,
@@ -249,7 +248,7 @@ std::string buildStandaloneContextSystemPrompt(const std::string& targetLang,
                                                const std::string& hoverExamples);
 std::string buildSplitTranslatorSystemPrompt(const std::string& targetLang,
                                              const std::string& dictGapRule,
-                                             const std::string& exampleJson);
+                                             const std::string& exampleToon);
 std::string buildDedicatedMtSentencePrompt(const std::string& targetLang,
                                            const std::string& markedSrc);
 void buildTextLookupPrompts(bool isCloud,
@@ -261,6 +260,13 @@ void buildTextLookupPrompts(bool isCloud,
                             const DictEntry* initialDict,
                             std::string& outSys,
                             std::string& outUser);
+void buildLeanHoverTranslatePrompts(const std::string& targetLang,
+                                    bool useCompactHelium,
+                                    const std::string& word,
+                                    const std::string& markedSentence,
+                                    const ScreenContext* screenCtx,
+                                    std::string& outSys,
+                                    std::string& outUser);
 const std::string& getAlignSystemPrompt();
 void buildParagraphPrompts(bool asVision,
                            bool useDedicatedMt,

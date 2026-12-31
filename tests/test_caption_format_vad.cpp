@@ -3,7 +3,7 @@
 
 #include "audio/audio_codec.h"
 #include "caption/caption_fallback_pipeline.h"
-#include "caption/caption_reconciler.h"
+#include "caption/caption_center.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_text_format.h"
 #include "caption/caption_translator.h"
@@ -95,69 +95,66 @@ void testCaptionTextFormatAndGlossaryInvariants() {
         EXPECT_TRUE(isPlausibleSpeechForAudioDuration(
             "\xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE4\xB8\x80\xE8\xB5\xB7\xE6\xB5\x8B\xE8\xAF\x95\xE5\xAD\x97\xE5\xB9\x95", "", 2.0));
 
-        // Authoritative finals & Stage-1 ASR transcripts stay verbatim without regex mutation
-        EXPECT_EQ(stabilizeFinalAgainstConvergedInterim(
-                      "\xE6\x88\x91\xE6\x9D\xA5\xE8\xA5\xBF\xE7\x8F\xAD\xE7\x89\x99 26 \xE5\xB9\xB4\xE4\xBA\x86",
-                      "\xE6\x88\x91\xE6\x9D\xA5\xE8\xA5\xBF\xE5\x8D\x96" "26\xE5\xB9\xB4\xE4\xBA\x86", 18u),
-                  std::string("\xE6\x88\x91\xE6\x9D\xA5\xE8\xA5\xBF\xE5\x8D\x96" "26\xE5\xB9\xB4\xE4\xBA\x86"));
-        EXPECT_EQ(stabilizeFinalAgainstConvergedInterim(
-                      "\xE5\x9C\xA8\xE5\xB7\xB4\xE5\xA1\x9E\xE7\xBD\x97\xE9\x82\xA3\xE8\xA1\x97\xE5\xA4\xB4\xE7\x9A\x84\xE8\xBF\x99\xE9\x97\xB4\xE8\x8F\x9C\xE5\xB8\x82\xE5\x9C\xBA\xE9\x87\x8C\xE3\x80\x82",
-                      "Venga, en Barcelona calle de esta en el mercado.", 10u),
-                  std::string("Venga, en Barcelona calle de esta en el mercado."));
-        EXPECT_EQ(applyGlossaryAsrTrapRepairs(
-                      "We use Hover Deck and flash attention in hover deck.",
-                      "HoverDict(ASR:Hover Deck)=\xE6\x82\xAC\xE8\xAF\x8D; FlashAttention(ASR:flash attention)=\xE9\x97\xAA\xE7\x94\xB5\xE6\xB3\xA8\xE6\x84\x8F\xE5\x8A\x9B"),
-                  std::string("We use Hover Deck and flash attention in hover deck."));
+        // Wire protocol artifact cleanup & post-activity turn continuity checks
+        EXPECT_EQ(stripWireProtocolArtifacts("spk:0 Hello {} world!"), std::string("Hello world!"));
+        EXPECT_TRUE(stripWireProtocolArtifacts("  * **Analyzing context**").empty());
+        EXPECT_TRUE(endsWithSentenceTerminalPunct("He said, \xE2\x80\x9CHello world.\xE2\x80\x9D"));
+        EXPECT_FALSE(endsWithSentenceTerminalPunct("Wait for it..."));
 
         EXPECT_FALSE(isDisjointPostActivityUtterance(
             "Flora. I wanted to become an explorer and I",
             "explorer first? I wanted to to become an explorer and I started sailing"));
         EXPECT_FALSE(isDisjointPostActivityUtterance("Peter reading those kinds of stories", "reading those kinds of stories."));
         EXPECT_TRUE(isDisjointPostActivityUtterance("Hello from turn one.", "Brand new second utterance"));
-        EXPECT_FALSE(isUnrelatedTurnRewrite(
-            "by default lazy. I give the book a six out of ten. Try eSIM from Saily. What's it good for?",
-            "default lazy. I give the book a 6 out of 10. Try eSIM from Saley. What's it good for?"));
-        EXPECT_TRUE(isUnrelatedTurnRewrite("Hallucinated sentence one. Hallucinated sentence two", "Actual spoken words."));
     }
 
-    // 3) advanceCommittedTurnCursor / sliceUncommittedTurnTail partition conservation & Helium/LocalLines delta parsing
+    // 3) projectCaptionOffsets & locateCaptionSegmentCuts (zero-heuristic LCS byte-offset projection & verbatim cuts)
     {
-        struct SliceCase { const char* committed; const char* fullAfterEdit; const char* tailHint; const char* wantTail; };
-        const SliceCase cases[] = {
-            { "Basically, managers said, \"Hey, interview our guy.\"",
-              "Basically, managers said, \"Hey, interview our guy.\" It'd be great.", "", "It'd be great." },
-            { "We're literally in the factory.",
-              "We are literally in the factory. And so I'm going into this one", "", "And so I'm going into this one" },
-            { "I give the book a six out of ten.",
-              "I give the book a 6 out of 10. Next chapter starts.", "Next chapter starts.", "Next chapter starts." },
-            { "Try the electronic SIM card or eSIM from Saily.",
-              "Try the electronic SIM card or eSIM from Saley. What is it good for?", "", "What is it good for?" },
-            { "Try the electronic SIM card or eSIM from Saily.",
-              "Try the electronic SIM card or eSIM from Saly. What is it good for?", "", "What is it good for?" },
-            { "Try the electronic SIM card or eSIM from Saily.",
-              "Try the electronic SIM card or eSIM from Sailey. What is it good for?", "", "What is it good for?" },
-            { "If you have a trip, try the electronic SIM card or eSIM from Saily.",
-              "Try the electronic SIM card or eSIM from Saley. What's it good for? Avoid roaming",
-              "What's it good for? Avoid roaming", "What's it good for? Avoid roaming" },
-            { "\xE5\x89\x8D\xE5\x8D\x8A\xE5\x8F\xA5\xE5\xB7\xB2\xE7\xBB\x8F\xE7\xBB\x93\xE6\x9D\x9F\xE3\x80\x82",
+        struct ProjCase { const char* oldFull; size_t oldCut; const char* newFull; const char* wantTail; };
+        const ProjCase cases[] = {
+            { "Basically, managers said, \"Hey, interview our guy.\" It'd",
+              52,
+              "Basically, managers said, \"Hey, interview our guy.\" It'd be great.",
+              "It'd be great." },
+            { "We're literally in the factory. And so",
+              32,
+              "We are literally in the factory. And so I'm going into this one",
+              "And so I'm going into this one" },
+            { "I give the book a six out of ten. Next chapter",
+              34,
+              "I give the book a 6 out of 10. Next chapter starts.",
+              "Next chapter starts." },
+            { "Try the electronic SIM card or eSIM from Saily. What is",
+              48,
+              "Try the electronic SIM card or eSIM from Saley. What is it good for?",
+              "What is it good for?" },
+            { "\xE5\x89\x8D\xE5\x8D\x8A\xE5\x8F\xA5\xE5\xB7\xB2\xE7\xBB\x8F\xE7\xBB\x93\xE6\x9D\x9F\xE3\x80\x82\xE7\xAC\xAC\xE4\xBA\x8C",
+              24,
               "\xE5\x89\x8D\xE5\x8D\x8A\xE5\x8F\xA5\xE5\xB7\xB2\xE7\xBB\x8F\xE7\xBB\x93\xE6\x9D\x9F\xE3\x80\x82\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B",
-              "", "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B" },
-            { "\xEC\x98\xA4\xEB\x8A\x98 \xEB\x82\xA0\xEC\x94\xA8\xEA\xB0\x80 \xEC\xA2\x8B\xEC\x95\x84\xEC\x9A\x94.",
+              "\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE5\xBC\x80\xE5\xA7\x8B" },
+            { "\xEC\x98\xA4\xEB\x8A\x98 \xEB\x82\xA0\xEC\x94\xA8\xEA\xB0\x80 \xEC\xA2\x8B\xEC\x95\x84\xEC\x9A\x94. \xEB\x8B\xA4\xEC\x9D\x8C",
+              28,
               "\xEC\x98\xA4\xEB\x8A\x98 \xEB\x82\xA0\xEC\x94\xA8\xEA\xB0\x80 \xEC\xA2\x8B\xEC\x95\x84\xEC\x9A\x94. \xEB\x8B\xA4\xEC\x9D\x8C \xEC\xA3\xBC\xEC\xA0\x9C\xEB\xA1\x9C \xEA\xB0\x91\xEC\x8B\x9C\xEB\x8B\xA4.",
-              "", "\xEB\x8B\xA4\xEC\x9D\x8C \xEC\xA3\xBC\xEC\xA0\x9C\xEB\xA1\x9C \xEA\xB0\x91\xEC\x8B\x9C\xEB\x8B\xA4." },
-            { "\xE8\xBD\xAE\xE5\x88\xB0\xE4\xBA\x86 Windows Vista\xE3\x80\x82",
-              "\xE8\xBD\xAE\xE5\x88\xB0\xE4\xBA\x86 Windows Vista \xE3\x80\x82\xE8\xBF\x99\xE6\xAC\xA1\xE8\xA7\xA6\xE5\x8F\x91\xE4\xBA\x86",
-              "", "\xE8\xBF\x99\xE6\xAC\xA1\xE8\xA7\xA6\xE5\x8F\x91\xE4\xBA\x86" }
+              "\xEB\x8B\xA4\xEC\x9D\x8C \xEC\xA3\xBC\xEC\xA0\x9C\xEB\xA1\x9C \xEA\xB0\x91\xEC\x8B\x9C\xEB\x8B\xA4." }
         };
-        for (const auto& sc : cases) {
-            const std::vector<CaptionCommittedLine> lines{ { sc.committed, "TR" } };
-            const size_t cur = countUtf8Codepoints(normalizeCaptionCompareKey(sc.committed));
-            const std::string anc = buildCommittedTurnAnchor(lines);
-            const size_t cut = findUncommittedTurnTailByteOffset(sc.fullAfterEdit, cur, anc, sc.tailHint);
-            EXPECT_TRUE(cut <= std::strlen(sc.fullAfterEdit));
-            EXPECT_EQ(sliceUncommittedTurnTail(sc.fullAfterEdit, cur, anc, sc.tailHint), std::string(sc.wantTail));
+        for (const auto& pc : cases) {
+            const std::string newStr(pc.newFull);
+            const auto mapped = projectCaptionOffsets(pc.oldFull, newStr, { pc.oldCut });
+            EXPECT_EQ(mapped.size(), static_cast<size_t>(1));
+            const size_t cut = skipCaptionWhitespace(newStr, mapped[0]);
+            EXPECT_EQ(newStr.substr(cut), std::string(pc.wantTail));
         }
-        EXPECT_EQ(sliceUncommittedTurnTail("from every tenth peck", 2, "unmatchedanchor"), std::string("every tenth peck"));
+
+        std::vector<size_t> cuts;
+        EXPECT_TRUE(locateCaptionSegmentCuts(
+            "First sentence. Second sentence. Tail words",
+            { { "First sentence.", "S1", false }, { "Second sentence.", "S2", false } },
+            cuts));
+        EXPECT_EQ(cuts.size(), static_cast<size_t>(2));
+        EXPECT_FALSE(locateCaptionSegmentCuts(
+            "First sentence. Second sentence.",
+            { { "Invented non-verbatim prefix.", "S1", false } },
+            cuts));
     }
 }
 
@@ -223,72 +220,63 @@ void testCaptionStreamAlignAndLanguageInvariants() {
                       std::string(sc.want));
         }
 
-        CaptionReconciler flowRec;
-        const auto p1 = flowRec.prepareTurnContext(false, 1000);
-        flowRec.finalizeSegment(p1.targetSegmentId, parseCaptionProtocolText("O: In modern cloud comp\nT: ZH", CaptionDisplayMode::Bilingual), 1500, false, false);
-        const auto p2 = flowRec.prepareTurnContext(true, 2800);
-        EXPECT_TRUE(p2.extendingExistingSegment && p2.targetSegmentId == p1.targetSegmentId);
-        flowRec.finalizeSegment(p2.targetSegmentId, parseCaptionProtocolText("O: In modern cloud computing.\nT: ZH.", CaptionDisplayMode::Bilingual), 3100, true, false, true);
-        EXPECT_FALSE(flowRec.prepareTurnContext(false, 4200).extendingExistingSegment);
-        EXPECT_TRUE(flowRec.prepareTurnContext(false, 15000).rollingContextBlock.empty());
+        CaptionCenter flowRec("Simplified Chinese", CaptionDisplayMode::Bilingual, true);
+        ResolvedCaptionRoute fbRoute; fbRoute.kind = CaptionRouteKind::SinglePassCloudAudio;
+        const auto p1 = flowRec.reserveTurn(false, 1000);
+        CaptionTurnOutcome out1; out1.ok = true;
+        out1.finalTurn = parseCaptionProtocolText("O: In modern cloud comp\nT: ZH", CaptionDisplayMode::Bilingual);
+        reconcileCompletedFallbackChunk(flowRec, p1, false, CaptionDisplayMode::Bilingual, fbRoute, out1, 1500);
+        const auto p2 = flowRec.reserveTurn(true, 2800);
+        EXPECT_TRUE(p2.extendedExisting && p2.pieceId == p1.pieceId);
+        CaptionTurnOutcome out2; out2.ok = true;
+        out2.finalTurn = parseCaptionProtocolText("O: In modern cloud computing.\nT: ZH.", CaptionDisplayMode::Bilingual);
+        reconcileCompletedFallbackChunk(flowRec, p2, true, CaptionDisplayMode::Bilingual, fbRoute, out2, 3100);
+        EXPECT_FALSE(flowRec.reserveTurn(false, 4200).extendedExisting);
+        EXPECT_TRUE(flowRec.buildRecentFinalizedSourcePrompt(2, 180, 0, 20000, 12000).empty());
     }
 
-    // 3) Target-language purity (untagged Latin/HanTraditional require BCP-47 or Stage-2 [SAME]), embedded brands, & code-switch
+    // 3) Structured BCP-47 metadata subtag matching (zero content-based language guessing)
     {
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("Hello everyone, let's check how this works.", "English"));
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("Hola amigos, vamos a ver esto.", "English"));
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("\xC2\xBF""C\xC3\xB3mo est\xC3\xA1n todos hoy?", "Spanish"));
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("Bonjour \xC3\xA0 tous, c'est tr\xC3\xA8s bien.", "French"));
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("Wir m\xC3\xBCssen das heute f\xC3\xBCr alle pr\xC3\xBC" "fen.", "German"));
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("Merhaba arkada\xC5\x9Flar, bug\xC3\xBCn \xC3\xA7ok g\xC3\xBCzel.", "Turkish"));
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\xA3\xE7\x9C\x9F\xE4\xB8\x8D\xE9\x8C\xAF\xE3\x80\x82", "Traditional Chinese"));
-        EXPECT_TRUE(captionVerifiedApiSameLanguage("en", "English", "Hello everyone, let's check how this works."));
-        EXPECT_TRUE(captionVerifiedApiSameLanguage("es", "Spanish", "\xC2\xBF""C\xC3\xB3mo est\xC3\xA1n todos hoy?"));
-        EXPECT_TRUE(captionVerifiedApiSameLanguage("zh-Hant", "Traditional Chinese", "\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\xA3\xE7\x9C\x9F\xE4\xB8\x8D\xE9\x8C\xAF\xE3\x80\x82"));
+        EXPECT_EQ(canonicalizeCaptionLanguageTag("Simplified Chinese"), std::string("zh-hans"));
+        EXPECT_EQ(canonicalizeCaptionLanguageTag("Traditional Chinese"), std::string("zh-hant"));
+        EXPECT_EQ(canonicalizeCaptionLanguageTag("English"), std::string("en"));
+        EXPECT_EQ(canonicalizeCaptionLanguageTag("Spanish"), std::string("es"));
 
-        EXPECT_TRUE(captionTextAlreadyPureTargetLang(
-            "\xE6\x88\x91\xE4\xBB\xAC\xE9\xA6\x96\xE5\x85\x88\xE5\xB0\x86\xE7\x9B\xAE\xE5\x85\x89\xE6\x94\xBE\xE5\x9C\xA8\xE4\xBA\x86 Windows 98 \xE4\xB8\x8A, \xE7\x8E\xB0\xE6\x9C\x89\xE8\xB5\x84\xE6\x96\x99\xE6\x98\xBE\xE7\xA4\xBA Windows XP \xE4\xB9\x9F\xE6\x94\xAF\xE6\x8C\x81\xE3\x80\x82",
-            "Simplified Chinese"));
-        EXPECT_TRUE(captionTextAlreadyPureTargetLang(
-            "\xE5\x9C\xA8\xE7\xB3\xBB\xE7\xBB\x9F\xE4\xB8\x80\xE4\xB8\xAA\xE5\x90\x8D\xE5\x8F\xAB Microsoft IME \xE7\x9A\x84\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95\xE7\xBB\x84\xE4\xBB\xB6\xE9\x87\x8C\xE3\x80\x82",
-            "Simplified Chinese"));
-        EXPECT_TRUE(captionTextAlreadyPureTargetLang(
-            "\xE5\x9C\xA8""Win32\xE5\x92\x8C""macOS\xE4\xB8\x8A\xE6\xB5\x8B\xE8\xAF\x95""DDR5\xE5\x86\x85\xE5\xAD\x98\xE4\xB8\x8E""IPv4\xE5\x8D\x8F\xE8\xAE\xAE\xE3\x80\x82",
-            "Simplified Chinese"));
-        EXPECT_TRUE(captionTextAlreadyPureTargetLang(
-            "\xE8\x87\xB3\xE5\xB0\x91\xE4\xB8\x8D\xE7\x94\xA8\xE6\x80\x80\xE7\x96\x91\xE8\x87\xAA\xE5\xB7\xB1\xE6\x98\xAF\xE4\xB8\x8D\xE6\x98\xAF\xE9\x81\x87\xE5\x88\xB0\xE4\xBB\x80\xE4\xB9\x88 bug \xE4\xBA\x86\xE3\x80\x82",
-            "Simplified Chinese"));
-        EXPECT_TRUE(captionTextAlreadyPureTargetLang(
-            "\xE8\xBD\xAE\xE5\x88\xB0\xE4\xBA\x86 Windows Vista\xE3\x80\x82\xE8\xBF\x99\xE6\xAC\xA1\xE5\x9C\xA8 Windows Aero \xE5\x92\x8C DirectX \xE4\xB8\x8A\xE6\x9B\xB4\xE6\x96\xB0\xE4\xBA\x86 Vista \xE7\x95\x8C\xE9\x9D\xA2\xE3\x80\x82",
-            "Simplified Chinese"));
-        EXPECT_TRUE(captionTextAlreadyPureTargetLang("\xE7\x94\xA8 benchmark", "Simplified Chinese"));
-        EXPECT_FALSE(captionTextAlreadyPureTargetLang("\xE8\xBF\x99\xE4\xB8\xAA feature in Python is awesome", "Simplified Chinese"));
-        EXPECT_TRUE(captionVerifiedApiSameLanguage("zh", "Simplified Chinese", "\xE4\xBB\x8A\xE5\xA4\xA9\xE7\x94\xA8 AI \xE5\x92\x8C GPU \xE5\x8A\xA0\xE9\x80\x9F\xE3\x80\x82"));
-        EXPECT_FALSE(captionVerifiedApiSameLanguage("zh", "Simplified Chinese", "\xE8\xBF\x99\xE4\xB8\xAA feature in Python is awesome"));
-        EXPECT_FALSE(captionVerifiedApiSameLanguage("en", "English", "Okay \xE4\xBB\x8A\xE5\xA4\xA9\xE6\x88\x91\xE4\xBB\xAC\xE8\xAE\xB2 transformers"));
-
-        EXPECT_FALSE(isUntranslatedCaptionEcho("YouTube", "YouTube", "Simplified Chinese"));
-        EXPECT_FALSE(isUntranslatedCaptionEcho("Python 3.12", "Python 3.12", "Simplified Chinese"));
-        EXPECT_TRUE(isUntranslatedCaptionEcho("Hello world", "Hello world", "Simplified Chinese"));
+        EXPECT_TRUE(captionLanguageTagsMatch("zh", "Simplified Chinese"));
+        EXPECT_TRUE(captionLanguageTagsMatch("zh-CN", "Simplified Chinese"));
+        EXPECT_FALSE(captionLanguageTagsMatch("zh-Hant", "Simplified Chinese"));
+        EXPECT_TRUE(captionLanguageTagsMatch("zh-TW", "Traditional Chinese"));
+        EXPECT_TRUE(captionLanguageTagsMatch("en-US", "English"));
+        EXPECT_FALSE(captionLanguageTagsMatch("es", "English"));
+        EXPECT_FALSE(captionLanguageTagsMatch("", "Simplified Chinese"));
         EXPECT_TRUE(isSameLanguageCaptionSentinel("[SAME]") && !isSameLanguageCaptionSentinel("Same"));
 
-        bool stZh = true;
-        EXPECT_TRUE(evaluateCaptionTurnSameLanguage("", "Simplified Chinese", "CCD \xE5\x92\x8C IOD", false, stZh));
-        EXPECT_TRUE(evaluateCaptionTurnSameLanguage("", "Simplified Chinese", "5950X", false, stZh));
-        EXPECT_TRUE(evaluateCaptionTurnSameLanguage("ja", "Simplified Chinese", "\xE6\x9C\x9F\xE5\xBE\x85", true, stZh));
-        EXPECT_FALSE(evaluateCaptionTurnSameLanguage("ja", "Simplified Chinese", "\xE6\x9C\x9F\xE5\xBE\x85\xE3\x81\x97\xE3\x81\xA6", true, stZh));
-        stZh = true;
-        EXPECT_FALSE(evaluateCaptionTurnSameLanguage("", "Simplified Chinese", "Hello", false, stZh));
-        EXPECT_FALSE(stZh);
-        EXPECT_FALSE(evaluateCaptionTurnSameLanguage("ja", "Simplified Chinese", "\xE6\x9C\x9F\xE5\xBE\x85", true, stZh));
+        // Untagged transcripts remain Unknown polarity until ASR BCP-47 metadata or LLM response classifies them
+        CaptionCenter center("Simplified Chinese", CaptionDisplayMode::Bilingual, true);
+        CaptionAsrTurnUpdated untagged;
+        untagged.turnId = 1;
+        untagged.text = "\xE6\x88\x91\xE4\xBB\xAC\xE9\xA6\x96\xE5\x85\x88\xE6\xB5\x8B\xE8\xAF\x95 Windows XP \xE6\x94\xAF\xE6\x8C\x81\xE3\x80\x82";
+        untagged.isFinal = true;
+        untagged.nowMs = 100;
+        const auto& st1 = center.onAsrUpdated(untagged);
+        EXPECT_EQ(st1.pieces.size(), static_cast<size_t>(1));
+        if (!st1.pieces.empty()) {
+            EXPECT_TRUE(st1.pieces[0].translation.polarity == CaptionPolarity::Unknown);
+            EXPECT_TRUE(st1.pieces[0].needsLlmTranslation(CaptionDisplayMode::Bilingual, "Simplified Chinese", true));
+        }
 
-        bool stEn = false;
-        EXPECT_FALSE(evaluateCaptionTurnSameLanguage("", "English", "Welcome back to the live session.", true, stEn));
-        EXPECT_TRUE(evaluateCaptionTurnSameLanguage("en", "English", "Welcome back to the live session.", true, stEn));
-        EXPECT_TRUE(stEn);
-        EXPECT_TRUE(evaluateCaptionTurnSameLanguage("en", "English", "Neural architecture.", false, stEn));
-        EXPECT_FALSE(evaluateCaptionTurnSameLanguage("es", "English", "Vale", false, stEn));
-        EXPECT_FALSE(stEn);
+        CaptionAsrTurnUpdated taggedSame;
+        taggedSame.turnId = 2;
+        taggedSame.text = "\xE4\xBB\x8A\xE5\xA4\xA9\xE7\x94\xA8 AI \xE5\x92\x8C GPU \xE5\x8A\xA0\xE9\x80\x9F\xE3\x80\x82";
+        taggedSame.language = "zh";
+        taggedSame.isFinal = true;
+        taggedSame.nowMs = 200;
+        const auto& st2 = center.onAsrUpdated(taggedSame);
+        EXPECT_EQ(st2.pieces.size(), static_cast<size_t>(2));
+        if (st2.pieces.size() == 2u) {
+            EXPECT_TRUE(st2.pieces[1].translation.polarity == CaptionPolarity::SameLanguage);
+            EXPECT_FALSE(st2.pieces[1].needsLlmTranslation(CaptionDisplayMode::Bilingual, "Simplified Chinese", true));
+        }
     }
 }
 

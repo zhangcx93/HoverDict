@@ -13,103 +13,20 @@ using namespace ai_detail;
 
 double defaultTemperatureForSchema(AiJsonSchemaKind schema, bool hasAudio = false) {
     if (hasAudio) return 0.0;
-    return (schema == AiJsonSchemaKind::None ||
-            schema == AiJsonSchemaKind::CaptionLiveDelta ||
-            schema == AiJsonSchemaKind::CaptionLocalLines) ? 0.1 : 0.0;
+    return (schema == AiJsonSchemaKind::None) ? 0.1 : 0.0;
 }
 
 enum class SchemaFieldType {
-    String = 0, Boolean = 1, AlignmentArray = 2, CaptionOpEnum = 3,
-    CaptionLinesArray = 4, CaptionLocalLinesArray = 5
+    String = 0, Boolean = 1
 };
 struct SchemaFieldSpec { const char* name; SchemaFieldType type; };
 struct SchemaSpec { const char* name; const SchemaFieldSpec* fields; size_t count; };
 
 const SchemaSpec* getSchemaSpec(AiJsonSchemaKind kind) {
-    static constexpr SchemaFieldSpec kHoverFields[] = {
-        { "word", SchemaFieldType::String }, { "lang", SchemaFieldType::String },
-        { "typo_of", SchemaFieldType::String },
-        { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
-        { "dict_def", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
-        { "in_sentence", SchemaFieldType::Boolean }, { "sentence", SchemaFieldType::String },
-        { "translation", SchemaFieldType::String }, { "highlight_in_translation", SchemaFieldType::String },
-        { "alignments", SchemaFieldType::AlignmentArray }
-    };
-    static constexpr SchemaFieldSpec kHoverNoTypoFields[] = {
-        { "word", SchemaFieldType::String }, { "lang", SchemaFieldType::String },
-        { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
-        { "dict_def", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
-        { "in_sentence", SchemaFieldType::Boolean }, { "sentence", SchemaFieldType::String },
-        { "translation", SchemaFieldType::String }, { "highlight_in_translation", SchemaFieldType::String }
-    };
-    static constexpr SchemaFieldSpec kHoverLocalTypoFields[] = {
-        { "context_meaning", SchemaFieldType::String },
-        { "typo_of", SchemaFieldType::String }, { "word", SchemaFieldType::String },
-        { "lang", SchemaFieldType::String },
-        { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
-        { "dict_def", SchemaFieldType::String },
-        { "in_sentence", SchemaFieldType::Boolean }, { "sentence", SchemaFieldType::String },
-        { "translation", SchemaFieldType::String }, { "highlight_in_translation", SchemaFieldType::String }
-    };
-    static constexpr SchemaFieldSpec kWordFields[] = {
-        { "word", SchemaFieldType::String }, { "lang", SchemaFieldType::String },
-        { "typo_of", SchemaFieldType::String },
-        { "phonetic", SchemaFieldType::String }, { "lemma", SchemaFieldType::String },
-        { "dict_def", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
-        { "sentence", SchemaFieldType::String }, { "translation", SchemaFieldType::String },
-        { "highlight_in_translation", SchemaFieldType::String }, { "alignments", SchemaFieldType::AlignmentArray }
-    };
-    static constexpr SchemaFieldSpec kSentFields[] = {
-        { "translation", SchemaFieldType::String }, { "context_meaning", SchemaFieldType::String },
-        { "alignments", SchemaFieldType::AlignmentArray }
-    };
-    static constexpr SchemaFieldSpec kFastHoverTransFields[] = {
-        { "context_meaning", SchemaFieldType::String },
-        { "in_sentence", SchemaFieldType::Boolean },
-        { "sentence", SchemaFieldType::String },
-        { "translation", SchemaFieldType::String },
-        { "highlight_in_translation", SchemaFieldType::String }
-    };
-    static constexpr SchemaFieldSpec kAlignFields[] = { { "a", SchemaFieldType::AlignmentArray } };
-    static constexpr SchemaFieldSpec kPingFields[]  = { { "ok", SchemaFieldType::Boolean } };
-    static constexpr SchemaFieldSpec kCaptionDeltaFields[] = {
-        { "merge_prev", SchemaFieldType::Boolean },
-        { "completed", SchemaFieldType::CaptionLinesArray },
-        { "live_op", SchemaFieldType::CaptionOpEnum },
-        { "live_t", SchemaFieldType::String }
-    };
-    static constexpr SchemaFieldSpec kCaptionLocalLinesFields[] = {
-        { "same_lang", SchemaFieldType::Boolean },
-        { "merge_prev", SchemaFieldType::Boolean },
-        { "lines", SchemaFieldType::CaptionLocalLinesArray }
-    };
-
-    static constexpr SchemaSpec kHover{ "hover_explain", kHoverFields, 12 };
-    static constexpr SchemaSpec kHoverFast{ "hover_explain_fast", kHoverFields, 11 };
-    static constexpr SchemaSpec kHoverFastNoTypo{ "hover_explain_fast_notypo", kHoverNoTypoFields, std::size(kHoverNoTypoFields) };
-    static constexpr SchemaSpec kHoverLocalTypo{ "hover_explain_local_typo", kHoverLocalTypoFields, std::size(kHoverLocalTypoFields) };
-    static constexpr SchemaSpec kFastHoverTrans{ "fast_hover_translate", kFastHoverTransFields, std::size(kFastHoverTransFields) };
-    static constexpr SchemaSpec kStage1{ "vision_stage1", kHoverFields, 9 };
-    static constexpr SchemaSpec kWord{ "word_explain", kWordFields, std::size(kWordFields) };
-    static constexpr SchemaSpec kSent{ "sentence_translate", kSentFields, std::size(kSentFields) };
-    static constexpr SchemaSpec kAlign{ "word_align", kAlignFields, std::size(kAlignFields) };
+    static constexpr SchemaFieldSpec kPingFields[] = { { "ok", SchemaFieldType::Boolean } };
     static constexpr SchemaSpec kPing{ "ping_reply", kPingFields, std::size(kPingFields) };
-    static constexpr SchemaSpec kCaptionDelta{ "caption_live_delta", kCaptionDeltaFields, std::size(kCaptionDeltaFields) };
-    static constexpr SchemaSpec kCaptionLocalLines{ "caption_local_lines", kCaptionLocalLinesFields, std::size(kCaptionLocalLinesFields) };
-
     switch (kind) {
-        case AiJsonSchemaKind::HoverExplain:           return &kHover;
-        case AiJsonSchemaKind::HoverExplainFast:       return &kHoverFast;
-        case AiJsonSchemaKind::HoverExplainFastNoTypo: return &kHoverFastNoTypo;
-        case AiJsonSchemaKind::HoverExplainLocalTypo:  return &kHoverLocalTypo;
-        case AiJsonSchemaKind::FastHoverTranslate:     return &kFastHoverTrans;
-        case AiJsonSchemaKind::VisionStage1:       return &kStage1;
-        case AiJsonSchemaKind::WordExplain:        return &kWord;
-        case AiJsonSchemaKind::SentenceTranslate:  return &kSent;
-        case AiJsonSchemaKind::WordAlign:          return &kAlign;
-        case AiJsonSchemaKind::Ping:               return &kPing;
-        case AiJsonSchemaKind::CaptionLiveDelta:   return &kCaptionDelta;
-        case AiJsonSchemaKind::CaptionLocalLines:  return &kCaptionLocalLines;
+        case AiJsonSchemaKind::Ping: return &kPing;
         default: return nullptr;
     }
 }
@@ -121,7 +38,6 @@ JsonValue buildStructuredSchema(AiJsonSchemaKind kind, bool geminiDialect) {
     const char* kObj = geminiDialect ? "OBJECT" : "object";
     const char* kStr = geminiDialect ? "STRING" : "string";
     const char* kBool = geminiDialect ? "BOOLEAN" : "boolean";
-    const char* kArr = geminiDialect ? "ARRAY" : "array";
 
     JsonValue schema = JsonValue::object();
     schema["type"] = kObj;
@@ -132,53 +48,7 @@ JsonValue buildStructuredSchema(AiJsonSchemaKind kind, bool geminiDialect) {
     JsonValue order = JsonValue::array();
     for (size_t i = 0; i < spec->count; ++i) {
         JsonValue f = JsonValue::object();
-        if (spec->fields[i].type == SchemaFieldType::Boolean) {
-            f["type"] = kBool;
-        } else if (spec->fields[i].type == SchemaFieldType::CaptionOpEnum) {
-            f["type"] = kStr;
-            JsonValue en = JsonValue::array();
-            en.push_back("append");
-            en.push_back("replace");
-            en.push_back("keep");
-            en.push_back("already_target_lang");
-            f["enum"] = std::move(en);
-        } else if (spec->fields[i].type == SchemaFieldType::CaptionLinesArray ||
-                   spec->fields[i].type == SchemaFieldType::CaptionLocalLinesArray) {
-            const bool requireNonEmptyOrig =
-                (spec->fields[i].type == SchemaFieldType::CaptionLocalLinesArray) && !geminiDialect;
-            JsonValue itemProps = JsonValue::object();
-            JsonValue oProp = JsonValue::object(); oProp["type"] = kStr;
-            if (requireNonEmptyOrig) oProp["minLength"] = 1;
-            JsonValue tProp = JsonValue::object(); tProp["type"] = kStr;
-            itemProps["o"] = std::move(oProp);
-            itemProps["t"] = std::move(tProp);
-            JsonValue itemReq = JsonValue::array();
-            itemReq.push_back("o"); itemReq.push_back("t");
-            JsonValue itemSchema = JsonValue::object();
-            itemSchema["type"] = kObj;
-            if (!geminiDialect) itemSchema["additionalProperties"] = false;
-            itemSchema["properties"] = std::move(itemProps);
-            itemSchema["required"] = itemReq;
-            if (geminiDialect) itemSchema["propertyOrdering"] = std::move(itemReq);
-            f["type"] = kArr;
-            f["items"] = std::move(itemSchema);
-        } else if (spec->fields[i].type == SchemaFieldType::AlignmentArray) {
-            JsonValue itemProps = JsonValue::object();
-            JsonValue sProp = JsonValue::object(); sProp["type"] = kStr; itemProps["s"] = std::move(sProp);
-            JsonValue tProp = JsonValue::object(); tProp["type"] = kStr; itemProps["t"] = std::move(tProp);
-            JsonValue itemReq = JsonValue::array(); itemReq.push_back("s"); itemReq.push_back("t");
-            JsonValue itemSchema = JsonValue::object();
-            itemSchema["type"] = kObj;
-            if (!geminiDialect) itemSchema["additionalProperties"] = false;
-            itemSchema["properties"] = std::move(itemProps);
-            itemSchema["required"] = itemReq;
-            if (geminiDialect) itemSchema["propertyOrdering"] = std::move(itemReq);
-            f["type"] = kArr;
-            if (geminiDialect) f["maxItems"] = 64;
-            f["items"] = std::move(itemSchema);
-        } else {
-            f["type"] = kStr;
-        }
+        f["type"] = (spec->fields[i].type == SchemaFieldType::Boolean) ? kBool : kStr;
         props[spec->fields[i].name] = std::move(f);
         req.push_back(spec->fields[i].name);
         if (geminiDialect) order.push_back(spec->fields[i].name);
@@ -279,12 +149,8 @@ JsonValue buildGeminiNativePayload(const ChatCallRequest& req,
         genCfg["temperature"] = defaultTemperatureForSchema(req.schema, hasAud);
     }
 
-    if (req.schema != AiJsonSchemaKind::None) {
+    if (schemaUsesJsonFormat(req.schema)) {
         if (isHelium) {
-            // Gemini Helium injects +310..405 billable input tokens for `responseSchema` (plus pretty-printed
-            // whitespace output bloat) and +67 tokens for `responseMimeType`. On text calls, Helium obeys
-            // prompt-only minified JSON cleanly with th=0; on Vision/Audio calls, keeping `application/json`
-            // (without `responseSchema`) suppresses 140..500 hidden vision thinking tokens (13x ROI).
             if (hasImg || hasAud) {
                 genCfg["responseMimeType"] = "application/json";
             }
@@ -400,14 +266,11 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
         }
     }
 
-    if (req.schema != AiJsonSchemaKind::None && !omitResponseFormat) {
+    if (schemaUsesJsonFormat(req.schema) && !omitResponseFormat) {
         const bool supportsStrictJsonSchema =
             (kind == CloudConnectorKind::OpenAiNative) ||
-            (kind == CloudConnectorKind::Bailian &&
-             req.schema != AiJsonSchemaKind::CaptionLiveDelta &&
-             req.schema != AiJsonSchemaKind::CaptionLocalLines) ||
-            (kind == CloudConnectorKind::GenericOpenAi &&
-             (isLocalEndpointUrl(req.endpoint) || req.schema == AiJsonSchemaKind::CaptionLocalLines));
+            (kind == CloudConnectorKind::Bailian) ||
+            (kind == CloudConnectorKind::GenericOpenAi && isLocalEndpointUrl(req.endpoint));
         if (supportsStrictJsonSchema && !omitJsonSchema && req.schema != AiJsonSchemaKind::GenericJson) {
             JsonValue fmt = buildOpenAiJsonSchemaResponseFormat(req.schema);
             if (fmt.isObject()) payload["response_format"] = std::move(fmt);
@@ -486,10 +349,7 @@ JsonValue buildOllamaNativePayload(const ChatCallRequest& req, bool stream, bool
     payload["model"] = req.model;
     payload["stream"] = stream;
     if (includeThink) payload["think"] = (thinkLevel && thinkLevel[0] != '\0') ? JsonValue(thinkLevel) : JsonValue(false);
-    const bool allowStreamingSchema =
-        req.schema == AiJsonSchemaKind::CaptionLocalLines ||
-        req.schema == AiJsonSchemaKind::CaptionLiveDelta;
-    if ((!stream || allowStreamingSchema) && req.schema != AiJsonSchemaKind::None && !omitResponseFormat) {
+    if (!stream && schemaUsesJsonFormat(req.schema) && !omitResponseFormat) {
         if (!omitJsonSchema && req.schema != AiJsonSchemaKind::GenericJson) {
             JsonValue schemaObj = buildStructuredSchema(req.schema, false);
             if (schemaObj.isObject()) payload["format"] = std::move(schemaObj);

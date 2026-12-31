@@ -3,7 +3,7 @@
 
 #include "audio/audio_codec.h"
 #include "audio/tts_cloud.h"
-#include "caption/caption_reconciler.h"
+#include "caption/caption_center.h"
 #include "caption/realtime_caption_session.h"
 #include "common/json_lite.h"
 #include "common/utf8.h"
@@ -40,7 +40,8 @@ struct RealtimeSessionHarness {
     RealtimeCaptionSession session;
     mutable std::mutex mu;
     std::condition_variable cv;
-    CaptionReconciler rec;
+    CaptionCenter rec;
+    LlmTranslationWatcher watcher{ rec };
     std::vector<CaptionTurnUpdate> turns;
     std::vector<std::string> interims, finals, txSetups, txPokes, promotes;
     size_t externalTransActions = 0;
@@ -50,20 +51,22 @@ struct RealtimeSessionHarness {
     ~RealtimeSessionHarness() { shutdown(); }
 
     RealtimeCaptionCallbacks makeCallbacks() {
+        rec.configure("Simplified Chinese",
+                      expectTranslation ? CaptionDisplayMode::Bilingual : CaptionDisplayMode::OriginalOnly,
+                      expectTranslation);
         RealtimeCaptionCallbacks cbs;
         cbs.onTurnUpdate = [this](const CaptionTurnUpdate& u) {
             std::lock_guard<std::mutex> lk(mu);
-            std::vector<RealtimeSegmentAction> acts;
-            rec.applyTurnUpdate(u, platform::monotonicMs(), expectTranslation, acts);
-            externalTransActions += acts.size();
-            turns.push_back(u);
-            cv.notify_all();
+            rec.setRouteCapability(expectTranslation);
+            rec.applyTurnUpdate(u, platform::monotonicMs());
+            for (const auto& ef : watcher.drainEffects()) if (ef.kind != CaptionLlmEffectKind::Cancel) ++externalTransActions;
+            turns.push_back(u); cv.notify_all();
         };
         cbs.onInterimTranscript = [this](const std::string& t) { std::lock_guard<std::mutex> lk(mu); interims.push_back(t); cv.notify_all(); };
         cbs.onFinalTranscript = [this](const std::string& t) { std::lock_guard<std::mutex> lk(mu); finals.push_back(t); cv.notify_all(); };
         cbs.onSessionBoundary = [this]() {
             std::lock_guard<std::mutex> lk(mu);
-            ++boundaries; rec.sealOpenRealtimeTurn(platform::monotonicMs(), expectTranslation); cv.notify_all();
+            ++boundaries; rec.setRouteCapability(expectTranslation); rec.sealOpenTurns(platform::monotonicMs()); cv.notify_all();
         };
         cbs.onWireTrace = [this](const std::string& tag, const std::string& payload) {
             std::lock_guard<std::mutex> lk(mu);
@@ -75,11 +78,10 @@ struct RealtimeSessionHarness {
         return cbs;
     }
 
-    void startGemini(RealtimeStreamKind kind = RealtimeStreamKind::GeminiLiveTranscribe,
-                     uint64_t softTok = 0, uint64_t hardTok = 0, uint64_t stallMs = 0,
-                     uint64_t vocabAgeMs = 0, const std::string& prompt = {}, const std::string& targetLang = "zh-Hans") {
-        RealtimeSessionConfig cfg;
-        cfg.kind = kind; cfg.endpoint = srv.httpBaseUrl() + "/v1beta"; cfg.apiKey = "test-key";
+    void startGemini(RealtimeStreamKind kind = RealtimeStreamKind::GeminiLiveTranscribe, uint64_t softTok = 0,
+                     uint64_t hardTok = 0, uint64_t stallMs = 0, uint64_t vocabAgeMs = 0,
+                     const std::string& prompt = {}, const std::string& targetLang = "zh-Hans") {
+        RealtimeSessionConfig cfg; cfg.kind = kind; cfg.endpoint = srv.httpBaseUrl() + "/v1beta"; cfg.apiKey = "test-key";
         cfg.initialPromptHint = prompt; cfg.targetLanguageCode = targetLang;
         cfg.freshRolloverSoftTokens = softTok; cfg.freshRolloverHardTokens = hardTok;
         cfg.stallWatchdogMs = stallMs; cfg.vocabRefreshMinAgeMs = vocabAgeMs;
@@ -1013,14 +1015,18 @@ void testOpenAiRealtimeSessionInvariants() {
                 if (sent || msg.find("input_audio_buffer.append") == std::string::npos) continue;
                 sent = true;
                 sendTextBatch(cc, {
-                    "{\"type\":\"conversation.item.input_audio_transcription.text\",\"language\":\"en\",\"text\":\"Real-time \",\"stash\":\"speech\"}",
-                    "{\"type\":\"response.text.delta\",\"delta\":\"\xE5\xAE\x9E\xE6\x97\xB6\"}",
-                    "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"language\":\"en\",\"transcript\":\"Real-time speech.\"}",
-                    "{\"type\":\"response.text.done\",\"text\":\"\xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE3\x80\x82\"}",
-                    "{\"type\":\"response.done\",\"response\":{\"usage\":{\"total_tokens\":180}}}",
-                    "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"language\":\"zh\",\"transcript\":\"\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C\"}",
-                    "{\"type\":\"response.text.done\",\"text\":\"\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C\"}",
-                    "{\"type\":\"response.done\",\"response\":{\"usage\":{\"total_tokens\":260}}}"
+                    "{\"type\":\"input_audio_buffer.committed\",\"item_id\":\"it_1\"}",
+                    "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}",
+                    "{\"type\":\"conversation.item.input_audio_transcription.text\",\"item_id\":\"it_1\",\"language\":\"en\",\"text\":\"Real-time speech\",\"stash\":\"\xEF\xBC\x8C\xE6\x88\x91\xE3\x80\x82\"}",
+                    "{\"type\":\"response.text.delta\",\"response_id\":\"resp_1\",\"delta\":\"\xE5\xAE\x9E\xE6\x97\xB6\"}",
+                    "{\"type\":\"response.text.done\",\"response_id\":\"resp_1\",\"text\":\"\xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE3\x80\x82\"}",
+                    "{\"type\":\"response.done\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"total_tokens\":180}}}",
+                    "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"it_1\",\"language\":\"en\",\"transcript\":\"Real-time speech.\"}",
+                    "{\"type\":\"response.done\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"total_tokens\":180}}}",
+                    "{\"type\":\"input_audio_buffer.committed\",\"item_id\":\"it_2\"}",
+                    "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"item_id\":\"it_2\",\"language\":\"zh\",\"transcript\":\"\xE8\xBF\x99\xE4\xB8\xAA\xE7\x89\x9B\xE8\x82\x89\xE5\x90\x83\xE5\x87\xBA\xE6\x9D\xA5\xE5\xBE\x88\xE6\x9A\x96\"}",
+                    "{\"type\":\"response.text.done\",\"response_id\":\"resp_2\",\"text\":\"\xE8\xBF\x99\xE4\xB8\xAA\xE7\x89\x9B\xE8\x82\x89\xE5\x90\x83\xE5\x87\xBA\xE5\xBE\x88\xE6\x9A\x96\xE5\x92\x8C\"}",
+                    "{\"type\":\"response.done\",\"response\":{\"id\":\"resp_2\",\"usage\":{\"total_tokens\":260}}}"
                 });
             }
         }));
@@ -1030,11 +1036,12 @@ void testOpenAiRealtimeSessionInvariants() {
         cfg.initialGlossaryHint = "Glossary (use these exact translations when heard): HoverDict -> \xE6\x82\xAC\xE8\xAF\x8D";
         h.session.start(cfg, h.makeCallbacks());
         h.pushVoiced(300); EXPECT_TRUE(h.waitForFinals(2)); h.shutdown();
-        EXPECT_TRUE(sawTextOnlyModality.load() && h.externalTransActions == 0u && h.rec.segments().size() == 2u);
-        if (h.rec.segments().size() == 2u) {
-            EXPECT_EQ(h.rec.segments()[0].original, std::string("Real-time speech."));
-            EXPECT_EQ(h.rec.segments()[0].translation, std::string("\xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE3\x80\x82"));
-            EXPECT_TRUE(h.rec.segments()[1].original == "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C" && h.rec.segments()[1].translation.empty());
+        const auto ltSegs = h.rec.segments();
+        EXPECT_TRUE(sawTextOnlyModality.load() && h.externalTransActions == 0u && ltSegs.size() == 2u);
+        if (ltSegs.size() == 2u) {
+            EXPECT_EQ(ltSegs[0].original, std::string("Real-time speech."));
+            EXPECT_EQ(ltSegs[0].translation, std::string("\xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE3\x80\x82"));
+            EXPECT_TRUE(ltSegs[1].original == "\xE8\xBF\x99\xE4\xB8\xAA\xE7\x89\x9B\xE8\x82\x89\xE5\x90\x83\xE5\x87\xBA\xE6\x9D\xA5\xE5\xBE\x88\xE6\x9A\x96" && ltSegs[1].sameLanguage && ltSegs[1].translation.empty());
         }
     }
 }

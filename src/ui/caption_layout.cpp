@@ -556,7 +556,8 @@ CaptionSegmentDisplayLines resolveCaptionSegmentDisplayLines(
     out.origIsPrimary = (mode == CaptionDisplayMode::OriginalOnly) ||
                         (mode == CaptionDisplayMode::Bilingual &&
                          out.translationText.empty() &&
-                         seg.sameLanguage);
+                         seg.sameLanguage &&
+                         (!seg.streaming || seg.sourceFinalized || seg.asrProvenSame));
     return out;
 }
 

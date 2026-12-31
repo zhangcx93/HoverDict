@@ -66,6 +66,8 @@ public:
     void cancelPendingAiLoading();
     std::string displayedHeadword() const { return !dict_.headword.empty() ? dict_.headword : currentQuery_; }
     const std::string& displayedTypoOriginal() const { return dict_.typoOriginal; }
+    const std::string& displayedTranslationForQa() const { return ai_.translation.text; }
+    bool isAiLoadingForQa() const { return aiLoading_; }
     void onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart);
     void setSpeaking(uint64_t gen, bool speaking);
     void setLiveCaptionActive(bool active);

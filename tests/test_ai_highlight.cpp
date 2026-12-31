@@ -3,7 +3,7 @@
 #include "ai/ai_client.h"
 #include "ai/ai_internal.h"
 #include "ai/ai_pipeline.h"
-#include "common/json_lite.h"
+#include "common/toon.h"
 #include "common/types.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
@@ -154,26 +154,26 @@ void checkParseAndGroundingTable() {
 
     struct GroundRow {
         const OcrHit* hit;
-        const char* json;
+        const char* toon;
         bool wantHasSent;
         bool wantNonEmptyTrans;
         const char* wantSentEq;
     };
     const GroundRow kGroundRows[] = {
-        { &bannerHit, R"({"word":"Silicon","lang":"en","context_meaning":"硅","in_sentence":true,"sentence":"so yeah, Helium didn't even last a day before the [[Silicon]] hype started.","translation":"所以氦在[[硅]]热潮开始前都没撑过一天。","highlight_in_translation":"硅"})", false, false, "" },
-        { &bannerHit, R"({"word":"Silicon","lang":"en","context_meaning":"硅","in_sentence":true,"sentence":"Gemini barely had 24 hours before the [[Silicon]] hype started.","translation":"Gemini 在[[硅]]热潮开始前只撑了24小时。","highlight_in_translation":"硅"})", false, false, "" },
-        { &bannerHit, R"({"word":"Silicon","lang":"en","context_meaning":"硅","in_sentence":true,"sentence":"The new Gemini [[Silicon]] model launched today.","translation":"全新的 Gemini [[Silicon]] 模型今天发布了。","highlight_in_translation":"Silicon"})", true, true, "The new Gemini Silicon model launched today." },
-        { &bulletHit, R"({"word":"Silicon","lang":"en","context_meaning":"硅","in_sentence":true,"sentence":"so yeah, Helium didn't even last a day before the [[Silicon]] hype started.","translation":"所以氦在[[硅]]热潮开始前都没撑过一天。","highlight_in_translation":"硅"})", true, false, bulletHit.sentence.c_str() },
-        { &cjkBanner, R"({"word":"硅","lang":"zh","context_meaning":"silicon","in_sentence":true,"sentence":"所以[[硅]]热潮开始前甚至都没撑过一天。","translation":"So before the [[silicon]] hype even started.","highlight_in_translation":"silicon"})", false, false, "" },
-        { &chatJa, R"({"word":"お医者","lang":"ja","phonetic":"おいしゃ","context_meaning":"兽医","in_sentence":true,"sentence":"お[[医者]]さんが入ってきて注射だと察した猫","translation":"察觉到[[兽医]]进来了要打针的猫","highlight_in_translation":"兽医"})", true, true, "お医者さんが入ってきて注射だと察した猫" },
-        { &multiJa, R"({"word":"もしかして","lang":"ja","phonetic":"もしかして /moshikashite/","dict_def":"adv. 莫非","context_meaning":"莫非","in_sentence":true,"sentence":"[[もしかして]]熊猫太郎？","translation":"[[莫非]]是熊猫太郎？","highlight_in_translation":"莫非"})", true, true, "もしかして熊猫太郎？" },
-        { &multiJa, R"({"word":"もしかして","lang":"ja","phonetic":"moshikashite","dict_def":"adv. 莫非","context_meaning":"莫非","in_sentence":true,"sentence":"[[もしかして]]今日は雨が降るのかな？","translation":"[[莫非]]今天要下雨吗？","highlight_in_translation":"莫非"})", true, false, multiJa.sentence.c_str() },
-        { &longMixed, R"({"word":"試して","lang":"ja","phonetic":"ためして","lemma":"試す","dict_def":"v. 尝试","context_meaning":"试用","in_sentence":true,"sentence":"Protenix (open source) に基づく新しいタンパク質構造予測モデルが公開されたので早速[[試して]]みた。","translation":"基于 Protenix (open source) 的新蛋白质结构预测模型公开了，所以立刻[[试用]]了一下。","highlight_in_translation":"试用"})", true, true, "" },
-        { &shortChatLine, R"({"word":"なんで","lang":"ja","phonetic":"なんで","dict_def":"adv. 为什么","context_meaning":"为什么","in_sentence":true,"sentence":"[[なんで]]？","translation":"[[为什么]]？","highlight_in_translation":"为什么"})", true, true, "なんで？" }
+        { &bannerHit, "word: Silicon\nlang: en\ncontext_meaning: 硅\nin_sentence: true\nsentence: so yeah, Helium didn't even last a day before the [[Silicon]] hype started.\ntranslation: 所以氦在[[硅]]热潮开始前都没撑过一天。\nhighlight_in_translation: 硅", false, false, "" },
+        { &bannerHit, "word: Silicon\nlang: en\ncontext_meaning: 硅\nin_sentence: true\nsentence: Gemini barely had 24 hours before the [[Silicon]] hype started.\ntranslation: Gemini 在[[硅]]热潮开始前只撑了24小时。\nhighlight_in_translation: 硅", false, false, "" },
+        { &bannerHit, "word: Silicon\nlang: en\ncontext_meaning: 硅\nin_sentence: true\nsentence: The new Gemini [[Silicon]] model launched today.\ntranslation: 全新的 Gemini [[Silicon]] 模型今天发布了。\nhighlight_in_translation: Silicon", true, true, "The new Gemini Silicon model launched today." },
+        { &bulletHit, "word: Silicon\nlang: en\ncontext_meaning: 硅\nin_sentence: true\nsentence: so yeah, Helium didn't even last a day before the [[Silicon]] hype started.\ntranslation: 所以氦在[[硅]]热潮开始前都没撑过一天。\nhighlight_in_translation: 硅", true, false, bulletHit.sentence.c_str() },
+        { &cjkBanner, "word: 硅\nlang: zh\ncontext_meaning: silicon\nin_sentence: true\nsentence: 所以[[硅]]热潮开始前甚至都没撑过一天。\ntranslation: So before the [[silicon]] hype even started.\nhighlight_in_translation: silicon", false, false, "" },
+        { &chatJa, "word: お医者\nlang: ja\nphonetic: おいしゃ\ncontext_meaning: 兽医\nin_sentence: true\nsentence: お[[医者]]さんが入ってきて注射だと察した猫\ntranslation: 察觉到[[兽医]]进来了要打针的猫\nhighlight_in_translation: 兽医", true, true, "お医者さんが入ってきて注射だと察した猫" },
+        { &multiJa, "word: もしかして\nlang: ja\nphonetic: もしかして /moshikashite/\ndict_def: adv. 莫非\ncontext_meaning: 莫非\nin_sentence: true\nsentence: [[もしかして]]熊猫太郎？\ntranslation: [[莫非]]是熊猫太郎？\nhighlight_in_translation: 莫非", true, true, "もしかして熊猫太郎？" },
+        { &multiJa, "word: もしかして\nlang: ja\nphonetic: moshikashite\ndict_def: adv. 莫非\ncontext_meaning: 莫非\nin_sentence: true\nsentence: [[もしかして]]今日は雨が降るのかな？\ntranslation: [[莫非]]今天要下雨吗？\nhighlight_in_translation: 莫非", true, false, multiJa.sentence.c_str() },
+        { &longMixed, "word: 試して\nlang: ja\nphonetic: ためして\nlemma: 試す\ndict_def: v. 尝试\ncontext_meaning: 试用\nin_sentence: true\nsentence: Protenix (open source) に基づく新しいタンパク質構造予測モデルが公開されたので早速[[試して]]みた。\ntranslation: 基于 Protenix (open source) 的新蛋白质结构预测模型公开了，所以立刻[[试用]]了一下。\nhighlight_in_translation: 试用", true, true, "" },
+        { &shortChatLine, "word: なんで\nlang: ja\nphonetic: なんで\ndict_def: adv. 为什么\ncontext_meaning: 为什么\nin_sentence: true\nsentence: [[なんで]]？\ntranslation: [[为什么]]？\nhighlight_in_translation: 为什么", true, true, "なんで？" }
     };
     for (const auto& r : kGroundRows) {
         AiExplainResult res;
-        EXPECT_TRUE(parseAiExplainJson(r.json, *r.hit, res));
+        EXPECT_TRUE(parseAiExplainToon(r.toon, *r.hit, res));
         EXPECT_EQ(res.hasSentence(), r.wantHasSent);
         EXPECT_EQ(!res.translation.text.empty(), r.wantNonEmptyTrans);
         if (r.wantSentEq[0] != '\0') EXPECT_EQ(res.sentence.text, std::string(r.wantSentEq));
@@ -184,11 +184,11 @@ void checkParseAndGroundingTable() {
 } // namespace
 
 void testAiJsonParsingTypoAndGroundingInvariants() {
-    // 1. Fence/<think> JSON extraction & sanitizeAiWord table
-    JsonValue obj;
-    EXPECT_TRUE(JsonValue::parse(extractJsonFromLlmOutput(
-        "<think>reasoning</think>\n```json\n{\"word\":\"ephemeral\",\"translation\":\"[[短暂]]\"}\n```"), obj));
-    EXPECT_EQ(obj.get("word").asString(), std::string("ephemeral"));
+    // 1. Fence/<think> TOON extraction & sanitizeAiWord table
+    ToonDoc envDoc;
+    EXPECT_TRUE(ToonDoc::parseLlm(
+        "<think>reasoning</think>\n```toon\nword: ephemeral\ntranslation: [[短暂]]\n```", envDoc));
+    EXPECT_EQ(envDoc.root().getStr("word"), std::string("ephemeral"));
 
     struct SanWordRow { const char* in; const char* out; };
     for (const auto& r : std::vector<SanWordRow>{
@@ -198,31 +198,45 @@ void testAiJsonParsingTypoAndGroundingInvariants() {
         EXPECT_EQ(sanitizeAiWord(r.in), std::string(r.out));
     }
 
-    // 2. parseAiExplainJsonDetailed: truncation salvage, mid-trans reject, tail garbage, Windows backslashes, compact Helium
+    // 2. parseAiExplainToonDetailed: truncation salvage, mid-trans reject, leaked [CUR], Windows backslashes, compact Helium
     {
         OcrHit glyphHit; glyphHit.found = true; glyphHit.word = "glyph";
         glyphHit.sentence = "Add local CJK pixel-stroke glyph matcher."; glyphHit.hasSentenceContext = true;
         OcrHit backslashHit = glyphHit;
         backslashHit.sentence = "Check C:\\users\\dev\\src\\ocr\\glyph.cpp with \\alpha.";
 
-        struct ParseRow { const OcrHit* hit; const char* json; LlmJsonParseStatus status; const char* wantHl; };
+        struct ParseRow { const OcrHit* hit; const char* toon; LlmToonParseStatus status; const char* wantHl; };
         const ParseRow kParseRows[] = {
-            { &glyphHit, "{\"word\":\"glyph\",\"context_meaning\":\"字形\",\"in_sentence\":true,\"sentence\":\"Add [[glyph]] matcher.\",\"translation\":\"添加[[字形]]匹配器。\",\"highlight_in_translation\":\"字形\",\"alignments\":[{\"s\":\"Add\",\"t\":\"添加\"},{\"s\":\"glyph\",\"t\":\"字形\"},{\"s\":\"matcher\",\"t\":\"匹",
-              LlmJsonParseStatus::OkSalvaged, "字形" },
-            { &glyphHit, R"({"word":"glyph","context_meaning":"字形","in_sentence":true,"sentence":"Add [[glyph]] matcher.","translation":"添加[[字形]]匹配器。","highlight_in_translation":"字)",
-              LlmJsonParseStatus::OkSalvaged, "字形" },
-            { &glyphHit, R"({"word":"glyph","context_meaning":"字形","in_sentence":true,"sentence":"Add local glyph m)",
-              LlmJsonParseStatus::InvalidJson, "" },
-            { &glyphHit, R"({"word":"glyph","context_meaning":"字形","in_sentence":true,"sentence":"Add [[glyph]] matcher.","translation":"添加字)",
-              LlmJsonParseStatus::InvalidJson, "" },
-            { &glyphHit, R"({"word":"glyph","context_meaning":"字形","in_sentence":true,"sentence":"Add [[glyph]] matcher.","translation":"添加[[字形]]匹配器。", "Why is this )",
-              LlmJsonParseStatus::OkSalvaged, "字形" },
-            { &backslashHit, "Note {format}: \n```json\n{\"word\":\"glyph\",\"context_meaning\":\"字形\",\"in_sentence\":true,\"sentence\":\"Check C:\\users\\dev\\src\\ocr\\[[glyph]].cpp with \\alpha.\",\"translation\":\"检查 C:\\users\\dev\\src\\ocr\\[[字形]].cpp 中的 \\alpha。\",\"highlight_in_translation\":\"字形\",\"alignments\":[{\"s\":\"glyph\",\"t\":\"字形\",},],}\n```",
-              LlmJsonParseStatus::Ok, "字形" }
+            { &glyphHit,
+              "word: glyph\ncontext_meaning: 字形\nin_sentence: true\nsentence: Add [[glyph]] matcher.\n"
+              "translation: 添加[[字形]]匹配器。\nhighlight_in_translation: 字形\n"
+              "alignments[3|]{i|s|t}:\n  1|Add|添加\n  2|glyph|字形\n  3|matcher",
+              LlmToonParseStatus::OkSalvaged, "字形" },
+            { &glyphHit,
+              "word: glyph\ncontext_meaning: 字形\nin_sentence: true\nsentence: Add [[glyph]] matcher.\n"
+              "translation: 添加[[字形]]匹配器。\nhighlight_in_translation: 字形\ntrailing_corrupt_line_no_colon",
+              LlmToonParseStatus::OkSalvaged, "字形" },
+            { &glyphHit,
+              "word: glyph\ncontext_meaning: 字形\nin_sentence: true\nsentence: Add local [[glyph m",
+              LlmToonParseStatus::InvalidToon, "" },
+            { &glyphHit,
+              "word: glyph\ncontext_meaning: 字形\nin_sentence: true\nsentence: Add [[glyph]] matcher.\n"
+              "translation: 添加[[字",
+              LlmToonParseStatus::InvalidToon, "" },
+            { &glyphHit,
+              "word: glyph\ncontext_meaning: 字形\nin_sentence: true\nsentence: [CUR] Add [[glyph]] matcher.\n"
+              "translation: 添加[[字形]]匹配器。\nhighlight_in_translation: 字形",
+              LlmToonParseStatus::Ok, "字形" },
+            { &backslashHit,
+              "Note:\n```toon\nword: glyph\ncontext_meaning: 字形\nin_sentence: true\n"
+              "sentence: Check C:\\users\\dev\\src\\ocr\\[[glyph]].cpp with \\alpha.\n"
+              "translation: 检查 C:\\users\\dev\\src\\ocr\\[[字形]].cpp 中的 \\alpha。\n"
+              "highlight_in_translation: 字形\nalignments[1|]{i|s|t}:\n  1|glyph|字形\n```",
+              LlmToonParseStatus::Ok, "字形" }
         };
         for (const auto& r : kParseRows) {
             AiExplainResult out;
-            EXPECT_EQ(parseAiExplainJsonDetailed(r.json, *r.hit, out), r.status);
+            EXPECT_EQ(parseAiExplainToonDetailed(r.toon, *r.hit, out), r.status);
             if (r.wantHl[0] != '\0') {
                 EXPECT_EQ(extractFirstHl(out.translation), std::string(r.wantHl));
                 assertValidHighlightAndAlignmentSpans(out.sentence, out.translation, out.alignments);
@@ -230,32 +244,29 @@ void testAiJsonParsingTypoAndGroundingInvariants() {
         }
 
         AiExplainResult emptyOut, noteOut, helVis, helUi;
-        const std::string emptyVis = R"({"word":"","sentence":"","translation":"","highlight_in_translation":"","context_meaning":""})";
-        EXPECT_EQ(parseAiExplainJsonDetailed(emptyVis, OcrHit{}, emptyOut), LlmJsonParseStatus::EmptyResponse);
-        EXPECT_FALSE(parseAiExplainJson(emptyVis, OcrHit{}, emptyOut));
-        EXPECT_TRUE(parseAiExplainJson(R"({"word":"","sentence":"","translation":"","context_meaning":"无可读单词"})", OcrHit{}, noteOut));
+        const std::string emptyVis = "word: null\nsentence: null\ntranslation: null\nhighlight_in_translation: null\ncontext_meaning: null";
+        EXPECT_EQ(parseAiExplainToonDetailed(emptyVis, OcrHit{}, emptyOut), LlmToonParseStatus::EmptyResponse);
+        EXPECT_FALSE(parseAiExplainToon(emptyVis, OcrHit{}, emptyOut));
+        EXPECT_TRUE(parseAiExplainToon("word: null\nsentence: null\ntranslation: null\ncontext_meaning: 无可读单词", OcrHit{}, noteOut));
 
         OcrHit xuHit; xuHit.found = true; xuHit.word = "戌";
-        EXPECT_EQ(parseAiExplainJsonDetailed(
-            R"({"w":"戍","l":"zh","p":"shù","d":"动 保卫","m":"防守","s":"边防士兵坚守[[戍]]楼。"})", xuHit, helVis), LlmJsonParseStatus::Ok);
+        EXPECT_EQ(parseAiExplainToonDetailed(
+            "w: 戍\nl: zh\np: shù\nd: 动 保卫\nm: 防守\ns: 边防士兵坚守[[戍]]楼。", xuHit, helVis), LlmToonParseStatus::Ok);
         EXPECT_TRUE(helVis.word == "戍" && helVis.sourceLang == "zh-CN" && helVis.translation.text.empty());
         OcrHit stashHit; stashHit.found = true; stashHit.word = "Stash";
-        EXPECT_EQ(parseAiExplainJsonDetailed(R"({"w":"Stash","l":"en","m":"暂存（Git 储藏更改）"})", stashHit, helUi), LlmJsonParseStatus::Ok);
+        EXPECT_EQ(parseAiExplainToonDetailed("w: Stash\nl: en\nm: 暂存（Git 储藏更改）", stashHit, helUi), LlmToonParseStatus::Ok);
         EXPECT_TRUE(helUi.word == "Stash" && helUi.sentence.text.empty() && helUi.translation.text.empty());
     }
 
-    // 3. Progressive streaming extractors & incomplete-translation guard
+    // 3. Progressive TOON streaming extractors & incomplete-translation guard
     {
         AiExplainResult p;
-        EXPECT_FALSE(tryExtractPartialStreamingHoverJson(
-            R"({"word":"사신","typo_of":"","phonetic":"sasin","lemma":"","dict_def":"n. 死神","context_meaning":"死)", "", p));
-        const std::string escInSent =
-            R"({"word":"flag","typo_of":"","phonetic":"flæg","lemma":"","dict_def":"","context_meaning":"field \"in_sentence\" flag)";
-        EXPECT_FALSE(tryExtractPartialStreamingHoverJson(escInSent, "flag", p));
-        EXPECT_FALSE(tryExtractPartialStreamingHoverJson(
-            R"({"word":"Justice","typo_of":"Juestic","phonetic":"dʒʌstɪs","lemma":"","dict_def":"n. 正义","context_meaning":"正义","in_sentence":tr)", "Juestic", p));
-        EXPECT_TRUE(tryExtractPartialStreamingHoverJson(
-            R"({"word":"사신","typo_of":"","phonetic":"sasin","lemma":"","dict_def":"n. 死神","context_meaning":"死神（游戏角色）","in_sentence":true,"sentence":"근데)", "", p));
+        EXPECT_FALSE(tryExtractPartialStreamingHoverToon(
+            "word: 사신\ntypo_of: null\nphonetic: sasin\nlemma: null\ndict_def: n. 死神\ncontext_meaning: 死", "", p));
+        EXPECT_FALSE(tryExtractPartialStreamingHoverToon(
+            "word: Justice\ntypo_of: Juestic\nphonetic: dʒʌstɪs\nlemma: null\ndict_def: n. 正义\ncontext_meaning: 正义\nin_sentence: tr", "Juestic", p));
+        EXPECT_TRUE(tryExtractPartialStreamingHoverToon(
+            "word: 사신\ntypo_of: null\nphonetic: sasin\nlemma: null\ndict_def: n. 死神\ncontext_meaning: 死神（游戏角色）\nin_sentence: true\nsentence: 근데", "", p));
         EXPECT_TRUE(p.ok && p.isPartial && p.word == "사신" && p.sentence.text.empty());
 
         const std::string shatteredSrc =
@@ -267,16 +278,15 @@ void testAiJsonParsingTypoAndGroundingInvariants() {
 
         std::string earlyCtx, sCtx;
         HighlightedText sTr;
-        const std::string escTrans = R"({"context_meaning":"field \"translation\" note)";
-        EXPECT_FALSE(tryExtractPartialFastTranslateJson(escTrans, earlyCtx));
-        EXPECT_TRUE(tryExtractPartialFastTranslateJson(R"({"context_meaning":"破碎的","translation":"常年)", earlyCtx));
+        EXPECT_FALSE(tryExtractPartialFastTranslateToon("context_meaning: 破碎的", earlyCtx));
+        EXPECT_TRUE(tryExtractPartialFastTranslateToon("context_meaning: 破碎的\nin_sentence: true\ntranslation: 常年", earlyCtx));
         EXPECT_EQ(earlyCtx, std::string("破碎的"));
 
-        const std::string pfx = R"({"context_meaning":"坚韧","translation":")";
+        const std::string pfx = "context_meaning: 坚韧\nin_sentence: true\ntranslation: ";
         struct ProgRow { const char* sfx; const char* wantTxt; size_t wantHls; };
         for (const auto& r : std::vector<ProgRow>{
                  { "尽管[", "尽管", 0 }, { "尽管[[", "尽管", 0 }, { "尽管[[坚", "尽管坚", 1 },
-                 { "尽管[[坚韧]", "尽管坚韧", 1 }, { "尽管[[坚韧]]。\\u4e", "尽管坚韧。", 1 } }) {
+                 { "尽管[[坚韧]", "尽管坚韧", 1 }, { "尽管[[坚韧]]。", "尽管坚韧。", 1 } }) {
             EXPECT_TRUE(tryExtractStreamingFastTranslateProgress(pfx + r.sfx, sCtx, sTr));
             EXPECT_EQ(sTr.text, std::string(r.wantTxt));
             EXPECT_EQ(sTr.highlights.size(), r.wantHls);
@@ -285,10 +295,10 @@ void testAiJsonParsingTypoAndGroundingInvariants() {
 
         FastTranslateStreamState fstHel, fst5;
         EXPECT_TRUE(tryExtractStreamingFastTranslateProgress(
-            R"({"m":"做空","t":"在债券收益率隔夜飙升后，对冲基金开始[[做空)", "short", fstHel));
+            "m: 做空\nt: 在债券收益率隔夜飙升后，对冲基金开始[[做空", "short", fstHel));
         EXPECT_TRUE(fstHel.contextMeaning == "做空" && !fstHel.partialTranslation.highlights.empty());
         EXPECT_TRUE(tryExtractStreamingFastTranslateProgress(
-            R"({"context_meaning":"流泪","in_sentence":true,"sentence":"I [[teared]] up...","translation":"我[[流下了)", "teared", fst5));
+            "context_meaning: 流泪\nin_sentence: true\nsentence: I [[teared]] up...\ntranslation: 我[[流下了", "teared", fst5));
         EXPECT_TRUE(fst5.hasInSentence && fst5.inSentence && fst5.cleanedSentence.text == "I teared up...");
     }
 
@@ -296,7 +306,7 @@ void testAiJsonParsingTypoAndGroundingInvariants() {
     {
         OcrHit zhHit; zhHit.found = true; zhHit.word = "大模型";
         AiExplainResult zhAi;
-        EXPECT_TRUE(parseAiExplainJson(R"({"word":"大模型","phonetic":"da4 mo2 xing2","dict_def":"n. large model","context_meaning":"LLM","in_sentence":false})", zhHit, zhAi));
+        EXPECT_TRUE(parseAiExplainToon("word: 大模型\nphonetic: da4 mo2 xing2\ndict_def: n. large model\ncontext_meaning: LLM\nin_sentence: false", zhHit, zhAi));
         DictEntry missingZh; missingZh.headword = missingZh.queriedWord = "大模型";
         EXPECT_TRUE(applyAiDictionaryGaps(missingZh, zhAi, "English"));
         EXPECT_TRUE(missingZh.aiFilledPhonetic && missingZh.aiFilledSenses && missingZh.phonetic == "d\xC3\xA0 m\xC3\xB3 x\xC3\xADng");
@@ -320,7 +330,7 @@ void testAiJsonParsingTypoAndGroundingInvariants() {
 
         OcrHit koDir; koDir.found = true; koDir.fromDirectText = true; koDir.word = "작업파일을"; koDir.sentence = "오늘 작업파일을 보냈어요.";
         AiExplainResult koRes;
-        EXPECT_TRUE(parseAiExplainJson(R"({"word":"작업파일","lang":"ko","phonetic":"작업파일","dict_def":"N. 工作文件","context_meaning":"工作文件","in_sentence":true,"sentence":"오늘 [[작업파일]] 보냈어요.","translation":"今天发了[[工作文件]]。","highlight_in_translation":"工作文件"})", koDir, koRes));
+        EXPECT_TRUE(parseAiExplainToon("word: 작업파일\nlang: ko\nphonetic: 작업파일\ndict_def: N. 工作文件\ncontext_meaning: 工作文件\nin_sentence: true\nsentence: 오늘 [[작업파일]] 보냈어요.\ntranslation: 今天发了[[工作文件]]。\nhighlight_in_translation: 工作文件", koDir, koRes));
         EXPECT_TRUE(koRes.sentence.text == "오늘 작업파일을 보냈어요." && koRes.phonetic.empty() && koRes.dictDef == "n. 工作文件");
 
         DictEntry missD, foundSimple, foundInfl, eneDict;
@@ -402,12 +412,12 @@ void testAiJsonParsingTypoAndGroundingInvariants() {
         EXPECT_FALSE(frColl.found);
 
         AiExplainResult koChat, bareEcho, promoUi;
-        EXPECT_TRUE(parseAiExplainJson(R"({"word":"봐","context_meaning":"看","in_sentence":true,"sentence":"이거 [[봐]]","translation":"[[看]]这个","highlight_in_translation":"看"})", OcrHit{}, koChat));
+        EXPECT_TRUE(parseAiExplainToon("word: 봐\ncontext_meaning: 看\nin_sentence: true\nsentence: 이거 [[봐]]\ntranslation: [[看]]这个\nhighlight_in_translation: 看", OcrHit{}, koChat));
         EXPECT_TRUE(koChat.ok && koChat.hasSentence() && koChat.sentence.text == "이거 봐");
-        EXPECT_TRUE(parseAiExplainJson(R"({"word":"Settings","context_meaning":"设置","in_sentence":true,"sentence":"[[Settings]]","translation":"[[设置]]","highlight_in_translation":"设置"})", OcrHit{}, bareEcho));
+        EXPECT_TRUE(parseAiExplainToon("word: Settings\ncontext_meaning: 设置\nin_sentence: true\nsentence: [[Settings]]\ntranslation: [[设置]]\nhighlight_in_translation: 设置", OcrHit{}, bareEcho));
         EXPECT_TRUE(bareEcho.ok && !bareEcho.hasSentence());
         OcrHit playUi; playUi.found = true; playUi.word = "Play"; playUi.sentence = "Play";
-        EXPECT_TRUE(parseAiExplainJson(R"({"word":"Play","in_sentence":false,"sentence":"","translation":"[[播放]]","context_meaning":""})", playUi, promoUi));
+        EXPECT_TRUE(parseAiExplainToon("word: Play\nin_sentence: false\nsentence: null\ntranslation: [[播放]]\ncontext_meaning: null", playUi, promoUi));
         EXPECT_TRUE(promoUi.ok && !promoUi.hasSentence() && promoUi.contextMeaning == "播放");
     }
 
@@ -441,52 +451,52 @@ void testHighlightReconciliationAndSpanInvariants() {
         assertValidSpanList(r.ht.text, r.ht.highlights);
     }
 
-    // 2. 10-row reconcileTranslationHighlight / parseAiExplainJson table (verified via assertValidHighlightAndAlignmentSpans)
+    // 2. 10-row reconcileTranslationHighlight / parseAiExplainToon table (verified via assertValidHighlightAndAlignmentSpans)
     struct ReconcileRow {
         const char* word;
         const char* sent;
         size_t wordOff;
-        const char* json;
+        const char* toon;
         const char* wantSentHl;
         const char* wantTransHl;
     };
     const std::string popSent = "Among synapses with the poorest population coupling, a second population was discovered.";
     const size_t secondPop = popSent.rfind("population");
-    const std::string thaiJson =
-        "{\"word\":\"" + thaiWord + "\",\"context_meaning\":\"种族；血统\",\"in_sentence\":true,"
-        "\"sentence\":\"ความต่างของแต่ล่ะ[[" + thaiWord + "]]สุดๆ\","
-        "\"translation\":\"不同[[种族]]之间的差异太夸张了。\",\"highlight_in_translation\":\"种族\"}";
+    const std::string thaiToon =
+        "word: " + thaiWord + "\ncontext_meaning: 种族；血统\nin_sentence: true\n"
+        "sentence: ความต่างของแต่ล่ะ[[" + thaiWord + "]]สุดๆ\n"
+        "translation: 不同[[种族]]之间的差异太夸张了。\nhighlight_in_translation: 种族";
 
     const ReconcileRow kRecRows[] = {
         { "task-outcome", "Synapses were functionally selective for task-outcome.", std::string::npos,
-          R"({"word":"task-outcome","sentence":"Synapses were functionally selective for task-outcome.","translation":"突触在功能上具有任务 - 结果的[[选择性]]。","highlight_in_translation":"选择性","context_meaning":"任务 - 结果（此处指特定神经活动结果）"})",
+          "word: task-outcome\nsentence: Synapses were functionally selective for task-outcome.\ntranslation: 突触在功能上具有任务 - 结果的[[选择性]]。\nhighlight_in_translation: 选择性\ncontext_meaning: 任务 - 结果（此处指特定神经活动结果）",
           "task-outcome", "任务 - 结果" },
         { "task-outcome", "Synapses were functionally selective for task-outcome.", std::string::npos,
-          R"({"word":"task-outcome","context_meaning":"任务结果（与任务执行相关的结果）","in_sentence":true,"sentence":"Synapses were functionally selective for [[task-outcome]].","translation":"突触在功能上具有任务 - 结果的[[选择性]]。","highlight_in_translation":"选择性"})",
+          "word: task-outcome\ncontext_meaning: 任务结果（与任务执行相关的结果）\nin_sentence: true\nsentence: Synapses were functionally selective for [[task-outcome]].\ntranslation: 突触在功能上具有任务 - 结果的[[选择性]]。\nhighlight_in_translation: 选择性",
           "task-outcome", "任务 - 结果" },
         { "ephemeral", "The ephemeral beauty fades within days.", std::string::npos,
-          R"({"word":"ephemeral","context_meaning":"转瞬即逝的（形容极其短暂）","in_sentence":true,"sentence":"The [[ephemeral]] beauty fades within days.","translation":"这份美转瞬即逝，在几天内便会[[消逝]]。","highlight_in_translation":"消逝"})",
+          "word: ephemeral\ncontext_meaning: 转瞬即逝的（形容极其短暂）\nin_sentence: true\nsentence: The [[ephemeral]] beauty fades within days.\ntranslation: 这份美转瞬即逝，在几天内便会[[消逝]]。\nhighlight_in_translation: 消逝",
           "ephemeral", "转瞬即逝" },
         { "ephemeral", "The ephemeral beauty fades within days.", std::string::npos,
-          R"({"word":"ephemeral","context_meaning":"转瞬即逝的（形容极其短暂）","in_sentence":true,"sentence":"The [[ephemeral]] beauty fades within days.","translation":"转瞬即逝的美在几天内便会[[消逝]]。","highlight_in_translation":"消逝"})",
+          "word: ephemeral\ncontext_meaning: 转瞬即逝的（形容极其短暂）\nin_sentence: true\nsentence: The [[ephemeral]] beauty fades within days.\ntranslation: 转瞬即逝的美在几天内便会[[消逝]]。\nhighlight_in_translation: 消逝",
           "ephemeral", "转瞬即逝的" },
         { "task-outcome", "Synapses were functionally selective for task-outcome.", std::string::npos,
-          R"({"word":"task-outcome","context_meaning":"任务 - 结果（此处指神经活动结果）","in_sentence":true,"sentence":"Synapses were functionally selective for [[task-outcome]].","translation":"突触在功能上[[具有任务 - 结果的选择性]]。","highlight_in_translation":"具有任务 - 结果的选择性"})",
+          "word: task-outcome\ncontext_meaning: 任务 - 结果（此处指神经活动结果）\nin_sentence: true\nsentence: Synapses were functionally selective for [[task-outcome]].\ntranslation: 突触在功能上[[具有任务 - 结果的选择性]]。\nhighlight_in_translation: 具有任务 - 结果的选择性",
           "task-outcome", "任务 - 结果" },
         { "task-outcome", "Synapses were functionally selective for task-outcome.", std::string::npos,
-          R"({"word":"task-outcome","context_meaning":"任务结果","in_sentence":true,"sentence":"Synapses were functionally selective for [[task-outcome]].","translation":"突触在功能上具有[[任务]] - [[结果]]的选择性。","highlight_in_translation":"任务 - 结果"})",
+          "word: task-outcome\ncontext_meaning: 任务结果\nin_sentence: true\nsentence: Synapses were functionally selective for [[task-outcome]].\ntranslation: 突触在功能上具有[[任务]] - [[结果]]的选择性。\nhighlight_in_translation: 任务 - 结果",
           "task-outcome", "任务 - 结果" },
         { "ubiquitous", "High-speed fiber networks have become ubiquitous across major cities.", std::string::npos,
-          R"({"word":"ubiquitous","context_meaning":"无所不在的；普遍存在的","in_sentence":true,"sentence":"High-speed fiber networks have become [[ubiquitous]] across major cities.","translation":"高速光纤网络已[[遍布]]各大城市。","highlight_in_translation":"遍布"})",
+          "word: ubiquitous\ncontext_meaning: 无所不在的；普遍存在的\nin_sentence: true\nsentence: High-speed fiber networks have become [[ubiquitous]] across major cities.\ntranslation: 高速光纤网络已[[遍布]]各大城市。\nhighlight_in_translation: 遍布",
           "ubiquitous", "遍布" },
         { "resilient", "She remained resilient despite the setback.", std::string::npos,
-          R"({"word":"resilient","context_meaning":"dirençli; zorluklara karşı dayanıklı","in_sentence":true,"sentence":"She remained [[resilient]] despite the setback.","translation":"Aksiliğe rağmen dirençli [[kaldı]].","highlight_in_translation":"dirençli"})",
+          "word: resilient\ncontext_meaning: dirençli; zorluklara karşı dayanıklı\nin_sentence: true\nsentence: She remained [[resilient]] despite the setback.\ntranslation: Aksiliğe rağmen dirençli [[kaldı]].\nhighlight_in_translation: dirençli",
           "resilient", "dirençli" },
         { "population", popSent.c_str(), secondPop,
-          R"({"word":"population","context_meaning":"群体；种群","in_sentence":true,"sentence":"Among synapses with the poorest population coupling, a second population was discovered.","translation":"在群体耦合度最差的突触中，发现了第二组[[群体]]。","highlight_in_translation":"群体"})",
+          "word: population\ncontext_meaning: 群体；种群\nin_sentence: true\nsentence: Among synapses with the poorest population coupling, a second population was discovered.\ntranslation: 在群体耦合度最差的突触中，发现了第二组[[群体]]。\nhighlight_in_translation: 群体",
           "population", "群体" },
         { thaiWord.c_str(), thaiSent.c_str(), std::string::npos,
-          thaiJson.c_str(),
+          thaiToon.c_str(),
           thaiWord.c_str(), "种族" }
     };
     for (const auto& r : kRecRows) {
@@ -500,7 +510,7 @@ void testHighlightReconciliationAndSpanInvariants() {
             hit.wordLenInSentence = std::string(r.word).size();
         }
         AiExplainResult res;
-        EXPECT_TRUE(parseAiExplainJson(r.json, hit, res));
+        EXPECT_TRUE(parseAiExplainToon(r.toon, hit, res));
         EXPECT_EQ(res.translation.highlights.size(), static_cast<size_t>(1));
         EXPECT_EQ(extractFirstHl(res.sentence), std::string(r.wantSentHl));
         EXPECT_EQ(extractFirstHl(res.translation), std::string(r.wantTransHl));
@@ -616,8 +626,10 @@ void testBidirectionalWordAlignmentInvariants() {
         OcrHit trimHit; trimHit.found = true; trimHit.word = "dog"; trimHit.sentence = noisyOcr;
         trimHit.wordOffsetInSentence = noisyOcr.rfind("dog"); trimHit.wordLenInSentence = 3; trimHit.hasSentenceContext = true;
         AiExplainResult trimRes;
-        EXPECT_TRUE(parseAiExplainJson(
-            R"({"word":"dog","context_meaning":"狗","in_sentence":true,"sentence":"The dog chased\nthe dog.","translation":"这只狗追着那只[[狗]]。","highlight_in_translation":"狗","alignments":[{"s":"dog","t":"狗"},{"s":"chased","t":"追着"},{"s":"dog","t":"狗"}]})",
+        EXPECT_TRUE(parseAiExplainToon(
+            "word: dog\ncontext_meaning: 狗\nin_sentence: true\nsentence: \"The dog chased\\nthe dog.\"\n"
+            "translation: 这只狗追着那只[[狗]]。\nhighlight_in_translation: 狗\n"
+            "alignments[3|]{i|s|t}:\n  1|dog|狗\n  2|chased|追着\n  3|dog|狗",
             trimHit, trimRes));
         assertValidHighlightAndAlignmentSpans(trimRes.sentence, trimRes.translation, trimRes.alignments);
         EXPECT_EQ(trimRes.sentence.text, std::string("The dog chased the dog."));

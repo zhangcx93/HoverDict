@@ -4,6 +4,7 @@
 #include "audio/tts_lang.h"
 #include "common/i18n.h"
 #include "common/log.h"
+#include "common/toon.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
 #include "ocr/sentence_extractor.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -336,43 +338,8 @@ LeanTranslateResult runLeanHoverSentenceTranslate(
     }
 
     const std::string tgt = targetLanguage.empty() ? "Simplified Chinese" : targetLanguage;
-    const bool useCompactHelium = isGeminiHeliumModel(model);
-    const bool multiLineBlock = (markedSentence.find('\n') != std::string::npos);
-    std::string sys = useCompactHelium
-        ? ("Hover dictionary to " + tgt + ". Output ONLY single-line minified JSON (no markdown, omit empty keys): "
-           "{\"m\":\"<concise " + tgt + " sense of [[word]] for this app/context, no POS>\","
-           "\"s\":\"<ONLY the single complete sentence with [[word]]; strip ALL UI chrome, 'Translated from ...'/'Show original' banners, @handles, timestamps, counts, headings & other sentences; join wraps; fix OCR glitches (e.g. 10096->100%, Al->AI)" +
-           std::string(multiLineBlock ? "; ALWAYS include s for sentences>" : "; omit ONLY if input is already one verbatim clean sentence>") +
-           ",\"t\":\"<natural complete " + tgt + " translation wrapping ONLY [[word]]'s counterpart in [[...]]; omit if standalone UI button/menu/header or already " + tgt + ">\"}.\n"
-           "For standalone UI labels/buttons/menus (not a real sentence), emit ONLY {\"m\":\"...\"}.")
-        : ("You are a fast, precise multilingual hover dictionary & contextual translator. "
-           "Output ONLY valid minified JSON with keys in exact order: "
-           "{\"context_meaning\":\"...\",\"in_sentence\":true,\"sentence\":\"...\",\"translation\":\"...\",\"highlight_in_translation\":\"...\"}.\n"
-           "Rules:\n"
-           "1) context_meaning: concise 1-line " + tgt + " meaning of the [[...]] target word tailored specifically to THIS exact context/app "
-           "(give the exact contextual sense first plus brief parenthetical nuance when helpful; never emit raw POS prefixes like 'a.').\n"
-           "2) in_sentence: true ONLY if the [[...]] word genuinely sits inside a prose sentence, clause, spoken chat/comment utterance, or code/math statement; "
-           "false if [[...]] is inside a standalone UI button, menu item, tab, author/user header, status/translation banner, or metadata bar.\n"
-           "3) sentence: if in_sentence is false, set \"\". Otherwise isolate ONLY the single complete original-language sentence (or self-contained chat utterance) containing [[...]] from the OCR block: "
-           "strip ALL surrounding UI chrome, translation/status banners (in any language, e.g. 'Translated from ...' / 'Show original'), author names, @handles, chat speaker nicknames, timestamps, engagement counts, bullet markers, OCR'd file-icon badges, and adjacent unrelated sentences; "
-           "join wrapped lines cleanly into one line, silently repair obvious minor OCR character glitches in surrounding context (e.g. '10096'->'100%', 'Al'->'AI', 'vlbeta'->'v1beta') while keeping [[...]] around the hovered word.\n"
-           "4) translation: if in_sentence is false OR `sentence` is already in " + tgt + ", set \"\". "
-           "Otherwise write a natural, idiomatic, COMPLETE " + tgt + " translation of ONLY `sentence` (zero omissions, zero slash alternatives like A/B; preserve proper nouns, math symbols, and code identifiers), "
-           "keeping [[...]] around ONLY the exact translated counterpart of the [[...]] target word.\n"
-           "5) highlight_in_translation: exact verbatim substring inside [[...]] from translation (without brackets), or \"\" if translation is empty.");
-
-    std::string userMsg;
-    if (screenCtx && !screenCtx->windowTitle.empty()) {
-        userMsg = "App: " + truncateUtf8Bytes(screenCtx->windowTitle, 80);
-        if (!screenCtx->processName.empty()) userMsg += " (" + screenCtx->processName + ")";
-        userMsg += "\n";
-    }
-    if (!word.empty()) {
-        userMsg += "Target word: " + word + "\n";
-    }
-    userMsg += (markedSentence.find('\n') != std::string::npos)
-        ? "OCR text block around cursor (with screen line breaks):\n" + markedSentence
-        : "OCR excerpt around cursor:\n" + markedSentence;
+    std::string sys, userMsg;
+    buildLeanHoverTranslatePrompts(tgt, isGeminiHeliumModel(model), word, markedSentence, screenCtx, sys, userMsg);
 
     const std::string plainInputSrc = trimAscii(parseHighlightMarkers(markedSentence).text);
 
@@ -386,7 +353,7 @@ LeanTranslateResult runLeanHoverSentenceTranslate(
     req.maxTokens = 2048;
     req.timeoutMs = baseBudgetMs;
     req.cancelFlag = cancelFlag;
-    req.schema = AiJsonSchemaKind::FastHoverTranslate;
+    req.schema = AiJsonSchemaKind::Toon;
 
     const uint64_t t0 = platform::monotonicMs();
     auto prepareRetryBudget = [&]() -> bool {
@@ -452,28 +419,37 @@ LeanTranslateResult runLeanHoverSentenceTranslate(
 
         std::string ctxMean, sentMarked, transMarked, hlTrans;
         bool hasInSent = false, inSent = true;
-        JsonValue obj;
+        auto stripSpatialPrefix = [](std::string s) -> std::string {
+            static constexpr const char* kTags[] = { "[CUR] ", "[above] ", "[below] " };
+            for (const char* tag : kTags) {
+                const size_t n = std::strlen(tag);
+                if (s.size() > n && s.compare(0, n, tag) == 0) return trimAscii(s.substr(n));
+            }
+            return s;
+        };
+        ToonDoc doc;
         bool wasSalvaged = false;
-        if (parseLlmJsonObject(cr.assistantText, obj, nullptr, &wasSalvaged) && obj.isObject() &&
-            (obj.has("translation") || obj.has("context_meaning") || obj.has("m") || obj.has("t"))) {
+        if (ToonDoc::parseLlm(cr.assistantText, doc, nullptr, &wasSalvaged) && doc.root().isObj() &&
+            (doc.root().has("translation") || doc.root().has("context_meaning") || doc.root().has("m") || doc.root().has("t"))) {
             if (wasSalvaged) {
                 if (tryIdx == 0 && prepareRetryBudget()) {
                     continue;
                 }
                 out.truncated = true;
-                out.error = "Fast translate JSON truncated before closing";
+                out.error = "Fast translate TOON truncated before completion";
                 return out;
             }
+            const ToonVal obj = doc.root();
             const bool isCompact = !obj.has("context_meaning") && !obj.has("translation") && (obj.has("m") || obj.has("t"));
-            ctxMean = trimAscii((isCompact ? obj.get("m") : obj.get("context_meaning")).asString());
-            sentMarked = (isCompact ? obj.get("s") : obj.get("sentence")).isString()
-                ? trimAscii((isCompact ? obj.get("s") : obj.get("sentence")).asString()) : std::string{};
-            transMarked = (isCompact ? obj.get("t") : obj.get("translation")).isString()
-                ? trimAscii((isCompact ? obj.get("t") : obj.get("translation")).asString()) : std::string{};
-            hlTrans = trimAscii(obj.get("highlight_in_translation").asString());
-            if (obj.has("in_sentence") && obj.get("in_sentence").isBool()) {
+            ctxMean = isCompact ? obj.getStr("m") : obj.getStr("context_meaning");
+            sentMarked = stripSpatialPrefix(isCompact ? obj.getStr("s") : obj.getStr("sentence"));
+            transMarked = stripSpatialPrefix(isCompact ? obj.getStr("t") : obj.getStr("translation"));
+            hlTrans = obj.getStr("highlight_in_translation");
+            bool hasInSentKey = false;
+            const bool parsedInSent = obj.getBool("in_sentence", true, &hasInSentKey);
+            if (hasInSentKey) {
                 hasInSent = true;
-                inSent = obj.get("in_sentence").asBool(true);
+                inSent = parsedInSent;
             } else if (isCompact) {
                 hasInSent = true;
                 inSent = !sentMarked.empty() || !transMarked.empty();
@@ -488,7 +464,7 @@ LeanTranslateResult runLeanHoverSentenceTranslate(
                 }
             }
         } else {
-            // Graceful plain-text fallback for third-party proxies that ignore responseSchema
+            // Graceful plain-text fallback for third-party proxies that return bare translated text
             std::string cleaned = trimAscii(stripThinkBlocks(cr.assistantText));
             if (cleaned.size() >= 2 && cleaned.front() == '"' && cleaned.back() == '"') {
                 cleaned = trimAscii(cleaned.substr(1, cleaned.size() - 2));
@@ -945,10 +921,7 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
                     sync->cv.wait_for(lk, std::chrono::milliseconds(150), [&]() {
                         return sync->trackADone || isCancelled(cancelFlag);
                     });
-                    if (sync->trackADone && !handledA) {
-                        decSnap = sync->decRes;
-                        handledA = true;
-                    } else {
+                    if (!sync->trackADone) {
                         workerA.cancel();
                         handledA = true;
                     }

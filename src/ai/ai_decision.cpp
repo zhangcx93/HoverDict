@@ -4,6 +4,7 @@
 #include "common/i18n.h"
 #include "common/json_lite.h"
 #include "common/log.h"
+#include "common/toon.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
 
@@ -546,18 +547,43 @@ HoverDecisionResult runGenericClassifierDecision(const std::string& endpoint,
     const uint64_t t0 = platform::monotonicMs();
 
     std::string sys =
-        "You are a fast hover-dictionary sense & context classifier. Output ONLY valid minified JSON:\n"
-        "{\"sense_idx\":<0-based index or -1>,\"sense_conf\":<0.0-1.0>,\"in_sentence\":true/false,"
-        "\"already_target_lang\":true/false,\"ocr_matches_pixels\":true/false}";
+        "You are a fast hover-dictionary sense & context classifier. Output ONLY raw TOON (no fences, no prose):\n"
+        "sense_idx: <0-based index or -1>\n"
+        "sense_conf: <0.0 to 1.0>\n"
+        "in_sentence: <true or false>\n"
+        "already_target_lang: <true or false>\n"
+        "ocr_matches_pixels: <true or false>";
 
-    std::string usr = buildDecisionContextText(in);
-    usr += "\nTarget language: " + in.targetLanguage;
-    if (!in.senses.empty()) {
-        usr += "\nCandidate offline senses:";
-        for (size_t i = 0; i < in.senses.size(); ++i) {
-            usr += "\n" + std::to_string(i) + ": " + formatChosenSenseMeaning(in.senses[i]);
+    ToonWriter uw;
+    uw.setStrIfNonEmpty("word", in.word);
+    uw.setStrIfNonEmpty("excerpt", in.sentence);
+    const std::string screenCtxText = formatScreenContextForPrompt(in.screenCtx, in.nearbyUiTexts);
+    if (!screenCtxText.empty()) {
+        if (screenCtxText.find('\n') == std::string::npos) {
+            uw.setStr("screen_context", screenCtxText);
+        } else {
+            std::vector<std::string> lines;
+            for (size_t pos = 0; pos <= screenCtxText.size(); ) {
+                const size_t nl = screenCtxText.find('\n', pos);
+                std::string ln = trimAscii((nl == std::string::npos)
+                    ? screenCtxText.substr(pos) : screenCtxText.substr(pos, nl - pos));
+                if (!ln.empty()) lines.push_back(std::move(ln));
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            uw.setStrArray("screen_context_lines", lines);
         }
     }
+    uw.setStrIfNonEmpty("to", in.targetLanguage);
+    if (!in.senses.empty()) {
+        ToonMutArr arr = uw.addArray("senses");
+        for (size_t i = 0; i < in.senses.size(); ++i) {
+            ToonMutObj row = arr.addObj();
+            row.setInt("idx", static_cast<int64_t>(i));
+            row.setStr("def", formatChosenSenseMeaning(in.senses[i]));
+        }
+    }
+    std::string usr = uw.encode(ToonDelimiter::Pipe);
 
     ChatCallRequest req;
     req.endpoint = endpoint;
@@ -570,7 +596,7 @@ HoverDecisionResult runGenericClassifierDecision(const std::string& endpoint,
     req.maxTokens = 160;
     req.timeoutMs = std::min(std::max(2500, timeoutMs), 8000);
     req.cancelFlag = cancelFlag;
-    req.schema = AiJsonSchemaKind::GenericJson;
+    req.schema = AiJsonSchemaKind::Toon;
     req.imageDetail = req.jpegImage ? "low" : nullptr;
 
     ChatCallResponse cr = executeChatCompletion(req);
@@ -580,32 +606,38 @@ HoverDecisionResult runGenericClassifierDecision(const std::string& endpoint,
         return res;
     }
 
-    JsonValue obj;
-    if (!parseLlmJsonObject(cr.assistantText, obj) || !obj.isObject()) {
-        res.error = "Invalid classifier JSON";
+    ToonDoc doc;
+    if (!ToonDoc::parseLlm(cr.assistantText, doc) || !doc.root().isObj()) {
+        res.error = "Invalid classifier TOON";
         return res;
     }
+    const ToonVal obj = doc.root();
 
-    int idx = obj.get("sense_idx").asInt(-1);
+    const int idx = static_cast<int>(obj.getInt("sense_idx", -1));
     if (idx >= 0 && static_cast<size_t>(idx) < in.senses.size()) {
         res.chosenSenseIndex = idx;
-        res.senseConfidence = std::clamp(obj.get("sense_conf").asDouble(0.8), 0.0, 1.0);
+        res.senseConfidence = std::clamp(obj.getDouble("sense_conf", 0.8), 0.0, 1.0);
     }
-    if (obj.has("in_sentence") && obj.get("in_sentence").isBool()) {
+    bool hasB = false;
+    bool bVal = obj.getBool("in_sentence", false, &hasB);
+    if (hasB) {
         res.hasInSentence = true;
-        res.inSentence = obj.get("in_sentence").asBool(false);
+        res.inSentence = bVal;
         res.inSentenceProb = res.inSentence ? 0.95 : 0.04;
     }
-    if (obj.has("already_target_lang") && obj.get("already_target_lang").isBool()) {
+    bVal = obj.getBool("already_target_lang", false, &hasB);
+    if (hasB) {
         res.hasAlreadyTargetLang = true;
-        res.alreadyTargetLang = obj.get("already_target_lang").asBool(false);
+        res.alreadyTargetLang = bVal;
         res.alreadyTargetProb = res.alreadyTargetLang ? 0.95 : 0.04;
     }
-    if (in.jpegImage && !in.jpegImage->empty() &&
-        obj.has("ocr_matches_pixels") && obj.get("ocr_matches_pixels").isBool()) {
-        res.hasOcrMatchesPixels = true;
-        res.ocrMatchesPixels = obj.get("ocr_matches_pixels").asBool(true);
-        res.ocrMatchesProb = res.ocrMatchesPixels ? 0.90 : 0.10;
+    if (in.jpegImage && !in.jpegImage->empty()) {
+        bVal = obj.getBool("ocr_matches_pixels", true, &hasB);
+        if (hasB) {
+            res.hasOcrMatchesPixels = true;
+            res.ocrMatchesPixels = bVal;
+            res.ocrMatchesProb = res.ocrMatchesPixels ? 0.90 : 0.10;
+        }
     }
     res.ok = true;
     return res;
