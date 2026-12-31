@@ -16,8 +16,10 @@ bool isVerbatimNormMatchPostParse(const std::string& src, const std::string& tr)
 }
 
 bool isVerbatimForeignEchoLine(const std::string& src, const std::string& tr, const std::string& destLang) {
-    if (!isVerbatimNormMatchPostParse(src, tr)) return false;
-    if (captionTextCanBeUnmarkedSameLanguage(src, destLang)) return false;
+    if (src.empty() || tr.empty()) return false;
+    if (isVerbatimNormMatchPostParse(src, tr) && captionTextCanBeUnmarkedSameLanguage(src, destLang)) {
+        return false;
+    }
     return isUntranslatedCaptionEcho(src, tr, destLang);
 }
 
@@ -76,8 +78,8 @@ CaptionStage2Decision resolveCaptionStage2Decision(const CaptionStage2WireParsed
     CaptionStage2Decision dec;
 
     auto foldStructuredVerbatimEcho = [&](const std::string& src, std::string& ioTrans) -> bool {
-        if (ioTrans.empty() || !isVerbatimNormMatchPostParse(src, ioTrans)) return false;
-        if (captionTextCanBeUnmarkedSameLanguage(src, in.destLang)) {
+        if (ioTrans.empty()) return false;
+        if (isVerbatimNormMatchPostParse(src, ioTrans) && captionTextCanBeUnmarkedSameLanguage(src, in.destLang)) {
             ioTrans.clear();
             dec.isSameLang = true;
             return true;
@@ -92,6 +94,14 @@ CaptionStage2Decision resolveCaptionStage2Decision(const CaptionStage2WireParsed
 
     // 1. Whole-turn explicit same-language sentinel (`[SAME]`, `same_lang: true`, `S`)
     if (parsed.explicitSameLanguage && parsed.lines.empty()) {
+        if (!captionTextCanPlausiblyBeTargetLang(in.originalText, in.destLang)) {
+            if (canRetryForeignEcho) {
+                dec.action = CaptionStage2Decision::Action::RetryStrictTargetLanguage;
+            } else {
+                dec.suppressedEcho = true;
+            }
+            return dec;
+        }
         if (!parsed.parsedStructured && !allowSameSentinel) {
             if (canRetryDraftSame) {
                 dec.action = CaptionStage2Decision::Action::RetryWithoutDraft;
@@ -212,6 +222,14 @@ CaptionStage2Decision resolveCaptionStage2Decision(const CaptionStage2WireParsed
             return dec;
         }
         if (parsed.liveOp == CaptionLiveTailOp::AlreadyTargetLanguage) {
+            if (!captionTextCanPlausiblyBeTargetLang(in.originalText, in.destLang)) {
+                if (canRetryForeignEcho) {
+                    dec.action = CaptionStage2Decision::Action::RetryStrictTargetLanguage;
+                } else {
+                    dec.suppressedEcho = true;
+                }
+                return dec;
+            }
             dec.isSameLang = true;
             return dec;
         }

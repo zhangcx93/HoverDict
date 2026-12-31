@@ -168,7 +168,8 @@ public:
                                     uint64_t& outNewLiveSegId,
                                     std::string& outNewLiveOrig,
                                     bool& outFoldedIntoPrev,
-                                    std::string* outRejectReason = nullptr);
+                                    std::string* outRejectReason = nullptr,
+                                    uint64_t splitRevision = 0);
 
     // Applies model-decided semantic line breaks (`completed` pairs) + remaining live tail translation
     // for an atomic turn segment (`segId`), freezing completed rows in-place and advancing the turn cursor.
@@ -180,11 +181,13 @@ public:
                                          uint64_t nowMs,
                                          uint64_t& outNewLiveSegId,
                                          std::string& outNewLiveOrig,
-                                         std::string* outRejectReason = nullptr);
+                                         std::string* outRejectReason = nullptr,
+                                         uint64_t splitRevision = 0);
 
     void markSegmentTranslationDone(uint64_t segId);
     void markSegmentStreaming(uint64_t segId);
     void clearSegmentTranslationAndFinish(uint64_t segId);
+    bool isOpenTurnUnfinalizedSegment(uint64_t segId) const;
     std::string segmentOriginal(uint64_t segId) const;
     std::string withActiveMergedTurnPrefix(uint64_t turnId, const std::string& probe) const;
 
@@ -252,7 +255,6 @@ private:
     void recordSplitChildOrigin(uint64_t childId, uint64_t parentId);
     bool hasAlreadySplitSegment(uint64_t segId) const;
     void markSegmentAsSplit(uint64_t segId);
-    bool isOpenTurnUnfinalizedSegment(uint64_t segId) const;
     bool isOpenTurnSegment(uint64_t segId) const;
     std::string sliceOpenTurnUncommitted(const std::string& fullWithMerged) const;
     std::string reconcileCommittedTurnRows(const std::string& fullWithMerged,

@@ -1,4 +1,5 @@
 #include "common/config.h"
+#include "audio/tts_voices.h"
 #include "common/fs_utils.h"
 #include "common/i18n.h"
 #include "common/json_lite.h"
@@ -7,6 +8,7 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
@@ -52,6 +54,11 @@ struct ConfigLoader {
     void field(const char* k, bool& v) const { v = j.get(k).asBool(v); }
     void field(const char* k, int& v) const { v = j.get(k).asInt(v); }
     void field(const char* k, int& v, int lo, int hi) const { v = std::clamp(j.get(k).asInt(v), lo, hi); }
+    void field(const char* k, double& v, double lo, double hi) const {
+        if (!j.has(k)) return;
+        const double raw = std::clamp(j.get(k).asDouble(v), lo, hi);
+        v = std::round(raw * 100.0) / 100.0;
+    }
     void field(const char* k, std::string& v) const { v = j.get(k).asStringOr(v); }
     void enumField(const char* k, std::string& v, std::initializer_list<const char*> opts) const { readEnum(j, k, v, opts); }
 };
@@ -60,6 +67,7 @@ struct ConfigSaver {
     JsonValue& j;
     template <typename T> void field(const char* k, const T& v) const { j[k] = v; }
     void field(const char* k, int v, int, int) const { j[k] = v; }
+    void field(const char* k, double v, double, double) const { j[k] = std::round(v * 100.0) / 100.0; }
     void enumField(const char* k, const std::string& v, std::initializer_list<const char*>) const { j[k] = v; }
 };
 
@@ -78,6 +86,10 @@ void visitAppScalarFields(Cfg& c, const F& f) {
     f.field("auto_read_on_hover", c.autoReadOnHover);
     f.field("tts_accent", c.ttsAccent);
     f.field("tts_voice_hint", c.ttsVoiceHint);
+    f.field("tts_system_voice_win", c.ttsSystemVoiceWin);
+    f.field("tts_system_voice_mac", c.ttsSystemVoiceMac);
+    f.field("tts_system_speed", c.ttsSystemSpeed, 0.5, 2.0);
+    f.field("tts_system_pitch", c.ttsSystemPitch, 0.5, 2.0);
     f.enumField("tts_provider", c.ttsProvider, { "system", "cloud" });
     f.field("tts_cloud_endpoint", c.ttsCloudEndpoint);
     f.field("tts_cloud_model", c.ttsCloudModel);
@@ -137,6 +149,7 @@ void visitAiScalarFields(Ai& a, const F& f) {
     f.field("external_tts_model", a.externalTtsModel);
     f.field("external_tts_voice", a.externalTtsVoice);
     f.field("external_tts_api_key", a.externalTtsApiKey);
+    f.field("external_tts_speed", a.externalTtsSpeed, 0.5, 2.0);
     f.field("cloud_endpoint", a.cloudEndpoint);
     f.field("cloud_model", a.cloudModel);
     f.field("cloud_api_key", a.cloudApiKey);
@@ -144,6 +157,37 @@ void visitAiScalarFields(Ai& a, const F& f) {
     f.field("cloud_fast_pipeline", a.cloudFastPipeline);
     f.field("cloud_translate_model", a.cloudTranslateModel);
     f.field("cloud_decision_model", a.cloudDecisionModel);
+    f.field("gemini_api_key", a.geminiApiKey);
+    f.field("gemini_translate_option", a.geminiTranslateOption);
+    f.field("gemini_tts_voice", a.geminiTtsVoice);
+    f.field("gemini_tts_speed", a.geminiTtsSpeed, 0.5, 2.0);
+    f.enumField("gemini_tts_style", a.geminiTtsStyle, { "", "clear", "warm", "calm", "cheerful" });
+    f.field("bailian_api_key", a.bailianApiKey);
+    f.field("bailian_translate_option", a.bailianTranslateOption);
+    f.field("bailian_tts_voice", a.bailianTtsVoice);
+    f.field("bailian_tts_speed", a.bailianTtsSpeed, 0.5, 2.0);
+    f.field("bailian_tts_pitch", a.bailianTtsPitch, 0.5, 2.0);
+    f.field("openai_api_key", a.openaiApiKey);
+    f.field("openai_tts_voice", a.openaiTtsVoice);
+    f.field("openai_tts_speed", a.openaiTtsSpeed, 0.5, 2.0);
+    f.enumField("openai_tts_style", a.openaiTtsStyle, { "", "clear", "warm", "calm", "cheerful" });
+    f.field("custom_cloud_endpoint", a.customCloudEndpoint);
+    f.field("custom_cloud_model", a.customCloudModel);
+    f.field("custom_cloud_api_key", a.customCloudApiKey);
+    f.field("custom_cloud_fast_pipeline", a.customCloudFastPipeline);
+    f.field("custom_cloud_translate_model", a.customCloudTranslateModel);
+    f.field("custom_cloud_decision_model", a.customCloudDecisionModel);
+    f.field("custom_cloud_tts_model", a.customCloudTtsModel);
+    f.field("custom_cloud_tts_voice", a.customCloudTtsVoice);
+    f.field("custom_cloud_tts_speed", a.customCloudTtsSpeed, 0.5, 2.0);
+    f.field("local_tts_voice_kokoro", a.localTtsVoiceKokoro);
+    f.field("local_tts_speed_kokoro", a.localTtsSpeedKokoro, 0.5, 2.0);
+    f.field("local_tts_voice_lfm", a.localTtsVoiceLfm);
+    f.field("local_tts_speed_lfm", a.localTtsSpeedLfm, 0.5, 2.0);
+    f.field("local_tts_voice_tiny_voca", a.localTtsVoiceTinyVoca);
+    f.field("local_tts_speed_tiny_voca", a.localTtsSpeedTinyVoca, 0.5, 2.0);
+    f.field("local_tts_voice_custom", a.localTtsVoiceCustom);
+    f.field("local_tts_speed_custom", a.localTtsSpeedCustom, 0.5, 2.0);
     f.field("hf_mirror_url", a.hfMirrorUrl);
     f.field("hf_token", a.hfToken);
     f.field("timeout_ms", a.timeoutMs, 2000, 60000);
@@ -330,7 +374,7 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
         }
 
         if (ai.has("cloud_api_mode")) {
-            readEnum(ai, "cloud_api_mode", dst.cloudApiMode, { "gemini", "openai", "custom" });
+            readEnum(ai, "cloud_api_mode", dst.cloudApiMode, { "gemini", "bailian", "openai", "custom" });
             if (dst.isExplicitOfficialCloudMode()) {
                 applyOfficialCloudApiMode(dst, inferCloudApiMode(dst));
             }
@@ -362,40 +406,47 @@ bool loadConfig(const std::wstring& path, AppConfig& cfg) {
         } else {
             dst.provider = "builtin_local";
         }
+        syncCloudProfilesOnLoad(cfg);
     }
 
     return true;
 }
 
 bool saveConfig(const std::wstring& path, const AppConfig& cfg) {
+    AppConfig norm = cfg;
+    if (!norm.ai.cloudApiMode.empty() || norm.ai.effectiveProvider() == AiProvider::CloudApi ||
+        !trimAscii(norm.ai.cloudApiKey).empty()) {
+        stashCloudProfile(norm, inferCloudApiMode(norm.ai));
+    }
+
     JsonValue root = JsonValue::object();
-    visitAppScalarFields(cfg, ConfigSaver{ root });
-    root["shortcut"] = makeVkArray(cfg.shortcutVks);
-    root["paragraph_drag_trigger"] = makeVkArray(cfg.paragraphDragVks);
-    root["paragraph_shortcut"] = makeVkArray(cfg.paragraphShortcutVks);
-    root["caption_shortcut"] = makeVkArray(cfg.captionShortcutVks);
-    root["onboarding_completed"] = cfg.onboardingCompleted;
-    root["onboarding_step"] = cfg.onboardingCompleted ? 0 : std::clamp(cfg.onboardingStep, 0, 3);
-    root["history_enabled"] = cfg.historyEnabled;
+    visitAppScalarFields(norm, ConfigSaver{ root });
+    root["shortcut"] = makeVkArray(norm.shortcutVks);
+    root["paragraph_drag_trigger"] = makeVkArray(norm.paragraphDragVks);
+    root["paragraph_shortcut"] = makeVkArray(norm.paragraphShortcutVks);
+    root["caption_shortcut"] = makeVkArray(norm.captionShortcutVks);
+    root["onboarding_completed"] = norm.onboardingCompleted;
+    root["onboarding_step"] = norm.onboardingCompleted ? 0 : std::clamp(norm.onboardingStep, 0, 3);
+    root["history_enabled"] = norm.historyEnabled;
 
     JsonValue srcLangs = JsonValue::array();
-    for (const auto& sl : cfg.sourceLanguages) if (!sl.empty()) srcLangs.push_back(sl);
+    for (const auto& sl : norm.sourceLanguages) if (!sl.empty()) srcLangs.push_back(sl);
     root["source_languages"] = std::move(srcLangs);
 
     JsonValue dicts = JsonValue::array();
-    for (const auto& d : cfg.dictionaries) dicts.push_back(d);
+    for (const auto& d : norm.dictionaries) dicts.push_back(d);
     root["dictionaries"] = std::move(dicts);
 
     JsonValue ai = JsonValue::object();
-    visitAiScalarFields(cfg.ai, ConfigSaver{ ai });
-    ai["provider"] = aiProviderToString(cfg.ai.effectiveProvider());
-    if (!cfg.ai.cloudApiMode.empty()) {
-        ai["cloud_api_mode"] = cloudApiModeToString(inferCloudApiMode(cfg.ai));
+    visitAiScalarFields(norm.ai, ConfigSaver{ ai });
+    ai["provider"] = aiProviderToString(norm.ai.effectiveProvider());
+    if (!norm.ai.cloudApiMode.empty()) {
+        ai["cloud_api_mode"] = cloudApiModeToString(inferCloudApiMode(norm.ai));
     }
-    ai["external_vision_enabled"] = cfg.ai.externalVisionEnabled;
+    ai["external_vision_enabled"] = norm.ai.externalVisionEnabled;
 
     JsonValue ml = JsonValue::object();
-    visitManagedLlamaFields(cfg.ai.managedLlama, ConfigSaver{ ml });
+    visitManagedLlamaFields(norm.ai.managedLlama, ConfigSaver{ ml });
     ai["managed_llama"] = std::move(ml);
     root["ai"] = std::move(ai);
 
@@ -413,6 +464,16 @@ const OfficialCloudApiSpec& officialCloudApiSpec(CloudApiMode mode) {
         "gemini-decision-2",
         "AIza..."
     };
+    static constexpr OfficialCloudApiSpec kBailian{
+        CloudApiMode::BailianOfficial,
+        "bailian",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+        "qwen4-35b-a3b",
+        true,
+        "qwen3.8-flash",
+        "qwen4-35b-a3b",
+        "sk-..."
+    };
     static constexpr OfficialCloudApiSpec kOpenAi{
         CloudApiMode::OpenAiOfficial,
         "openai",
@@ -423,7 +484,9 @@ const OfficialCloudApiSpec& officialCloudApiSpec(CloudApiMode mode) {
         "",
         "sk-..."
     };
-    return (mode == CloudApiMode::GeminiOfficial) ? kGemini : kOpenAi;
+    if (mode == CloudApiMode::GeminiOfficial) return kGemini;
+    if (mode == CloudApiMode::BailianOfficial) return kBailian;
+    return kOpenAi;
 }
 
 const std::vector<GeminiTranslateOption>& officialGeminiTranslateOptions() {
@@ -435,28 +498,273 @@ const std::vector<GeminiTranslateOption>& officialGeminiTranslateOptions() {
     return kOpts;
 }
 
+const std::vector<GeminiTranslateOption>& officialBailianTranslateOptions() {
+    static const std::vector<GeminiTranslateOption> kOpts = {
+        { "qwen3.8-flash",                         "Qwen 3.8 Flash",          "qwen3.8-flash", false },
+        { "qwen4-35b-a3b",                         "Qwen4 35B-A3B",           "qwen4-35b-a3b", false },
+        { "qwen3.8-livetranslate-flash-realtime",  "Qwen 3.8 Live Translate", "qwen3.8-flash", true  }
+    };
+    return kOpts;
+}
+
+const std::vector<GeminiTranslateOption>& officialCloudTranslateOptions(CloudApiMode mode) {
+    return (mode == CloudApiMode::BailianOfficial) ? officialBailianTranslateOptions()
+                                                   : officialGeminiTranslateOptions();
+}
+
 bool isOfficialGeminiTranslateModel(const std::string& model) {
     const std::string lo = toLowerAscii(trimAscii(model));
     return lo == "gemini-helium" || lo == "gemini-3.5-flash-lite";
 }
 
-int findOfficialGeminiTranslateOptionIdx(const AppConfig& cfg) {
+bool isOfficialBailianTranslateModel(const std::string& model) {
+    const std::string lo = toLowerAscii(trimAscii(model));
+    return lo == "qwen4-35b-a3b" || lo == "qwen3.8-flash";
+}
+
+int findOfficialCloudTranslateOptionIdx(const AppConfig& cfg, CloudApiMode mode) {
     if (cfg.captionUseLiveTranslate) return 2;
     const std::string lo = toLowerAscii(trimAscii(cfg.ai.cloudTranslateModel));
-    if (lo == "gemini-3.5-flash-lite") return 1;
-    return 0;
+    if (mode == CloudApiMode::BailianOfficial) {
+        return (lo == "qwen4-35b-a3b") ? 1 : 0;
+    }
+    return (lo == "gemini-3.5-flash-lite") ? 1 : 0;
+}
+
+int findOfficialGeminiTranslateOptionIdx(const AppConfig& cfg) {
+    return findOfficialCloudTranslateOptionIdx(cfg, CloudApiMode::GeminiOfficial);
+}
+
+void applyOfficialCloudTranslateOption(AppConfig& cfg, CloudApiMode mode, int idx) {
+    const auto& opts = officialCloudTranslateOptions(mode);
+    if (idx < 0 || idx >= static_cast<int>(opts.size())) idx = 0;
+    const auto& opt = opts[static_cast<size_t>(idx)];
+    cfg.ai.cloudTranslateModel = opt.textModel;
+    cfg.captionUseLiveTranslate = opt.useLiveTranslate;
+    if (mode == CloudApiMode::GeminiOfficial) {
+        cfg.ai.geminiTranslateOption = opt.id;
+    } else if (mode == CloudApiMode::BailianOfficial) {
+        cfg.ai.bailianTranslateOption = opt.id;
+    }
 }
 
 void applyOfficialGeminiTranslateOption(AppConfig& cfg, int idx) {
-    const auto& opts = officialGeminiTranslateOptions();
-    if (idx < 0 || idx >= static_cast<int>(opts.size())) idx = 0;
-    cfg.ai.cloudTranslateModel = opts[static_cast<size_t>(idx)].textModel;
-    cfg.captionUseLiveTranslate = opts[static_cast<size_t>(idx)].useLiveTranslate;
+    applyOfficialCloudTranslateOption(cfg, CloudApiMode::GeminiOfficial, idx);
+}
+
+namespace {
+
+int findTranslateOptionIdxById(CloudApiMode mode, const std::string& optId) {
+    const std::string lo = toLowerAscii(trimAscii(optId));
+    if (lo.empty()) return -1;
+    const auto& opts = officialCloudTranslateOptions(mode);
+    for (size_t i = 0; i < opts.size(); ++i) {
+        if (toLowerAscii(opts[i].id) == lo) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+} // namespace
+
+std::string cloudApiKeyForMode(const AiConfig& ai, CloudApiMode mode) {
+    const std::string* slot = &ai.customCloudApiKey;
+    if (mode == CloudApiMode::GeminiOfficial) slot = &ai.geminiApiKey;
+    else if (mode == CloudApiMode::BailianOfficial) slot = &ai.bailianApiKey;
+    else if (mode == CloudApiMode::OpenAiOfficial) slot = &ai.openaiApiKey;
+    if (!slot->empty()) return *slot;
+    return (inferCloudApiMode(ai) == mode) ? ai.cloudApiKey : std::string{};
+}
+
+void setCloudApiKeyForMode(AiConfig& ai, CloudApiMode mode, const std::string& key) {
+    if (mode == CloudApiMode::GeminiOfficial) ai.geminiApiKey = key;
+    else if (mode == CloudApiMode::BailianOfficial) ai.bailianApiKey = key;
+    else if (mode == CloudApiMode::OpenAiOfficial) ai.openaiApiKey = key;
+    else ai.customCloudApiKey = key;
+    if (inferCloudApiMode(ai) == mode) ai.cloudApiKey = key;
+}
+
+void stashCloudProfile(AppConfig& cfg, CloudApiMode mode) {
+    auto& a = cfg.ai;
+    const std::string activeVoice = trimAscii(cfg.ttsCloudVoice);
+    switch (mode) {
+        case CloudApiMode::GeminiOfficial: {
+            a.geminiApiKey = a.cloudApiKey;
+            const auto& opts = officialGeminiTranslateOptions();
+            a.geminiTranslateOption = opts[static_cast<size_t>(findOfficialCloudTranslateOptionIdx(cfg, mode))].id;
+            if (!activeVoice.empty() && !isKnownOpenAiTtsVoice(activeVoice) && !isKnownBailianTtsVoice(activeVoice)) {
+                a.geminiTtsVoice = activeVoice;
+            }
+            break;
+        }
+        case CloudApiMode::BailianOfficial: {
+            a.bailianApiKey = a.cloudApiKey;
+            const auto& opts = officialBailianTranslateOptions();
+            a.bailianTranslateOption = opts[static_cast<size_t>(findOfficialCloudTranslateOptionIdx(cfg, mode))].id;
+            if (!isKnownGeminiTtsVoice(activeVoice) && !isKnownOpenAiTtsVoice(activeVoice) &&
+                !isLegacyQwen3TtsVoiceName(activeVoice)) {
+                a.bailianTtsVoice = activeVoice;
+            }
+            break;
+        }
+        case CloudApiMode::OpenAiOfficial:
+            a.openaiApiKey = a.cloudApiKey;
+            if (!activeVoice.empty() && !isKnownGeminiTtsVoice(activeVoice) && !isKnownBailianTtsVoice(activeVoice)) {
+                a.openaiTtsVoice = activeVoice;
+            }
+            break;
+        case CloudApiMode::Custom:
+            a.customCloudEndpoint = a.cloudEndpoint;
+            a.customCloudModel = a.cloudModel;
+            a.customCloudApiKey = a.cloudApiKey;
+            a.customCloudFastPipeline = a.cloudFastPipeline;
+            a.customCloudTranslateModel = a.cloudTranslateModel;
+            a.customCloudDecisionModel = a.cloudDecisionModel;
+            a.customCloudTtsModel = trimAscii(cfg.ttsCloudModel);
+            a.customCloudTtsVoice = activeVoice;
+            break;
+    }
+}
+
+void activateCloudProfile(AppConfig& cfg, CloudApiMode mode) {
+    auto& a = cfg.ai;
+    switch (mode) {
+        case CloudApiMode::GeminiOfficial: {
+            applyOfficialCloudApiMode(a, mode);
+            a.cloudApiKey = a.geminiApiKey;
+            const int idx = findTranslateOptionIdxById(mode, a.geminiTranslateOption);
+            applyOfficialCloudTranslateOption(cfg, mode, idx >= 0 ? idx : 0);
+            std::string gv = trimAscii(a.geminiTtsVoice);
+            if (gv.empty() || isKnownOpenAiTtsVoice(gv) || isKnownBailianTtsVoice(gv)) gv = "Kore";
+            a.geminiTtsVoice = gv;
+            cfg.ttsCloudVoice = gv;
+            break;
+        }
+        case CloudApiMode::BailianOfficial: {
+            applyOfficialCloudApiMode(a, mode);
+            a.cloudApiKey = a.bailianApiKey;
+            const int idx = findTranslateOptionIdxById(mode, a.bailianTranslateOption);
+            applyOfficialCloudTranslateOption(cfg, mode, idx >= 0 ? idx : 0);
+            std::string bv = trimAscii(a.bailianTtsVoice);
+            if (isKnownGeminiTtsVoice(bv) || isKnownOpenAiTtsVoice(bv) || isLegacyQwen3TtsVoiceName(bv)) {
+                bv.clear();
+            }
+            a.bailianTtsVoice = bv;
+            cfg.ttsCloudVoice = bv;
+            break;
+        }
+        case CloudApiMode::OpenAiOfficial: {
+            applyOfficialCloudApiMode(a, mode);
+            a.cloudApiKey = a.openaiApiKey;
+            cfg.captionUseLiveTranslate = false;
+            std::string ov = trimAscii(a.openaiTtsVoice);
+            if (ov.empty() || isKnownGeminiTtsVoice(ov) || isKnownBailianTtsVoice(ov)) ov = "coral";
+            a.openaiTtsVoice = ov;
+            cfg.ttsCloudVoice = ov;
+            break;
+        }
+        case CloudApiMode::Custom:
+            a.cloudApiMode = "custom";
+            a.cloudEndpoint = a.customCloudEndpoint.empty()
+                ? "https://api.openai.com/v1/chat/completions"
+                : a.customCloudEndpoint;
+            a.cloudModel = a.customCloudModel;
+            a.cloudApiKey = a.customCloudApiKey;
+            a.cloudFastPipeline = a.customCloudFastPipeline;
+            a.cloudTranslateModel = a.customCloudTranslateModel;
+            a.cloudDecisionModel = a.customCloudDecisionModel;
+            cfg.ttsCloudModel = a.customCloudTtsModel;
+            cfg.ttsCloudVoice = a.customCloudTtsVoice;
+            cfg.captionUseLiveTranslate = false;
+            break;
+    }
+}
+
+void switchCloudProfile(AppConfig& cfg, CloudApiMode prevMode, CloudApiMode nextMode) {
+    if (prevMode != nextMode) {
+        stashCloudProfile(cfg, prevMode);
+    }
+    activateCloudProfile(cfg, nextMode);
+}
+
+void syncCloudProfilesOnLoad(AppConfig& cfg) {
+    auto& a = cfg.ai;
+    const CloudApiMode cm = inferCloudApiMode(a);
+    const std::string legacyKey = trimAscii(a.cloudApiKey);
+    const std::string legacyVoice = trimAscii(cfg.ttsCloudVoice);
+    const bool hasAnyPerProv =
+        !a.geminiApiKey.empty() || !a.geminiTranslateOption.empty() ||
+        !a.bailianApiKey.empty() || !a.bailianTranslateOption.empty() ||
+        !a.openaiApiKey.empty() || !a.customCloudEndpoint.empty() ||
+        !a.customCloudModel.empty() || !a.customCloudApiKey.empty();
+
+    if (!legacyKey.empty()) {
+        if (cm == CloudApiMode::GeminiOfficial && a.geminiApiKey.empty()) {
+            if (legacyKey.rfind("sk-ws-", 0) == 0 || legacyKey.rfind("sk-sp-", 0) == 0) {
+                if (a.bailianApiKey.empty()) a.bailianApiKey = legacyKey;
+                a.cloudApiKey.clear();
+            } else {
+                a.geminiApiKey = legacyKey;
+            }
+        } else if (cm == CloudApiMode::BailianOfficial && a.bailianApiKey.empty()) {
+            if (legacyKey.rfind("AIza", 0) == 0) {
+                if (a.geminiApiKey.empty()) a.geminiApiKey = legacyKey;
+                a.cloudApiKey.clear();
+            } else {
+                a.bailianApiKey = legacyKey;
+            }
+        } else if (cm == CloudApiMode::OpenAiOfficial && a.openaiApiKey.empty()) {
+            a.openaiApiKey = legacyKey;
+        } else if (cm == CloudApiMode::Custom && a.customCloudApiKey.empty()) {
+            a.customCloudApiKey = legacyKey;
+        }
+    }
+
+    // Migrate legacy shared tts_cloud_voice / tts_cloud_model into the active provider's
+    // isolated voice slot only when compatible with that provider.
+    if (!legacyVoice.empty()) {
+        if (cm == CloudApiMode::GeminiOfficial &&
+            (a.geminiTtsVoice.empty() || a.geminiTtsVoice == "Kore") &&
+            !isKnownOpenAiTtsVoice(legacyVoice) && !isKnownBailianTtsVoice(legacyVoice)) {
+            a.geminiTtsVoice = legacyVoice;
+        } else if (cm == CloudApiMode::BailianOfficial &&
+                   a.bailianTtsVoice.empty() &&
+                   !isKnownGeminiTtsVoice(legacyVoice) && !isKnownOpenAiTtsVoice(legacyVoice) &&
+                   !isLegacyQwen3TtsVoiceName(legacyVoice)) {
+            a.bailianTtsVoice = legacyVoice;
+        } else if (cm == CloudApiMode::OpenAiOfficial &&
+                   (a.openaiTtsVoice.empty() || a.openaiTtsVoice == "coral") &&
+                   !isKnownGeminiTtsVoice(legacyVoice) && !isKnownBailianTtsVoice(legacyVoice)) {
+            a.openaiTtsVoice = legacyVoice;
+        } else if (cm == CloudApiMode::Custom && a.customCloudTtsVoice.empty()) {
+            a.customCloudTtsVoice = legacyVoice;
+        }
+    }
+    if (cm == CloudApiMode::Custom && a.customCloudTtsModel.empty() && !trimAscii(cfg.ttsCloudModel).empty()) {
+        a.customCloudTtsModel = trimAscii(cfg.ttsCloudModel);
+    }
+
+    const bool cloudConfigured = !a.cloudApiMode.empty() || a.effectiveProvider() == AiProvider::CloudApi;
+    if (cm == CloudApiMode::GeminiOfficial && a.geminiTranslateOption.empty() && cloudConfigured) {
+        const auto& opts = officialGeminiTranslateOptions();
+        a.geminiTranslateOption = opts[static_cast<size_t>(findOfficialCloudTranslateOptionIdx(cfg, cm))].id;
+    } else if (cm == CloudApiMode::BailianOfficial && a.bailianTranslateOption.empty() && cloudConfigured) {
+        const auto& opts = officialBailianTranslateOptions();
+        a.bailianTranslateOption = opts[static_cast<size_t>(findOfficialCloudTranslateOptionIdx(cfg, cm))].id;
+    } else if (cm == CloudApiMode::Custom && a.customCloudEndpoint.empty() && a.customCloudModel.empty()) {
+        stashCloudProfile(cfg, CloudApiMode::Custom);
+    }
+
+    if (hasAnyPerProv || cloudConfigured || !legacyKey.empty()) {
+        const std::string savedExplicitMode = a.cloudApiMode;
+        activateCloudProfile(cfg, cm);
+        if (savedExplicitMode.empty()) a.cloudApiMode.clear();
+    }
 }
 
 CloudApiMode inferCloudApiMode(const AiConfig& ai) {
     const std::string explicitMode = toLowerAscii(trimAscii(ai.cloudApiMode));
     if (explicitMode == "gemini") return CloudApiMode::GeminiOfficial;
+    if (explicitMode == "bailian") return CloudApiMode::BailianOfficial;
     if (explicitMode == "openai") return CloudApiMode::OpenAiOfficial;
     if (explicitMode == "custom") return CloudApiMode::Custom;
 
@@ -474,6 +782,24 @@ CloudApiMode inferCloudApiMode(const AiConfig& ai) {
         (tr.empty() || tr == gem.translateModel || isOfficialGeminiTranslateModel(tr) || isLegacyOfficialGemTrans) &&
         (dc.empty() || dc == gem.decisionModel)) {
         return CloudApiMode::GeminiOfficial;
+    }
+
+    const auto& bln = officialCloudApiSpec(CloudApiMode::BailianOfficial);
+    const bool isBailianOfficialEp =
+        (ep == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions" ||
+         ep == "https://dashscope.aliyuncs.com/compatible-mode/v1" ||
+         ep == "https://dashscope.aliyuncs.com" ||
+         ep == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions" ||
+         ep == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" ||
+         ep == "https://dashscope-intl.aliyuncs.com" ||
+         ep == "https://dashscope-us.aliyuncs.com/compatible-mode/v1/chat/completions" ||
+         ep == "https://dashscope-us.aliyuncs.com/compatible-mode/v1" ||
+         ep == "https://dashscope-us.aliyuncs.com");
+    if (isBailianOfficialEp &&
+        (md.empty() || md == bln.primaryModel) &&
+        (tr.empty() || tr == bln.translateModel || isOfficialBailianTranslateModel(tr)) &&
+        (dc.empty() || dc == bln.decisionModel)) {
+        return CloudApiMode::BailianOfficial;
     }
 
     const auto& oai = officialCloudApiSpec(CloudApiMode::OpenAiOfficial);
@@ -499,6 +825,8 @@ void applyOfficialCloudApiMode(AiConfig& ai, CloudApiMode mode) {
     ai.cloudModel = s.primaryModel;
     ai.cloudFastPipeline = s.fastPipeline;
     if (mode == CloudApiMode::GeminiOfficial && isOfficialGeminiTranslateModel(ai.cloudTranslateModel)) {
+        ai.cloudTranslateModel = toLowerAscii(trimAscii(ai.cloudTranslateModel));
+    } else if (mode == CloudApiMode::BailianOfficial && isOfficialBailianTranslateModel(ai.cloudTranslateModel)) {
         ai.cloudTranslateModel = toLowerAscii(trimAscii(ai.cloudTranslateModel));
     } else {
         ai.cloudTranslateModel = s.translateModel;

@@ -12,6 +12,8 @@ namespace hoverdict {
 
 struct LaunchOptions {
     bool isQaMode = false;
+    bool isQaSmoke = false;
+    std::string qaFilter;
     bool forceOnboarding = false;
     bool cliMinimized = false;
     bool cliShow = false;

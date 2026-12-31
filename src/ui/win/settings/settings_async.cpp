@@ -112,7 +112,6 @@ void SettingsWindow::startStorageScan(bool scanModels, bool scanDictSizes) {
 }
 
 void SettingsWindow::triggerExternalAutoDetect() {
-    saveExternalEditsToConfig();
     std::string curEp = trimAscii(workingCfg_.ai.externalEndpoint);
     std::string curKey = workingCfg_.ai.externalApiKey;
     externalStatusText_ = trW(uiLang_, StrId::SetStatusScanningExt);
@@ -163,9 +162,6 @@ void SettingsWindow::triggerExternalAutoDetect() {
 
 void SettingsWindow::triggerProviderTestConnection() {
     if (activeProvider_ == AiProvider::Off) return;
-    if (activeProvider_ == AiProvider::ExternalLocal) saveExternalEditsToConfig();
-    else if (activeProvider_ == AiProvider::CloudApi) saveCloudEditsToConfig();
-
     AppConfig preview = buildFinalConfig();
     int target = 0;
     if (activeProvider_ == AiProvider::BuiltinLocal) {
@@ -247,7 +243,10 @@ void SettingsWindow::triggerProviderTestConnection() {
                 msgStr += " · Translate OK";
             }
         }
-        if (ok && !cloudDecMd.empty() && !mb->isCancelled()) {
+        const bool distinctDec = !cloudDecMd.empty() &&
+            (isGeminiDecisionsTarget(ep, cloudDecMd) || isBailianDecisionsTarget(ep, cloudDecMd) ||
+             (cloudDecMd != md && cloudDecMd != cloudTrMd));
+        if (ok && distinctDec && !mb->isCancelled()) {
             std::string decMsg;
             bool decOk = testDecisionConnection(ep, cloudDecMd, key, decMsg, mb->cancelFlag(), std::min(testTimeoutMs, 10000));
             if (!decOk) {
@@ -328,18 +327,15 @@ void SettingsWindow::drainAsyncMailbox() {
             case AsyncMsg::Type::AutoDetectExternal:
                 if (m.reqGen != 0 && m.reqGen != asyncReqGen_) break;
                 if (m.ok) {
-                    bool prev = suppressEditChange_;
-                    suppressEditChange_ = true;
-                    ui::setEditTextUtf8(edExtEndpoint_, m.endpoint);
-                    if (!m.suggestedModel.empty()) ui::setEditTextUtf8(edExtModel_, m.suggestedModel);
-                    if (!m.suggestedAsrModel.empty() && edExtAsrModel_ && trimAscii(ui::getEditTextUtf8(edExtAsrModel_)).empty()) {
-                        ui::setEditTextUtf8(edExtAsrModel_, m.suggestedAsrModel);
+                    workingCfg_.ai.externalEndpoint = m.endpoint;
+                    if (!m.suggestedModel.empty()) workingCfg_.ai.externalModel = m.suggestedModel;
+                    if (!m.suggestedAsrModel.empty() && trimAscii(workingCfg_.ai.externalAsrModel).empty()) {
+                        workingCfg_.ai.externalAsrModel = m.suggestedAsrModel;
                     }
-                    if (!m.suggestedTtsModel.empty() && edExtTtsModel_ && trimAscii(ui::getEditTextUtf8(edExtTtsModel_)).empty()) {
-                        ui::setEditTextUtf8(edExtTtsModel_, m.suggestedTtsModel);
+                    if (!m.suggestedTtsModel.empty() && trimAscii(workingCfg_.ai.externalTtsModel).empty()) {
+                        workingCfg_.ai.externalTtsModel = m.suggestedTtsModel;
                     }
-                    suppressEditChange_ = prev;
-                    saveExternalEditsToConfig();
+                    syncExternalEditsFromConfig();
                     invalidateDirtyCache();
                     needLayout = true;
                 }
@@ -418,6 +414,12 @@ void SettingsWindow::drainAsyncMailbox() {
                 if (phaseChanged && activeTab_ == Tab::About) needLayout = true;
                 break;
             }
+
+            case AsyncMsg::Type::SystemVoicesLoaded:
+            case AsyncMsg::Type::GeminiVoicesLoaded:
+            case AsyncMsg::Type::VoicePreviewState:
+                handleVoicePreviewAsyncMsg(m);
+                break;
         }
     }
     if (needLayout) {

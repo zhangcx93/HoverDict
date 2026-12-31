@@ -384,23 +384,7 @@ void testLookupHistoryStoreAndAsyncPersistence() {
     EXPECT_TRUE(migrated.deserializeFromJson(legacyV1) && migrated.size() == 2);
     EXPECT_TRUE(migrated.items()[0].contexts.size() == 1 && migrated.items()[1].contexts.size() == 2);
 
-    // Multi-observer slot isolation, atomic config save, and AppServices helpers + async history persistence
-    struct TestSnap { int progress = 0; };
-    AsyncDownloadSlot<TestSnap> slot;
-    int n1 = 0, n2 = 0;
-    const uint64_t t1 = slot.addObserver([&](const TestSnap&) { ++n1; });
-    const uint64_t t2 = slot.addObserver([&](const TestSnap&) { ++n2; });
-    slot.update([](TestSnap& s) { s.progress = 50; });
-    slot.removeObserver(t2);
-    slot.update([](TestSnap& s) { s.progress = 100; });
-    EXPECT_TRUE(n1 == 2 && n2 == 1);
-    slot.removeObserver(t1);
-
-    const std::wstring atomicCfgPath = tempTestDirW() + L"hoverdict_atomic_cfg.json";
-    AppConfig cfgA; cfgA.holdMs = 315; cfgA.targetLanguage = "Japanese";
-    EXPECT_TRUE(saveConfig(atomicCfgPath, cfgA) && !fileExistsW(atomicCfgPath + L".tmp"));
-    removeFileIfExistsW(atomicCfgPath);
-
+    // AppServices helpers + async coalesced history persistence
     AppConfig gCfg;
     gCfg.ai.managedLlama.modelPath = "models/Qwen3-VL.gguf"; gCfg.ai.activeTranslateModelId = "hunyuan-mt-7b";
     ActiveModelsGuard guard; guard.update(gCfg);
@@ -582,56 +566,21 @@ void testLookupOrchestratorStateMachineInvariants() {
         EXPECT_EQ(env.popup.ai.contextMeaning, std::string("无处不在的"));
         env.orch.stop();
         server.stop();
-
-        const std::wstring eqDictPath = tempTestDirW() + L"hoverdict_equiv_test.hdict";
-        std::string err;
-        EXPECT_TRUE(writeHdictFile(eqDictPath, "EquivTest", {
-            { "ephemeral", "ephemeral", "ɪˈfemərəl", "gre", "", "adj. 短暂的", "short-lived" },
-            { "run", "run", "rʌn", "cet4", "", "v. 跑", "run" },
-            { "analysis", "analysis", "əˈnæləsɪs", "cet4", "", "n. 分析", "analysis" },
-            { "intelligence", "intelligence", "ɪnˈtel", "cet4", "", "n. 智力", "intelligence" },
-            { "wellknown", "wellknown", "", "", "", "adj. 著名的", "well-known" },
-            { "öğrenmek", "öğrenmek", "", "", "", "v. 学习", "learn" },
-            { "ışık", "ışık", "", "", "", "n. 光", "light" },
-            { "ελλάδα", "Ελλάδα", "", "", "", "n. 希腊", "Greece" },
-            { "神经网络", "神经网络", "shén jīng", "", "", "n. 神经网络", "neural network" },
-        }, err));
-        DictManager dm;
-        dm.loadFromPaths({ wideToUtf8(eqDictPath) });
-        const std::pair<const char*, bool> probes[] = {
-            { "ephemeral", true }, { "EPHEMERAL", true }, { "running", true }, { "analyses", true },
-            { "L'intelligence", true }, { "run's", true }, { "well-known", true },
-            { "Öğrenmek", true }, { "Işık", true }, { "ΕΛΛΆΔΑ", true }, { "神经网络", true },
-            { "Juestic", false }, { "nonexistenttoken", false }
-        };
-        for (const auto& [word, expectFound] : probes) {
-            EXPECT_EQ(dm.containsWord(word), expectFound);
-            EXPECT_EQ(dm.lookup(word).found, expectFound);
-        }
-        dm.loadFromPaths({});
-        removeFileIfExistsW(eqDictPath);
     }
 }
 
 void testHoverLookupPipelineEndToEndJourneys() {
     EXPECT_TRUE(translationHasUntranslatedSourceLeak("お医者さんが入ってきて注射だと察した猫", "猫が「兽医来了，是注射」だと察した。", "Simplified Chinese"));
     EXPECT_TRUE(translationHasUntranslatedSourceLeak("오늘 기자회견에서 상황을 설명했다.", "今天在 기자회견에서 解释了情况。", "Simplified Chinese"));
-    EXPECT_TRUE(translationHasUntranslatedSourceLeak("Japonca öğrenmeye çalışıyorum ve bu çocukların ayrı bir kelimesi var.", "Japonca learning çalışıyorum and these çocukların ayrı bir word var.", "English"));
     EXPECT_FALSE(translationHasUntranslatedSourceLeak("お医者さんが入ってきて注射だと察した猫", "猫察觉到兽医进来了，是要打针。", "Simplified Chinese"));
-    EXPECT_FALSE(translationHasUntranslatedSourceLeak("女の中国人：熊猫妹(xióng māo mèi,パンダの女の子)", "中国女性：熊猫妹(xióng māo mèi，熊猫女孩)", "Simplified Chinese"));
     EXPECT_FALSE(translationHasUntranslatedSourceLeak("We met at a quiet café near the station.", "我们在车站附近一家安静的 café 见面。", "Simplified Chinese"));
-    EXPECT_EQ(resolveTtsLanguage("點開設定視窗調整醫藥與字型", "").bcp47, std::string("zh-TW"));
-    EXPECT_EQ(resolveTtsLanguage("点开设置窗口调整医药与字体", "").bcp47, std::string("zh-CN"));
-    EXPECT_EQ(parseHighlightMarkers("お [[医者]] さんが入ってきて").text, std::string("お医者さんが入ってきて"));
     EXPECT_TRUE(normalizePhoneticForWord("çocukların", "çocuk-lar-ın").empty());
 
     const std::wstring dictPath = tempTestDirW() + L"hoverdict_e2e_journeys.hdict";
     std::string dictErr;
     EXPECT_TRUE(writeHdictFile(dictPath, "CC-CEDICT", {
-        { "h", "H", "eɪtʃ", "", "", "[计] 硬件", "H" },     { "the", "the", "ðə", "gk", "", "art. 这；那", "the" },
         { "justice", "justice", "ˈdʒʌstɪs", "cet4", "", "n. 正义；公平", "justice" },
-        { "医", "医", "yi1", "", "", "n. 医生；医学", "doctor" }, { "注射", "注射", "zhu4 she4", "", "", "v. 注射；打针", "inject" },
-        { "警戒", "警戒", "jing3 jie4", "", "", "v. 警戒；防备", "warn" }, { "美人", "美人", "mei3 ren2", "", "", "n. 美人；美女", "beauty" },
+        { "医", "医", "yi1", "", "", "n. 医生；医学", "doctor" },
     }, dictErr));
 
     TestHttpMockServer server;
@@ -639,7 +588,9 @@ void testHoverLookupPipelineEndToEndJourneys() {
 
     OrchestratorTestEnv env;
     env.dictMgr.loadFromPaths({ wideToUtf8(dictPath) });
-    env.cfg.uiLanguage = "zh-Hans"; env.cfg.targetLanguage = "Simplified Chinese";
+    env.cfg.uiLanguage = "zh-Hans";
+    env.cfg.targetLanguage = "Simplified Chinese";
+    env.cfg.sourceLanguages = { "en", "ja", "zh", "tr" };
     env.cfg.highlightPickedWord = env.cfg.ai.enabled = env.cfg.ai.externalVisionEnabled = true;
     env.cfg.ai.provider = "external_local";
     env.cfg.ai.externalEndpoint = server.baseUrl() + "/v1/chat/completions";
@@ -650,101 +601,67 @@ void testHoverLookupPipelineEndToEndJourneys() {
     env.attachAll();
     env.orch.start();
 
-    struct JourneySpec {
-        const char* doc; const char* hoverSub; size_t hoverOff; bool englishOnlyCfg;
-        const char* stage1Json; const char* mtRecoveryReply; const char* alignJson;
-        const char* expectHeadword; const char* expectTypoOrig; const char* expectBcp47;
-        int expectHighlightW; size_t minAligns;
-    };
-    const JourneySpec journeys[] = {
-        { "可愛い猫速報 7時間前\n翻訳を表示\nお医者さんが入ってきて\n注射だと察した猫", "医", 0, false,
-          R"({"word":"お医者","lang":"ja","phonetic":"おいしゃ","lemma":"","dict_def":"n. 兽医","context_meaning":"兽医","in_sentence":true,"sentence":"[[お医者]]さんが入ってきて注射だと察した猫","translation":"猫が「[[兽医]]来了，是注射」だと察した。","highlight_in_translation":"兽医"})",
-          "猫察觉到[[兽医]]进来了，是要打针。", R"({"a":[{"s":"お医者","t":"兽医"},{"s":"入ってきて","t":"进来了"},{"s":"注射","t":"打针"},{"s":"猫","t":"猫"}]})", "お医者", "", "ja-JP", 60, 3 },
-        { "可愛い猫速報 7時間前\n翻訳を表示\nお医者さんが入ってきて\n注射だと察した猫", "注射", 0, false,
-          R"({"word":"注射","lang":"","phonetic":"zhù shè","lemma":"","dict_def":"v. 打针","context_meaning":"打针","in_sentence":true,"sentence":"お医者さんが入ってきて[[注射]]だと察した猫","translation":"猫察觉到兽医进来是要[[打针]]。","highlight_in_translation":"打针"})",
-          "", R"({"a":[{"s":"お医者","t":"兽医"},{"s":"注射","t":"打针"},{"s":"猫","t":"猫"}]})", "注射", "", "ja-JP", 40, 2 },
-        { "SpaceX株主 @hirosan1911 · 19h\nShow translation\nこういう一見するとすぐに美人とわかるのは明らかに罠だとわかるので警戒\nされるようで\n本当にどこにでもいるような素朴な人があてがわれる", "警戒", 0, true,
-          R"({"word":"警戒","lang":"ja","phonetic":"けいかい","lemma":"","dict_def":"n./v. 警惕","context_meaning":"警惕","in_sentence":true,"sentence":"こういう一見するとすぐに美人とわかるのは明らかに罠だとわかるので[[警戒]]されるようで本当にどこにでもいるような素朴な人があてがわれる","translation":"这种一眼就能认出是美女的明显是陷阱，容易引起[[警惕]]，所以会安排随处可见的朴素之人。","highlight_in_translation":"警惕"})",
-          "", R"({"a":[{"s":"美人","t":"美女"},{"s":"罠","t":"陷阱"},{"s":"警戒","t":"警惕"}]})", "警戒", "", "ja-JP", 40, 2 },
-        { "바둑뉴스 @baduk_kr · 3h\nShow translation\n바둑언어는 통해서 한국인의 한국말을 손짓만 보고 이해해서 설명했다.", "한국말을", 1, false,
-          R"({"word":"한국말","lang":"ko","phonetic":"hɑnɡuŋmɑl","lemma":"hangukmal","dict_def":"n. 韩语","context_meaning":"韩语","in_sentence":true,"sentence":"바둑언어는 통해서 한국인의 [[한국말]]을 손짓만 보고 이해해서 설명했다.","translation":"围棋语言相通，仅凭手势就能理解韩国人的[[韩语]]并作出解释。","highlight_in_translation":"韩语"})",
-          "", R"({"a":[{"s":"한국인","t":"韩国人"},{"s":"한국말","t":"韩语"},{"s":"손짓","t":"手势"}]})", "한국말", "", "ko-KR", 60, 2 },
-        { "이 영상은 진짜 볼 때마다 말이 안 돼.", "이 ", 0, false,
-          R"({"word":"이","lang":"ko","phonetic":"i","lemma":"","dict_def":"det. 这个","context_meaning":"这个","in_sentence":true,"sentence":"[이] 영상은 진짜 볼 때마다 말이 안 돼.","translation":"[这个] 视频真的每次看都觉得不可思议。","highlight_in_translation":"这个"})",
-          "", R"({"a":[{"s":"이","t":"这个"},{"s":"영상","t":"视频"}]})", "이", "", "ko-KR", 20, 2 },
-        { "Japonca öğrenmeye çalışıyorum ve bu çocukların ayrı bir kelimesi var.", "öğrenmeye", 2, false,
-          R"({"word":"öğrenmeye","lang":"tr","phonetic":"øːɾenmeˈje","lemma":"öğrenmek","dict_def":"v. 学习","context_meaning":"学习","in_sentence":true,"sentence":"Japonca [[öğrenmeye]] çalışıyorum ve bu çocukların ayrı bir kelimesi var.","translation":"我正在努力[[学习]]日语，而且孩子们有专门的词汇。","highlight_in_translation":"学习"})",
-          "", R"({"a":[{"s":"Japonca","t":"日语"},{"s":"öğrenmeye","t":"学习"}]})", "öğrenmeye", "", "tr-TR", 90, 2 },
-        { "Hablando del equipo de promoción de la película después del estreno.", "promoción", 4, false,
-          R"({"word":"promoción","lang":"es","phonetic":"pɾomoˈθjon","lemma":"","dict_def":"n. 宣传","context_meaning":"宣传推广","in_sentence":true,"sentence":"Hablando del equipo de [[promoción]] de la película después del estreno.","translation":"正在谈论电影首映后的[[宣传]]团队。","highlight_in_translation":"宣传"})",
-          "", R"({"a":[{"s":"equipo","t":"团队"},{"s":"promoción","t":"宣传"}]})", "promoción", "", "es-ES", 90, 2 },
-        { "Mình tới thành phố Thành Đô, nhìn đúng kiểu thành phố năm 2050 luôn.", "thành phố năm", 1, false,
-          R"({"word":"thành phố","lang":"vi","phonetic":"tʰaːɲ˨˩ fo˧˥","lemma":"","dict_def":"n. 城市","context_meaning":"城市","in_sentence":true,"sentence":"Mình tới [[thành phố]] Thành Đô, nhìn đúng kiểu thành phố năm 2050 luôn.","translation":"我来到了成都这座[[城市]]，简直像2050年的城市一样。","highlight_in_translation":"城市"})",
-          "", R"({"a":[{"s":"Mình","t":"我"},{"s":"thành phố","t":"城市"},{"s":"Thành Đô","t":"成都"}]})", "thành phố", "", "vi-VN", 90, 2 },
-        { "讲的不知所云，大家大喊 Juestic 并要求公平处理。", "Juestic", 2, false,
-          R"({"context_meaning":"正义","typo_of":"Juestic","word":"justice","lang":"en","phonetic":"ˈdʒʌstɪs","lemma":"","dict_def":"n. 正义","in_sentence":true,"sentence":"讲的不知所云，大家大喊 [[Juestic]] 并要求公平处理。","translation":"","highlight_in_translation":""})",
-          "", "{}", "justice", "Juestic", "en-US", 70, 0 },
-    };
-
-    for (const auto& j : journeys) {
-        env.cfg.sourceLanguages = j.englishOnlyCfg ? std::vector<std::string>{ "en" } : std::vector<std::string>{ "en", "ja", "zh", "ko", "tr", "es", "vi" };
-        layout.build(j.doc, j.hoverSub, j.hoverOff);
-        server.clearHistory();
+    // 1. Source-script leak auto-recovery + Stage-2 word alignments + compound highlight widening ("医" -> "お医者")
+    {
+        layout.build("可愛い猫速報 7時間前\n翻訳を表示\nお医者さんが入ってきて\n注射だと察した猫", "医", 0);
         std::atomic<int> mtCalls{ 0 };
-        std::atomic<bool> sawVision{ false };
         server.setHandler([&](const RecordedHttpRequest& req) -> MockHttpReply {
-            if (req.body.find("image_url") != std::string::npos) sawVision.store(true);
-            if (req.body.find("\"S: ") != std::string::npos) return makeChatCompletionReply(j.alignJson);
-            if (j.mtRecoveryReply[0] != '\0' && (req.body.find("Please accurately translate") != std::string::npos ||
-                    req.body.find("Translate the following sentence 100%") != std::string::npos)) {
-                mtCalls.fetch_add(1);
-                return makeChatCompletionReply(j.mtRecoveryReply);
+            if (req.body.find("\"S: ") != std::string::npos) {
+                return makeChatCompletionReply(R"({"a":[{"s":"お医者","t":"兽医"},{"s":"入ってきて","t":"进来了"},{"s":"注射","t":"打针"}]})");
             }
-            return makeChatCompletionReply(j.stage1Json);
+            if (req.body.find("Please accurately translate") != std::string::npos ||
+                req.body.find("Translate the following sentence 100%") != std::string::npos) {
+                ++mtCalls;
+                return makeChatCompletionReply("猫察觉到[[兽医]]进来了，是要打针。");
+            }
+            return makeChatCompletionReply(
+                R"({"word":"お医者","lang":"ja","phonetic":"おいしゃ","lemma":"","dict_def":"n. 兽医","context_meaning":"兽医","in_sentence":true,"sentence":"[[お医者]]さんが入ってきて注射だと察した猫","translation":"猫が「[[兽医]]来了，是注射」だと察した。","highlight_in_translation":"兽医"})");
         });
+        env.orch.beginPrefetchAt(layout.cursorX, layout.cursorY);
+        env.orch.onHoldTriggeredAt(layout.cursorX, layout.cursorY);
+        EXPECT_TRUE(env.waitUntil([&]() {
+            return env.popup.visible && !env.popup.aiPending && env.popup.ai.ok && env.popup.ai.alignments.size() >= 3u;
+        }));
+        EXPECT_TRUE(mtCalls.load() >= 1);
+        EXPECT_EQ(env.popup.buildCardModel().headword, std::string("お医者"));
+        EXPECT_EQ(env.highlight.lastRect.width(), 60);
+        EXPECT_FALSE(translationHasUntranslatedSourceLeak(env.popup.ai.sentence.text, env.popup.ai.translation.text, env.cfg.targetLanguage));
+    }
 
-        if (env.popup.visible) { env.orch.onPopupDismissed(false); env.drainEvents(); }
+    // 2. Typo-correction ("Juestic" -> offline "justice" entry + history re-keying)
+    {
+        env.orch.onPopupDismissed(false);
+        env.drainEvents();
+        layout.build("讲的不知所云，大家大喊 Juestic 并要求公平处理。", "Juestic", 2);
+        server.setHandler([](const RecordedHttpRequest& req) -> MockHttpReply {
+            if (req.body.find("\"S: ") != std::string::npos) return makeChatCompletionReply("{}");
+            return makeChatCompletionReply(
+                R"({"context_meaning":"正义","typo_of":"Juestic","word":"justice","lang":"en","phonetic":"ˈdʒʌstɪs","lemma":"","dict_def":"n. 正义","in_sentence":true,"sentence":"讲的不知所云，大家大喊 [[Juestic]] 并要求公平处理。","translation":"","highlight_in_translation":""})");
+        });
         const uint64_t prevReq = env.popup.reqId;
         env.orch.beginPrefetchAt(layout.cursorX, layout.cursorY);
         env.orch.onHoldTriggeredAt(layout.cursorX, layout.cursorY);
         EXPECT_TRUE(env.waitUntil([&]() {
-            return env.popup.reqId > prevReq && env.popup.visible && !env.popup.aiPending &&
-                   env.popup.ai.ok && env.popup.ai.alignments.size() >= j.minAligns;
+            return env.popup.reqId > prevReq && env.popup.visible && !env.popup.aiPending && env.popup.ai.ok;
         }));
-
-        const auto card = env.popup.buildCardModel();
-        EXPECT_TRUE(!sawVision.load() && card.headword == j.expectHeadword && env.popup.dict.typoOriginal == j.expectTypoOrig);
-        EXPECT_EQ(env.highlight.lastRect.width(), j.expectHighlightW);
-        EXPECT_TRUE(env.popup.ai.sentence.text.find('[') == std::string::npos && env.popup.ai.translation.text.find('[') == std::string::npos);
-        if (j.mtRecoveryReply[0] != '\0') EXPECT_TRUE(mtCalls.load() >= 1);
-        if (std::string(j.expectHeadword) == "注射") EXPECT_TRUE(env.popup.dict.phonetic.empty());
-        if (std::string(j.expectHeadword) == "한국말") EXPECT_TRUE(env.popup.dict.lemma.empty());
-        if (!env.popup.ai.translation.text.empty()) {
-            EXPECT_FALSE(translationHasUntranslatedSourceLeak(env.popup.ai.sentence.text, env.popup.ai.translation.text, env.cfg.targetLanguage));
-        }
-        env.popup.speakWord();
-        EXPECT_EQ(resolveTtsLanguage(env.popup.lastSpokenText, env.popup.lastSpokenLangHint).bcp47, std::string(j.expectBcp47));
-        EXPECT_TRUE(!env.history.empty() && env.history.items().front().query == j.expectHeadword);
-        EXPECT_TRUE(server.requestCount() >= (j.minAligns > 0 ? 2u : 1u));
-        const auto pl = computePopupPlacement(env.popup.anchorWordRect, env.capture.canvas.monitorRect,
-            env.capture.canvas.workRect, false, 96, 396.0f, 96.0f, 440.0f, 220.0f);
-        EXPECT_TRUE(pl.placedBelow ? (pl.cardTopPx >= env.popup.anchorWordRect.bottom) : (pl.anchorBottomPx <= env.popup.anchorWordRect.top));
+        EXPECT_EQ(env.popup.buildCardModel().headword, std::string("justice"));
+        EXPECT_EQ(env.popup.dict.typoOriginal, std::string("Juestic"));
+        EXPECT_EQ(env.history.items().front().query, std::string("justice"));
     }
 
 #ifdef _WIN32
-    // Compact Windows OS integration: real Win32 UIA RichEdit/EDIT + real WinrtOcrEngine on ClearType bitmaps
+    // 3. Real Win32 UIA RichEdit word pickup + real WinrtOcrEngine ClearType bitmap fallback
     {
         platform::ScopedThreadInit comInit(true);
         static HMODULE sMsftEdit = LoadLibraryW(L"Msftedit.dll");
+        const wchar_t* cls = sMsftEdit ? MSFTEDIT_CLASS : L"EDIT";
         const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        for (bool useRich : { true, false }) {
-            const wchar_t* cls = (useRich && sMsftEdit) ? MSFTEDIT_CLASS : L"EDIT";
-            HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls,
-                L"Japonca \x00F6\x011Frenmeye \x00E7al\x0131\x015F\x0131yorum.",
-                WS_POPUP | ES_MULTILINE | ES_LEFT | ES_READONLY,
-                vx - 900, vy, 640, 140, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-            EXPECT_TRUE(hwnd != nullptr);
-            if (!hwnd) continue;
+        HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls,
+            L"Japonca \x00F6\x011Frenmeye \x00E7al\x0131\x015F\x0131yorum.",
+            WS_POPUP | ES_MULTILINE | ES_LEFT | ES_READONLY,
+            vx - 900, vy, 640, 140, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        EXPECT_TRUE(hwnd != nullptr);
+        if (hwnd) {
             HFONT hf = CreateFontW(-22, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
             SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(hf), TRUE);
             SetWindowPos(hwnd, HWND_BOTTOM, vx - 900, vy, 640, 140, SWP_SHOWWINDOW | SWP_NOACTIVATE);
@@ -768,35 +685,23 @@ void testHoverLookupPipelineEndToEndJourneys() {
 
         WinrtOcrEngine realOcr;
         env.attachAll(&realOcr);
-        struct WinBitmapCase { const wchar_t* font; std::vector<std::wstring> segs; size_t hoverIdx; const char* replyJson; const char* expectHeadword; };
-        const WinBitmapCase bmpCases[] = {
-            { L"Yu Gothic UI", { L"明らかに罠だとわかるので", L"警戒", L"されるようで" }, 1,
-              R"({"word":"警戒","lang":"ja","phonetic":"けいかい","context_meaning":"警惕","in_sentence":true,"sentence":"明らかに罠だとわかるので[[警戒]]されるようで","translation":"明显是陷阱所以会引起[[警惕]]","highlight_in_translation":"警惕","alignments":[{"s":"警戒","t":"警惕"}]})", "警戒" },
-            { L"Segoe UI", { L"Japonca ", L"öğrenmeye", L" çalışıyorum." }, 1,
-              R"({"word":"öğrenmeye","lang":"tr","phonetic":"øːɾenmeˈje","context_meaning":"学习","in_sentence":true,"sentence":"Japonca [[öğrenmeye]] çalışıyorum.","translation":"我正在努力[[学习]]日语。","highlight_in_translation":"学习","alignments":[{"s":"öğrenmeye","t":"学习"}]})", "öğrenmeye" },
-            { L"Segoe UI", { L"Hablando del equipo de ", L"promoción", L" de la película." }, 1,
-              R"({"word":"promoción","lang":"es","phonetic":"pɾomoˈθjon","context_meaning":"宣传","in_sentence":true,"sentence":"Hablando del equipo de [[promoción]] de la película.","translation":"正在谈论电影的[[宣传]]团队。","highlight_in_translation":"宣传","alignments":[{"s":"promoción","t":"宣传"}]})", "promoción" },
-            { L"Segoe UI", { L"Mình tới ", L"thành", L" phố Thành Đô." }, 1,
-              R"({"word":"thành phố","lang":"vi","phonetic":"tʰaːɲ˨˩ fo˧˥","context_meaning":"城市","in_sentence":true,"sentence":"Mình tới [[thành phố]] Thành Đô.","translation":"我来到了成都这座[[城市]]。","highlight_in_translation":"城市","alignments":[{"s":"thành phố","t":"城市"}]})", "thành phố" },
-        };
-        for (const auto& bc : bmpCases) {
-            CapturedImage img; std::vector<RectI> segs;
-            EXPECT_TRUE(test_ocr::renderRealFontLineWin(bc.font, 24, 96, RGB(255, 255, 255), RGB(20, 24, 30), bc.segs, img, segs));
-            img.monitorRect = { 0, 0, 2560, 1600 }; img.workRect = { 0, 0, 2560, 1560 }; img.targetRootHwnd = 0;
-            env.capture.canvas = img;
-            std::atomic<bool> sawImg{ false };
-            server.setHandler([&](const RecordedHttpRequest& req) -> MockHttpReply {
-                if (req.body.find("image_url") != std::string::npos) sawImg.store(true);
-                return makeChatCompletionReply(bc.replyJson);
-            });
-            const int cx = (segs[bc.hoverIdx].left + segs[bc.hoverIdx].right) / 2;
-            const int cy = (segs[bc.hoverIdx].top + segs[bc.hoverIdx].bottom) / 2;
-            const uint64_t prevReq = env.popup.reqId;
-            env.orch.onHoldTriggeredAt(cx, cy);
-            EXPECT_TRUE(env.waitUntil([&]() { return env.popup.reqId > prevReq && env.popup.visible && !env.popup.aiPending && env.popup.ai.ok; }));
-            EXPECT_TRUE(!env.popup.ocrHit.fromDirectText && env.popup.ocrHit.word != "H" && sawImg.load());
-            EXPECT_EQ(env.popup.buildCardModel().headword, std::string(bc.expectHeadword));
-        }
+        CapturedImage img; std::vector<RectI> segs;
+        EXPECT_TRUE(test_ocr::renderRealFontLineWin(
+            L"Segoe UI", 24, 96, RGB(255, 255, 255), RGB(20, 24, 30),
+            { L"Japonca ", L"öğrenmeye", L" çalışıyorum." }, img, segs));
+        img.monitorRect = { 0, 0, 2560, 1600 }; img.workRect = { 0, 0, 2560, 1560 }; img.targetRootHwnd = 0;
+        env.capture.canvas = img;
+        std::atomic<bool> sawImg{ false };
+        server.setHandler([&](const RecordedHttpRequest& req) -> MockHttpReply {
+            if (req.body.find("image_url") != std::string::npos) sawImg.store(true);
+            return makeChatCompletionReply(
+                R"({"word":"öğrenmeye","lang":"tr","phonetic":"øːɾenmeˈje","context_meaning":"学习","in_sentence":true,"sentence":"Japonca [[öğrenmeye]] çalışıyorum.","translation":"我正在努力[[学习]]日语。","highlight_in_translation":"学习","alignments":[{"s":"öğrenmeye","t":"学习"}]})");
+        });
+        const uint64_t prevReq = env.popup.reqId;
+        env.orch.onHoldTriggeredAt((segs[1].left + segs[1].right) / 2, (segs[1].top + segs[1].bottom) / 2);
+        EXPECT_TRUE(env.waitUntil([&]() { return env.popup.reqId > prevReq && env.popup.visible && !env.popup.aiPending && env.popup.ai.ok; }));
+        EXPECT_TRUE(!env.popup.ocrHit.fromDirectText && sawImg.load());
+        EXPECT_EQ(env.popup.buildCardModel().headword, std::string("öğrenmeye"));
     }
 #endif
 

@@ -69,14 +69,15 @@ bool GlyphRasterizer::init(int canvasSize, const std::vector<GlyphFontSpec>& fon
         CGContextSetShouldAntialias(impl_->ctx, true);
         CGContextSetAllowsFontSmoothing(impl_->ctx, false);
 
+        const CGFloat fontPt = std::max<CGFloat>(24.0, (static_cast<CGFloat>(canvasSize) * 36.0) / 52.0);
         impl_->fonts.reserve(fonts.size());
         for (const auto& spec : fonts) {
             NSString* fam = [NSString stringWithUTF8String:spec.familyUtf8.c_str()];
-            CTFontRef base = fam ? CTFontCreateWithName((__bridge CFStringRef)fam, 32.0, nullptr) : nullptr;
+            CTFontRef base = fam ? CTFontCreateWithName((__bridge CFStringRef)fam, fontPt, nullptr) : nullptr;
             CTFontRef finalFont = base;
             if (base && spec.bold) {
                 CTFontRef bold = CTFontCreateCopyWithSymbolicTraits(
-                    base, 32.0, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
+                    base, fontPt, nullptr, kCTFontBoldTrait, kCTFontBoldTrait);
                 if (bold) {
                     CFRelease(base);
                     finalFont = bold;

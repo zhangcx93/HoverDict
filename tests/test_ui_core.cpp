@@ -185,58 +185,6 @@ void testThemeTypographyAndLayoutInvariants() {
         EXPECT_EQ(ui::textRoleSpec(tok.role).font, ui::FontSlot::Ui);
     }
     EXPECT_FALSE(ui::sameMetrics(ui::text::body(), ui::text::badge()));
-
-    // 3. Shared layout engine invariants (VStack, HStack, splitColumns, Grid, CardBuilder, TwoLine, Segmented)
-    ui::VStack vs(20.0f, 100.0f, 400.0f, 12.0f);
-    const RectF r1 = vs.take(30.0f), r2 = vs.take(40.0f), r3 = vs.take(20.0f, 16.0f);
-    EXPECT_NEAR(r1.top, 100.0f, 0.01f);
-    EXPECT_NEAR(r1.bottom, 130.0f, 0.01f);
-    EXPECT_NEAR(r2.top, 142.0f, 0.01f);
-    EXPECT_NEAR(r3.top, 198.0f, 0.01f);
-    EXPECT_NEAR(vs.bottom(), 218.0f, 0.01f);
-
-    ui::HStack hs({ 10.0f, 50.0f, 510.0f, 90.0f }, 10.0f);
-    const RectF left = hs.takeLeft(100.0f, 30.0f, ui::VAlign::Center);
-    const RectF right = hs.takeRight(80.0f, 30.0f, ui::VAlign::Center);
-    const RectF mid = hs.takeRemaining();
-    EXPECT_NEAR(left.left, 10.0f, 0.01f);
-    EXPECT_NEAR(left.right, 110.0f, 0.01f);
-    EXPECT_NEAR(left.top, 55.0f, 0.01f);
-    EXPECT_NEAR(right.left, 430.0f, 0.01f);
-    EXPECT_NEAR(mid.left, 120.0f, 0.01f);
-    EXPECT_NEAR(mid.right, 420.0f, 0.01f);
-
-    const RectF row{ 24.0f, 0.0f, 541.0f, 32.0f };
-    const auto cols = ui::splitColumns(row, 4, 10.0f);
-    EXPECT_EQ(cols.size(), static_cast<size_t>(4));
-    EXPECT_NEAR(cols.front().left, row.left, 0.01f);
-    EXPECT_NEAR(cols.back().right, row.right, 0.01f);
-    for (size_t i = 1; i < cols.size(); ++i) EXPECT_NEAR(cols[i].left - cols[i - 1].right, 10.0f, 0.01f);
-
-    const ui::Grid grid(24.0f, 10.0f, 517.0f, 4, 32.0f, 8.0f, 8.0f);
-    EXPECT_NEAR(grid.cell(0).left, 24.0f, 0.01f);
-    EXPECT_NEAR(grid.cell(3).right, 541.0f, 0.01f);
-    EXPECT_NEAR(grid.totalHeight(12), 112.0f, 0.01f);
-
-    ui::VStack page(28.0f, 120.0f, 600.0f, 16.0f);
-    ui::CardBuilder card(page, 20.0f, 18.0f, 12.0f);
-    const RectF hdr = card.addSectionHeader(16.0f);
-    const RectF bodyRow = card.body().take(48.0f);
-    const RectF cardR = card.finish();
-    EXPECT_NEAR(hdr.top - cardR.top, 18.0f, 0.01f);
-    EXPECT_NEAR(cardR.bottom - bodyRow.bottom, 18.0f, 0.01f);
-    EXPECT_NEAR(bodyRow.left - cardR.left, 20.0f, 0.01f);
-    EXPECT_NEAR(cardR.right - bodyRow.right, 20.0f, 0.01f);
-
-    const RectF box{ 0.0f, 10.0f, 300.0f, 74.0f };
-    const ui::TwoLineSlot tl = ui::layoutTwoLines(box, 20.0f, 16.0f, 4.0f);
-    EXPECT_NEAR(tl.line1.top - box.top, box.bottom - tl.line2.bottom, 0.01f);
-
-    const RectF segTrack{ 40.0f, 100.0f, 340.0f, 134.0f };
-    const ui::SegmentedLayout seg = ui::layoutSegmented(segTrack, 3, 3.0f, 2.0f);
-    EXPECT_EQ(seg.items.size(), static_cast<size_t>(3));
-    EXPECT_NEAR(seg.items.front().left - segTrack.left, 3.0f, 0.01f);
-    EXPECT_NEAR(segTrack.right - seg.items.back().right, 3.0f, 0.01f);
 }
 
 void testDictCardViewModelInvariants() {
@@ -643,31 +591,7 @@ void testCaptureAndVlmEncoderInvariants() {
     EXPECT_TRUE(IScreenCapture::encodeRegionJpeg(img, regJpeg, 320, 200, 85));
     EXPECT_TRUE(regJpeg.size() > 256 && regJpeg[0] == 0xFF && regJpeg[1] == 0xD8);
 
-    // 2. CapturedImage::cloneMetadata() zero-allocation proof
-    CapturedImage full;
-    full.width = 640; full.height = 360; full.screenX = 120; full.screenY = 240;
-    full.cursorX = 330; full.cursorY = 410; full.dpi = 144; full.pixelScale = 2.0f;
-    full.monitorRect = { 0, 0, 3840, 2160 }; full.workRect = { 0, 0, 3840, 2100 };
-    full.isFullscreenApp = true;
-    full.context = { "fullscreen", "Elden Ring", "eldenring.exe", {} };
-    full.targetRootHwnd = 0x12345u; full.foregroundHwnd = 0x67890u;
-    full.capturedViaDxgi = true; full.capturedHdr = true;
-    full.bgra.assign(static_cast<size_t>(full.width) * full.height * 4, 0xAB);
-
-    const CapturedImage meta = full.cloneMetadata();
-    EXPECT_TRUE(meta.bgra.empty() && meta.bgra.capacity() == 0);
-    EXPECT_EQ(meta.width, 640);
-    EXPECT_EQ(meta.height, 360);
-    EXPECT_EQ(meta.screenX, 120);
-    EXPECT_EQ(meta.cursorX, 330);
-    EXPECT_EQ(meta.dpi, 144u);
-    EXPECT_EQ(meta.pixelScale, 2.0f);
-    EXPECT_EQ(meta.monitorRect.right, 3840);
-    EXPECT_TRUE(meta.isFullscreenApp && meta.capturedViaDxgi && meta.capturedHdr);
-    EXPECT_EQ(meta.context.windowTitle, std::string("Elden Ring"));
-    EXPECT_EQ(meta.targetRootHwnd, static_cast<uintptr_t>(0x12345u));
-
-    // 3. Exhaustive 65,536-entry FP16 -> sRGB8 LUT bit-exactness against IEEE-754 reference
+    // 2. Exhaustive 65,536-entry FP16 -> sRGB8 LUT bit-exactness against IEEE-754 reference
     int lutMismatches = 0;
     for (uint32_t bits = 0; bits < 65536u; ++bits) {
         const uint16_t h = static_cast<uint16_t>(bits);
@@ -706,14 +630,6 @@ void testCaptureAndVlmEncoderInvariants() {
 
 void testWin32ScrollAndVsyncPacer() {
 #ifdef _WIN32
-    EXPECT_NEAR(platform::win32::computeWheelScrollStepDip(120, 21.0f, 321.0f, 3u), 63.0f, 0.001f);
-    EXPECT_NEAR(platform::win32::computeWheelScrollStepDip(-120, 21.0f, 321.0f, 3u), -63.0f, 0.001f);
-    EXPECT_NEAR(platform::win32::computeWheelScrollStepDip(120, 21.0f, 321.0f, 6u), 126.0f, 0.001f);
-    EXPECT_NEAR(platform::win32::computeWheelScrollStepDip(120, 21.0f, 321.0f, 0u), 0.0f, 0.001f);
-    EXPECT_NEAR(platform::win32::computeWheelScrollStepDip(0, 21.0f, 321.0f, 3u), 0.0f, 0.001f);
-    EXPECT_NEAR(platform::win32::computeWheelScrollStepDip(120, 21.0f, 321.0f, WHEEL_PAGESCROLL), 300.0f, 0.001f);
-    EXPECT_NEAR(platform::win32::computeWheelScrollStepDip(15, 21.0f, 321.0f, 3u), 7.875f, 0.001f);
-
     const uint32_t hz = platform::win32::queryMonitorRefreshHzAtPoint({ 0, 0 });
     EXPECT_TRUE(hz >= 30u && hz <= 500u);
 

@@ -249,9 +249,10 @@ enum class AiProvider {
 };
 
 enum class CloudApiMode {
-    GeminiOfficial = 0, // "gemini" — Official Google Gemini API (key-only; auto-managed official models)
-    OpenAiOfficial = 1, // "openai" — Official OpenAI API (key-only; auto-managed official models)
-    Custom = 2          // "custom" — Custom / third-party API endpoint & manual model names
+    GeminiOfficial  = 0, // "gemini"  — Official Google Gemini API (key-only; auto-managed official models)
+    BailianOfficial = 1, // "bailian" — Official Alibaba Cloud Bailian / Qwen API (key-only; auto-managed official models)
+    OpenAiOfficial  = 2, // "openai"  — Official OpenAI API (key-only; auto-managed official models)
+    Custom          = 3  // "custom"  — Custom / third-party API endpoint & manual model names
 };
 
 inline std::string aiProviderToString(AiProvider p) {
@@ -266,9 +267,10 @@ inline std::string aiProviderToString(AiProvider p) {
 
 inline std::string cloudApiModeToString(CloudApiMode m) {
     switch (m) {
-        case CloudApiMode::GeminiOfficial: return "gemini";
-        case CloudApiMode::OpenAiOfficial: return "openai";
-        case CloudApiMode::Custom:         return "custom";
+        case CloudApiMode::GeminiOfficial:  return "gemini";
+        case CloudApiMode::BailianOfficial: return "bailian";
+        case CloudApiMode::OpenAiOfficial:  return "openai";
+        case CloudApiMode::Custom:          return "custom";
     }
     return "custom";
 }
@@ -367,6 +369,7 @@ struct AiConfig {
     std::string externalTtsModel;         // e.g. "kokoro", "tts-1"
     std::string externalTtsVoice;         // e.g. "af_heart", "alloy"
     std::string externalTtsApiKey;        // Optional; blank inherits externalApiKey
+    double externalTtsSpeed = 1.0;        // Speaking rate (0.5..2.0)
 
     // Cloud / Custom OpenAI-compatible API profile (used when provider == "cloud_api")
     // Cloud API mode: "gemini" (official Gemini key-only), "openai" (official OpenAI key-only),
@@ -380,6 +383,42 @@ struct AiConfig {
     bool cloudFastPipeline = false;
     std::string cloudTranslateModel;     // Optional fast translator (e.g. "gemini-helium"; empty = cloudModel)
     std::string cloudDecisionModel;      // Optional fast classifier/decision model (e.g. "gemini-decision-2")
+
+    // Decoupled per-provider Cloud profiles so switching between Gemini, Bailian, OpenAI, and Custom
+    // never overwrites another provider's API key, endpoint, translation model, or TTS voice settings.
+    std::string geminiApiKey;
+    std::string geminiTranslateOption;
+    std::string geminiTtsVoice = "Kore";
+    double geminiTtsSpeed = 1.0;
+    std::string geminiTtsStyle;          // "", "clear", "warm", "calm", "cheerful"
+    std::string bailianApiKey;
+    std::string bailianTranslateOption;
+    std::string bailianTtsVoice; // Empty = Smart Auto (longanlingxin_v3.1 multilingual + Abby/Emily EN)
+    double bailianTtsSpeed = 1.0;
+    double bailianTtsPitch = 1.0;
+    std::string openaiApiKey;
+    std::string openaiTtsVoice = "coral";
+    double openaiTtsSpeed = 1.0;
+    std::string openaiTtsStyle;          // "", "clear", "warm", "calm", "cheerful"
+    std::string customCloudEndpoint;
+    std::string customCloudModel;
+    std::string customCloudApiKey;
+    bool customCloudFastPipeline = false;
+    std::string customCloudTranslateModel;
+    std::string customCloudDecisionModel;
+    std::string customCloudTtsModel;
+    std::string customCloudTtsVoice;
+    double customCloudTtsSpeed = 1.0;
+
+    // Decoupled per-model-family Built-in Local Neural TTS voices & speaking speed
+    std::string localTtsVoiceKokoro;             // Empty = Auto (US af_heart / UK bf_emma)
+    double localTtsSpeedKokoro = 1.0;
+    std::string localTtsVoiceLfm = "female";     // "female" or "male"
+    double localTtsSpeedLfm = 1.0;
+    std::string localTtsVoiceTinyVoca = "F2";    // "F2" or "M2"
+    double localTtsSpeedTinyVoca = 1.0;
+    std::string localTtsVoiceCustom;             // Empty = GGUF model default
+    double localTtsSpeedCustom = 1.0;
 
     // Hugging Face model market download settings
     std::string hfMirrorUrl = "https://huggingface.co";
@@ -488,7 +527,7 @@ struct AiConfig {
     }
 
     bool isExplicitOfficialCloudMode() const {
-        return cloudApiMode == "gemini" || cloudApiMode == "openai";
+        return cloudApiMode == "gemini" || cloudApiMode == "bailian" || cloudApiMode == "openai";
     }
 
     bool operator==(const AiConfig& o) const {
@@ -503,9 +542,19 @@ struct AiConfig {
                             c.externalVisionEnabled,
                             c.externalAsrMode, c.externalAsrEndpoint, c.externalAsrModel, c.externalAsrApiKey,
                             c.externalTtsMode, c.externalTtsEndpoint, c.externalTtsModel, c.externalTtsVoice,
-                            c.externalTtsApiKey,
+                            c.externalTtsApiKey, c.externalTtsSpeed,
                             c.cloudApiMode, c.cloudEndpoint, c.cloudModel, c.cloudApiKey, c.cloudVisionEnabled,
                             c.cloudFastPipeline, c.cloudTranslateModel, c.cloudDecisionModel,
+                            c.geminiApiKey, c.geminiTranslateOption, c.geminiTtsVoice, c.geminiTtsSpeed, c.geminiTtsStyle,
+                            c.bailianApiKey, c.bailianTranslateOption, c.bailianTtsVoice, c.bailianTtsSpeed, c.bailianTtsPitch,
+                            c.openaiApiKey, c.openaiTtsVoice, c.openaiTtsSpeed, c.openaiTtsStyle,
+                            c.customCloudEndpoint, c.customCloudModel, c.customCloudApiKey,
+                            c.customCloudFastPipeline, c.customCloudTranslateModel, c.customCloudDecisionModel,
+                            c.customCloudTtsModel, c.customCloudTtsVoice, c.customCloudTtsSpeed,
+                            c.localTtsVoiceKokoro, c.localTtsSpeedKokoro,
+                            c.localTtsVoiceLfm, c.localTtsSpeedLfm,
+                            c.localTtsVoiceTinyVoca, c.localTtsSpeedTinyVoca,
+                            c.localTtsVoiceCustom, c.localTtsSpeedCustom,
                             c.hfMirrorUrl, c.hfToken, c.timeoutMs, c.managedLlama);
         };
         return tie(*this) == tie(o);
@@ -568,16 +617,37 @@ struct AppConfig {
     bool autoReadOnHover = false;
     // "us" or "uk"
     std::string ttsAccent = "us";
-    std::string ttsVoiceHint;
+    std::string ttsVoiceHint;          // Legacy cross-OS voice hint (migrated cleanly into per-OS slots)
+    std::string ttsSystemVoiceWin;     // Windows WinRT SpeechSynthesizer voice ID/hint (empty = Auto)
+    std::string ttsSystemVoiceMac;     // macOS AVSpeechSynthesizer voice identifier/hint (empty = Auto)
+    double ttsSystemSpeed = 1.0;       // OS System TTS speaking speed (0.5..2.0)
+    double ttsSystemPitch = 1.0;       // OS System TTS voice pitch (0.5..2.0)
     // Cloud API voice engine (only active when ai.effectiveProvider() == CloudApi):
     // "system" (OS built-in WinRT/AVSpeech) or "cloud" (Cloud Neural TTS w/ disk cache & OS fallback)
     std::string ttsProvider = "system";
-    // Optional Cloud TTS overrides (empty endpoint/apiKey inherit from ai.cloudEndpoint / ai.cloudApiKey;
-    // empty model auto-selects provider default such as "gemini-3.8-flash-lite-tts" or "gpt-4o-mini-tts")
+    // Active Cloud TTS fields (automatically synced with active CloudApiMode profile;
+    // optional overrides for custom endpoints)
     std::string ttsCloudEndpoint;
     std::string ttsCloudModel;
     std::string ttsCloudApiKey;
     std::string ttsCloudVoice = "Kore";
+
+    std::string effectiveSystemTtsVoice() const {
+#ifdef __APPLE__
+        return !ttsSystemVoiceMac.empty() ? ttsSystemVoiceMac : ttsVoiceHint;
+#else
+        return !ttsSystemVoiceWin.empty() ? ttsSystemVoiceWin : ttsVoiceHint;
+#endif
+    }
+
+    void setEffectiveSystemTtsVoice(const std::string& voiceId) {
+#ifdef __APPLE__
+        ttsSystemVoiceMac = voiceId;
+#else
+        ttsSystemVoiceWin = voiceId;
+#endif
+        ttsVoiceHint = voiceId;
+    }
 
     // Local dictionaries (relative to exe dir or absolute path)
     std::vector<std::string> dictionaries = { "dicts/ecdict.hdict" };
@@ -632,6 +702,7 @@ struct AppConfig {
                             c.theme, c.popupWidth, c.popupMinHeight, c.popupMaxHeight,
                             c.autoDismissOnLeave, c.highlightPickedWord,
                             c.autoReadOnHover, c.ttsAccent, c.ttsVoiceHint,
+                            c.ttsSystemVoiceWin, c.ttsSystemVoiceMac, c.ttsSystemSpeed, c.ttsSystemPitch,
                             c.ttsProvider, c.ttsCloudEndpoint, c.ttsCloudModel, c.ttsCloudApiKey, c.ttsCloudVoice,
                             c.dictionaries, c.dictMatchMode, c.useSystemDictionary, c.trackpadLookupGesture,
                             c.uiLanguage, c.sourceLanguages, c.targetLanguage,

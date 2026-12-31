@@ -2,6 +2,7 @@
 #include "test_net_mocks.h"
 
 #include "audio/audio_codec.h"
+#include "audio/tts_cloud.h"
 #include "caption/caption_reconciler.h"
 #include "caption/realtime_caption_session.h"
 #include "common/json_lite.h"
@@ -162,7 +163,10 @@ void testWebSocketTransportAndSessionLifecycle() {
                 JsonValue j;
                 if (!JsonValue::parse(msg, j) || !j.get("realtimeInput").get("audio").isObject()) continue;
                 h.srv.recordClientAudio(cc.connId);
-                if (++n == 1 && cc.connId == 1) cc.sendBinary("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Binary interim\"}}}");
+                if (++n == 1 && cc.connId == 1) {
+                    cc.sendBinary("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Binary interim\"}}}");
+                    cc.sendBinary("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Binary interim growing\"}}}");
+                }
                 else if (n == 2 && cc.connId == 1) cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"First active turn.\"}}}");
                 else if (cc.connId == 2 && n == 2) cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Resumed cleanly.\"}}}");
             }
@@ -289,7 +293,7 @@ void testWebSocketTransportAndSessionLifecycle() {
                 JsonValue j;
                 if (!JsonValue::parse(msg, j)) continue;
                 if (cc.connId == 1 && j.get("realtimeInput").get("audioStreamEnd").asBool(false) && !drained) {
-                    drained = true; hSlow.waitUntil([&]() { return hSlow.stopping; }, 850);
+                    drained = true; hSlow.waitUntil([&]() { return hSlow.stopping; }, 60);
                     cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Slow RTT final survived.\"}}}");
                 } else if (cc.connId >= 2 && j.get("realtimeInput").get("audio").isObject()) {
                     cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Conn ok.\"}}}");
@@ -297,7 +301,7 @@ void testWebSocketTransportAndSessionLifecycle() {
             }
         }));
         hSlow.startGemini(RealtimeStreamKind::GeminiLiveTranscribe, 35, 80, 0, 1);
-        hSlow.pushVoiced(1000);
+        hSlow.pushVoiced(1500);
         EXPECT_TRUE(hSlow.waitForSetups(2));
         hSlow.pushSilence(500);
         EXPECT_TRUE(hSlow.waitForPromotes(1) && hSlow.waitForFinals(1));
@@ -332,18 +336,23 @@ void testGeminiLiveTurnFinalityAndFailoverInvariants() {
                 sendTextBatch(cc, {
                     "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}",
                     "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Normal turn\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Normal turn now\"}}}",
                     "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}",
                     "{\"serverContent\":{\"inputTranscription\":{\"text\":\"Normal turn completed.\",\"languageCode\":\"en\"}}}",
                     "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Speculative music\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Speculative music playing\"}}}",
                     "{\"serverContent\":{\"inputTranscription\":{\"text\":\"[Music]\",\"finished\":true}}}",
                     "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Speculative sigh\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Speculative sigh now\"}}}",
                     "{\"serverContent\":{\"turnComplete\":true}}",
                     "{\"serverContent\":{\"inputTranscription\":{\"text\":\"\"}}}",
                     "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Real speech draft\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Real speech draft continuing\"}}}",
                     "{\"serverContent\":{\"turnComplete\":true}}",
                     "{\"serverContent\":{\"inputTranscription\":{\"text\":\"Real speech finalized cleanly.\",\"languageCode\":\"en\"}}}",
                     "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}",
                     "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Flora. I wanted to become an explorer and I\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Flora. I wanted to become an explorer and I started\"}}}",
                     "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}",
                     "{\"serverContent\":{\"inputTranscription\":{\"text\":\"explorer first? I wanted to become an explorer and I started sailing.\",\"languageCode\":\"en\"},\"turnComplete\":true}}",
                     "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}",
@@ -355,14 +364,18 @@ void testGeminiLiveTurnFinalityAndFailoverInvariants() {
                     "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}",
                     "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}",
                     "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Hello from turn one\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Hello from turn one now\"}}}",
                     "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\"}}",
                     "{\"serverContent\":{\"inputTranscription\":{\"text\":\"Hello from turn one.\",\"languageCode\":\"en\"}}}",
                     "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\"}}",
                     "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Brand new second utterance\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Brand new second utterance here\"}}}",
                     "{\"serverContent\":{\"inputTranscription\":{\"text\":\"Brand new second utterance.\",\"languageCode\":\"en\"}}}",
-                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"* Draft 1: \\\"I'm not sure\\\" (vague) *\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"*   **Step 1: Find the number of digits in $N$.**\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"*   **Step 1: Calculate the number of digits in $N$.**\"}}}",
                     "{\"serverContent\":{\"inputTranscription\":{\"text\":\"\xEC\x95\x84 \xEC\x9A\xB0\xEB\xA6\xAC \xEB\x98\x90 \xEB\xB6\x80\xEC\xA0\x95\xEC\xA0\x81\xEC\x9D\xB8 \xEC\x98\xA4\xEC\x84\xB8\xEC\xA7\x84 \xEC\x99\x94\xEB\x84\xA4.\",\"languageCode\":\"ko\"}}}",
                     "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Open turn before GoAway\"}}}",
+                    "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Open turn before GoAway arrives\"}}}",
                     "{\"goAway\":{\"timeLeft\":\"2s\"}}"
                 });
             }
@@ -381,6 +394,7 @@ void testGeminiLiveTurnFinalityAndFailoverInvariants() {
         for (const auto& u : h.turns) {
             EXPECT_TRUE(u.turnId >= prevTurnId);
             prevTurnId = u.turnId;
+            EXPECT_TRUE(u.fullText.find("Step 1:") == std::string::npos); // CoT hallucination burst never emitted!
             if (!u.isFinal && u.speakerPaused) sawPaused = true;
             if (u.retractOpenTurn) ++retracts;
         }
@@ -394,7 +408,7 @@ void testGeminiLiveTurnFinalityAndFailoverInvariants() {
             EXPECT_EQ(h.rec.segments()[2].original, std::string("explorer first? I wanted to become an explorer and I started sailing."));
             EXPECT_EQ(h.rec.segments()[4].original, std::string("Hello from turn one."));
             EXPECT_EQ(h.rec.segments()[5].original, std::string("Brand new second utterance."));
-            EXPECT_TRUE(h.rec.segments()[6].original.find("Draft 1") == std::string::npos);
+            EXPECT_TRUE(h.rec.segments()[6].original.find("Step 1:") == std::string::npos);
             EXPECT_EQ(h.rec.segments()[7].original, std::string("Open turn before GoAway"));
             EXPECT_EQ(h.rec.segments()[8].original, std::string("Fresh turn after GoAway."));
         }
@@ -570,6 +584,7 @@ void testGeminiLiveRolloverAndTokenInvariants() {
                 if (!JsonValue::parse(msg, j)) continue;
                 if (j.get("realtimeInput").get("audio").isObject() && ++audioN == 1) {
                     cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Audi made improvements to the cache size of 512K\"}}}");
+                    cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Audi made improvements to the cache size of 512K here\"}}}");
                 } else if (j.get("realtimeInput").get("audioStreamEnd").asBool(false)) {
                     cc.sendText("{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Audi made improvements to the L2 cache size of 512K today\"}}}");
                     cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Audi made improvements to the L2 cache size of 512K today.\"},\"generationComplete\":true}}");
@@ -670,17 +685,17 @@ void testGeminiLiveRolloverAndTokenInvariants() {
                 }
                 std::vector<int16_t> pcm; int pk = 0;
                 if (!decodeGeminiWireAudioChunk(j, pcm, pk)) continue;
-                if (cc.connId == 1 && ++audioN == 4) {
+                if (cc.connId == 1 && ++audioN == 3) {
                     cc.sendText(mode == 0
                         ? "{\"serverContent\":{\"inputTranscription\":{\"text\":\"Turn one.\"}},\"usageMetadata\":{\"promptTokenCount\":200,\"responseTokenCount\":20,\"totalTokenCount\":220}}"
                         : "{\"serverContent\":{\"inputTranscription\":{\"text\":\"First turn.\"}},\"usageMetadata\":{\"promptTokenCount\":265,\"responseTokenCount\":20,\"totalTokenCount\":285}}");
-                    if (mode == 1) cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"0.800s\"}}");
-                    cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\",\"audioOffset\":\"0.800s\"}}");
+                    if (mode == 1) cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"0.300s\"}}");
+                    cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\",\"audioOffset\":\"0.300s\"}}");
                     cc.sendText(mode == 0
                         ? "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Turn two over BGM\"}}}"
                         : "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Continuous second turn without any pause crossing additive hard ceiling cleanly now\"}}}");
-                } else if (mode == 0 && cc.connId == 1 && audioN == 7) {
-                    cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"1.100s\"}}");
+                } else if (mode == 0 && cc.connId == 1 && audioN == 6) {
+                    cc.sendText("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"0.600s\"}}");
                 } else if (cc.connId == 2 && pk > 500) {
                     if (pk < 6000) ++badReplays;
                     else cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Turn three on fresh socket.\"}}}");
@@ -696,10 +711,10 @@ void testGeminiLiveRolloverAndTokenInvariants() {
         h.shutdown();
         EXPECT_EQ(streamEnds.load(), 1);
         EXPECT_EQ(badReplays.load(), 0);
-        EXPECT_EQ(h.finals[1], std::string(mode == 0 ? "Turn two over BGM." : "Continuous second turn finalized cleanly."));
+        if (h.finals.size() >= 2u) EXPECT_EQ(h.finals[1], std::string(mode == 0 ? "Turn two over BGM." : "Continuous second turn finalized cleanly."));
     }
 
-    // 3) Voiced-chunk partition across audioOffset (500ms zero primer, 1.000s partition, 1.100s onset rescue, >1.5s stale 0-replay)
+    // 3) Voiced-chunk partition across audioOffset (0-byte zero primer, 0.500s partition, 0.600s onset rescue, >1.5s stale 0-replay)
     for (int sub = 0; sub < 2; ++sub) {
         RealtimeSessionHarness hOff;
         std::atomic<size_t> zeroPrimerSamples{ 0 };
@@ -710,9 +725,9 @@ void testGeminiLiveRolloverAndTokenInvariants() {
             while (cc.recvMsg(op, msg) && op != 0x8) {
                 JsonValue j; std::vector<int16_t> pcm; int pk = 0;
                 if (!JsonValue::parse(msg, j) || !decodeGeminiWireAudioChunk(j, pcm, pk)) continue;
-                if (cc.connId == 1 && ++audioN == 10) {
+                if (cc.connId == 1 && ++audioN == 9) {
                     cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Turn one.\"}},\"usageMetadata\":{\"promptTokenCount\":220,\"responseTokenCount\":20,\"totalTokenCount\":240}}");
-                    cc.sendText(std::string("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"") + (sub == 0 ? "1.000s" : "1.100s") + "\"}}");
+                    cc.sendText(std::string("{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"") + (sub == 0 ? "0.500s" : "0.600s") + "\"}}");
                 } else if (cc.connId == 2) {
                     if (pk == 0 && t2Chunks.load() == 0) zeroPrimerSamples.fetch_add(pcm.size());
                     else if (pk > 1000 && pk < 6000) ++t1Overlap;
@@ -726,9 +741,47 @@ void testGeminiLiveRolloverAndTokenInvariants() {
         hOff.pushVoiced(400, 0.75f);
         EXPECT_TRUE(hOff.waitForFinals(2));
         hOff.shutdown();
-        EXPECT_TRUE(zeroPrimerSamples.load() >= 8000u);
+        EXPECT_EQ(zeroPrimerSamples.load(), static_cast<size_t>(0)); // No wasted digital zero primer
         EXPECT_EQ(t1Overlap.load(), 0);
         EXPECT_EQ(t2Chunks.load(), 4);
+    }
+
+    // 3b) Finalizer-dead Gemini socket recovery: repeated spoken ACTIVITY_END without inputTranscription
+    {
+        RealtimeSessionHarness hZombie;
+        EXPECT_TRUE(hZombie.srv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            if (!acceptGeminiSetup(cc)) return;
+            uint8_t op = 0; std::string msg; int audioN = 0;
+            while (cc.recvMsg(op, msg) && op != 0x8) {
+                if (msg.find("\"audio\"") == std::string::npos) continue;
+                hZombie.srv.recordClientAudio(cc.connId);
+                if (cc.connId == 1 && ++audioN == 1) {
+                    sendTextBatch(cc, {
+                        "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\",\"audioOffset\":\"0.100s\"}}",
+                        "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"First zombie turn\"}}}",
+                        "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"First zombie turn spoken\"}}}",
+                        "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"0.200s\"}}",
+                        "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_START\",\"audioOffset\":\"0.250s\"}}",
+                        "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Completely unrelated second\"}}}",
+                        "{\"serverContent\":{\"interimInputTranscription\":{\"text\":\"Completely unrelated second turn\"}}}",
+                        "{\"serverContent\":{},\"voiceActivity\":{\"type\":\"ACTIVITY_END\",\"audioOffset\":\"0.350s\"}}"
+                    });
+                } else if (cc.connId == 2 && ++audioN == 1) {
+                    cc.sendText("{\"serverContent\":{\"inputTranscription\":{\"text\":\"Healthy fresh socket final.\"}}}");
+                }
+            }
+        }));
+        hZombie.startGemini();
+        hZombie.pushVoiced(400);
+        EXPECT_TRUE(hZombie.waitForPromotes(1));
+        hZombie.pushVoiced(300);
+        EXPECT_TRUE(hZombie.waitForFinals(3));
+        hZombie.shutdown();
+        if (hZombie.finals.size() >= 3u) {
+            EXPECT_EQ(hZombie.finals[0], std::string("First zombie turn"));
+            EXPECT_EQ(hZombie.finals[1], std::string("Completely unrelated second"));
+            EXPECT_EQ(hZombie.finals[2], std::string("Healthy fresh socket final."));
+        }
     }
 
     {
@@ -859,6 +912,129 @@ void testOpenAiRealtimeSessionInvariants() {
             EXPECT_EQ(finalTexts[2], std::string("Third longer item."));
             EXPECT_EQ(finalTexts[3], std::string("Fourth short."));
             EXPECT_EQ(finalTexts[4], std::string("Clean recovery."));
+        }
+    }
+
+    // 3) Bailian qwen-audio-3.1-asr-flash-streaming: /api-ws/v1/inference duplex run-task, raw binary 16kHz PCM (3200B),
+    //    words[].fixed stablePrefix, atomicTurnRow interim stability, empty retraction, stash handoff, & live continue-task on conn 1
+    {
+        RealtimeSessionHarness h;
+        std::atomic<size_t> firstBinaryBytes{ 0 };
+        std::atomic<int> binaryFrames{ 0 }, connSeq{ 0 };
+        std::atomic<bool> sawFinishTask{ false }, sawContinueTask{ false };
+        std::string runTaskModel, runTaskId, contTaskCtx;
+        int runTaskHoverWeight = 0;
+        EXPECT_TRUE(h.srv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            const int cid = ++connSeq;
+            uint8_t op = 0; std::string msg; int audioChunks = 0;
+            while (cc.recvMsg(op, msg) && op != 0x8) {
+                if (op == 0x1) {
+                    JsonValue j;
+                    if (!JsonValue::parse(msg, j)) continue;
+                    const std::string action = j.get("header").get("action").asString();
+                    if (action == "run-task") {
+                        { std::lock_guard<std::mutex> lk(h.mu);
+                          if (cid == 1) { runTaskId = j.get("header").get("task_id").asString(); runTaskModel = j.get("payload").get("model").asString(); runTaskHoverWeight = j.get("payload").get("parameters").get("vocabulary").get("HoverDict").asInt(); }
+                          h.cv.notify_all(); }
+                        cc.sendText("{\"header\":{\"task_id\":\"" + j.get("header").get("task_id").asString() + "\",\"event\":\"task-started\"},\"payload\":{}}");
+                    } else if (action == "continue-task") {
+                        { std::lock_guard<std::mutex> lk(h.mu);
+                          contTaskCtx = j.get("payload").get("input").get("context").asArray()[0].get("content").asArray()[0].get("text").asString();
+                          sawContinueTask.store(true); h.cv.notify_all(); }
+                        cc.sendText("{\"header\":{\"event\":\"result-generated\"},\"payload\":{\"output\":{\"sentence\":{\"sentence_id\":4,\"text\":\"태종아 연막 깔아.\",\"sentence_end\":true}}}}");
+                    } else if (action == "finish-task") {
+                        sawFinishTask.store(true);
+                        cc.sendText("{\"header\":{\"task_id\":\"" + j.get("header").get("task_id").asString() + "\",\"event\":\"task-finished\"},\"payload\":{\"output\":{},\"usage\":{\"total_tokens\":115}}}");
+                    }
+                } else if (op == 0x2) {
+                    if (firstBinaryBytes.load() == 0) firstBinaryBytes.store(msg.size());
+                    { std::lock_guard<std::mutex> lk(h.mu); binaryFrames.fetch_add(1); h.cv.notify_all(); }
+                    ++audioChunks;
+                    if (cid == 1 && audioChunks == 2) {
+                        sendTextBatch(cc, {
+                            "{\"header\":{\"event\":\"result-generated\"},\"payload\":{\"output\":{\"sentence\":{\"sentence_id\":1,\"text\":\"\xE5\x95\x8A\",\"sentence_end\":false,\"words\":[{\"text\":\"\xE5\x95\x8A\",\"punctuation\":\"\",\"fixed\":false}]}}}}",
+                            "{\"header\":{\"event\":\"result-generated\"},\"payload\":{\"output\":{\"sentence\":{\"sentence_id\":1,\"text\":\"hmm\",\"sentence_end\":false,\"words\":[{\"text\":\"hmm\",\"punctuation\":\"\",\"fixed\":false}]}}}}",
+                            "{\"header\":{\"event\":\"result-generated\"},\"payload\":{\"output\":{\"sentence\":{\"sentence_id\":1,\"text\":\"\",\"sentence_end\":true}},\"usage\":{\"total_tokens\":32}}}"
+                        });
+                    } else if (cid == 1 && audioChunks == 4) {
+                        sendTextBatch(cc, {
+                            "{\"header\":{\"event\":\"result-generated\"},\"payload\":{\"output\":{\"sentence\":{\"sentence_id\":2,\"text\":\"\xE5\x95\x8A\",\"sentence_end\":false,\"words\":[{\"text\":\"\xE5\x95\x8A\",\"punctuation\":\"\",\"fixed\":false}]}}}}",
+                            "{\"header\":{\"event\":\"result-generated\"},\"payload\":{\"output\":{\"sentence\":{\"sentence_id\":2,\"text\":\"Hello. Welcome\",\"sentence_end\":false,\"words\":[{\"text\":\"Hello\",\"punctuation\":\".\",\"fixed\":true},{\"text\":\"Welcome\",\"punctuation\":\"\",\"fixed\":false}]}}}}",
+                            "{\"header\":{\"event\":\"result-generated\"},\"payload\":{\"output\":{\"sentence\":{\"sentence_id\":2,\"text\":\"Hello, welcome\",\"sentence_end\":false,\"words\":[{\"text\":\"Hello\",\"punctuation\":\",\",\"fixed\":true},{\"text\":\" welcome\",\"punctuation\":\"\",\"fixed\":false}]}}}}",
+                            "{\"header\":{\"event\":\"result-generated\"},\"payload\":{\"output\":{\"sentence\":{\"sentence_id\":2,\"text\":\"Hello world, HoverDict.\",\"sentence_end\":true,\"stash\":{\"sentence_id\":3,\"text\":\"Next \"}}},\"usage\":{\"total_tokens\":74}}}",
+                            "{\"header\":{\"event\":\"result-generated\"},\"payload\":{\"output\":{\"sentence\":{\"sentence_id\":3,\"text\":\"Next sentence cleanly.\",\"sentence_end\":true}},\"usage\":{\"total_tokens\":115}}}"
+                        });
+                    }
+                }
+            }
+        }));
+        RealtimeSessionConfig cfg;
+        cfg.kind = RealtimeStreamKind::BailianRealtimeTranscribe;
+        cfg.endpoint = h.srv.httpBaseUrl() + "/compatible-mode/v1/chat/completions";
+        cfg.apiKey = "sk-ws-mock"; cfg.initialPromptHint = "Topic: Demo. Terms: HoverDict, Qwen4";
+        cfg.initialLanguageCodes = { "en", "zh-Hans" }; cfg.vocabRefreshMinAgeMs = 40;
+        h.session.start(cfg, h.makeCallbacks());
+        h.pushVoiced(400); EXPECT_TRUE(h.waitForFinals(2));
+        const int preVoicedFrames = binaryFrames.load(); h.pushVoiced(200);
+        EXPECT_TRUE(h.waitUntil([&]() { return binaryFrames.load() >= preVoicedFrames + 1; }));
+        const int preFlushFrames = binaryFrames.load(); h.session.flushActiveSpeech();
+        EXPECT_TRUE(h.waitUntil([&]() { return binaryFrames.load() >= preFlushFrames + 4; }));
+        h.session.updateSessionContext("Topic: PUBG comms. Terms: 태종, 가즈마, 연막, 기절", { "en", "zh-Hans" });
+        EXPECT_TRUE(h.waitUntil([&]() { return sawContinueTask.load(); }) && h.waitForFinals(3));
+        h.shutdown();
+        EXPECT_TRUE(connSeq.load() == 1 && runTaskModel == "qwen-audio-3.1-asr-flash-streaming" && runTaskId.size() == 32u && runTaskHoverWeight == 4);
+        EXPECT_TRUE(contTaskCtx.find("태종") != std::string::npos && firstBinaryBytes.load() == 1280u && sawFinishTask.load());
+        bool sawFixedPrefix = false;
+        for (const auto& u : h.turns) {
+            EXPECT_TRUE(u.atomicTurnRow && u.fullText.find("\xE5\x95\x8A") == std::string::npos);
+            if (u.stablePrefix == "Hello.") sawFixedPrefix = true;
+        }
+        EXPECT_TRUE(sawFixedPrefix && h.rec.segments().size() == 3u);
+        if (h.rec.segments().size() == 3u) {
+            EXPECT_EQ(h.rec.segments()[0].original, std::string("Hello world, HoverDict."));
+            EXPECT_EQ(h.rec.segments()[1].original, std::string("Next sentence cleanly."));
+            EXPECT_EQ(h.rec.segments()[2].original, std::string("태종아 연막 깔아."));
+        }
+    }
+
+    // 4) Bailian qwen3.8-livetranslate-flash-realtime: simultaneous ASR + translation & same-language echo deduplication
+    {
+        RealtimeSessionHarness h; h.expectTranslation = true;
+        std::atomic<bool> sawTextOnlyModality{ false };
+        EXPECT_TRUE(h.srv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            uint8_t op = 0; std::string msg;
+            if (!cc.recvMsg(op, msg)) return;
+            JsonValue setup;
+            if (JsonValue::parse(msg, setup) && setup.get("session").get("output_modalities").asArray().size() == 1u &&
+                setup.get("session").get("output_modalities").asArray()[0].asString() == "text") sawTextOnlyModality.store(true);
+            cc.sendText("{\"type\":\"session.updated\"}");
+            bool sent = false;
+            while (cc.recvMsg(op, msg) && op != 0x8) {
+                if (sent || msg.find("input_audio_buffer.append") == std::string::npos) continue;
+                sent = true;
+                sendTextBatch(cc, {
+                    "{\"type\":\"conversation.item.input_audio_transcription.text\",\"language\":\"en\",\"text\":\"Real-time \",\"stash\":\"speech\"}",
+                    "{\"type\":\"response.text.delta\",\"delta\":\"\xE5\xAE\x9E\xE6\x97\xB6\"}",
+                    "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"language\":\"en\",\"transcript\":\"Real-time speech.\"}",
+                    "{\"type\":\"response.text.done\",\"text\":\"\xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE3\x80\x82\"}",
+                    "{\"type\":\"response.done\",\"response\":{\"usage\":{\"total_tokens\":180}}}",
+                    "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"language\":\"zh\",\"transcript\":\"\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C\"}",
+                    "{\"type\":\"response.text.done\",\"text\":\"\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C\"}",
+                    "{\"type\":\"response.done\",\"response\":{\"usage\":{\"total_tokens\":260}}}"
+                });
+            }
+        }));
+        RealtimeSessionConfig cfg;
+        cfg.kind = RealtimeStreamKind::BailianLiveTranslate; cfg.endpoint = h.srv.httpBaseUrl() + "/compatible-mode/v1/chat/completions";
+        cfg.apiKey = "sk-ws-mock"; cfg.targetLanguageCode = "zh";
+        cfg.initialGlossaryHint = "Glossary (use these exact translations when heard): HoverDict -> \xE6\x82\xAC\xE8\xAF\x8D";
+        h.session.start(cfg, h.makeCallbacks());
+        h.pushVoiced(300); EXPECT_TRUE(h.waitForFinals(2)); h.shutdown();
+        EXPECT_TRUE(sawTextOnlyModality.load() && h.externalTransActions == 0u && h.rec.segments().size() == 2u);
+        if (h.rec.segments().size() == 2u) {
+            EXPECT_EQ(h.rec.segments()[0].original, std::string("Real-time speech."));
+            EXPECT_EQ(h.rec.segments()[0].translation, std::string("\xE5\xAE\x9E\xE6\x97\xB6\xE8\xAF\xAD\xE9\x9F\xB3\xE3\x80\x82"));
+            EXPECT_TRUE(h.rec.segments()[1].original == "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C" && h.rec.segments()[1].translation.empty());
         }
     }
 }

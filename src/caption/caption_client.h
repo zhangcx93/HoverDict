@@ -12,13 +12,17 @@
 
 namespace hoverdict {
 
+struct CaptionSessionContext;
+struct RealtimeSessionConfig;
+
 enum class CaptionRouteKind : uint8_t {
     Unconfigured = 0,
     RealtimeGeminiLive,     // WebSocket BidiGenerateContent (gemini-transcribe-live-1) + Concurrent Async SSE Translate
     RealtimeOpenAi,         // WebSocket /v1/realtime?intent=transcription (gpt-live-transcribe) + Concurrent Async SSE Translate
+    RealtimeBailian,        // WebSocket /api-ws/v1/inference (qwen-audio-3.1-asr-flash-streaming) or /api-ws/v1/realtime (qwen3.8-livetranslate-flash-realtime)
     SinglePassCloudAudio,   // OpenRouter / OpenAI *-audio* / WS-fallback REST (concurrent pipelined Audio -> O:/T:)
     SinglePassLocalOmni,    // Built-in or External Gemma 4 E2B/E4B / Voxtral / Qwen-Omni (1 RTT Audio -> O:/T:)
-    TwoStageOpenAiCloud,    // OpenAI /v1/audio/transcriptions fallback + Async Concurrent Translate Pool
+    TwoStageOpenAiCloud,    // OpenAI /v1/audio/transcriptions (or Bailian qwen-audio-3.1-asr-flash) fallback + Async Translate Pool
     TwoStageLocalSpeech     // On-demand local Qwen3-ASR (port 18082) + Async Concurrent Translate Pool
 };
 
@@ -38,6 +42,15 @@ struct ResolvedCaptionRoute {
     bool translateIsDedicatedMt = false;
     std::string providerBadge;
 };
+
+bool isRealtimeCaptionRouteKind(CaptionRouteKind k);
+bool routeSupportsRealtimeLiveTranslate(CaptionRouteKind k);
+std::string buildRealtimeRouteSessionConfig(const AppConfig& cfg,
+                                            const ResolvedCaptionRoute& route,
+                                            CaptionDisplayMode dispMode,
+                                            const CaptionSessionContext& initCtx,
+                                            RealtimeSessionConfig& outCfg);
+std::string formatLiveTranslateGlossaryContext(const CaptionSessionContext& ctx);
 
 // Pure route resolver (exposed for deterministic unit testing).
 ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,

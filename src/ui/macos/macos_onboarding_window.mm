@@ -1,5 +1,6 @@
 #include "ui/macos/macos_onboarding_window.h"
 #include "ui/macos/macos_ui_common.h"
+#include "ui/settings_presets.h"
 #include "ai/ai_client.h"
 #include "ai/ai_decision.h"
 #include "ai/local_runtime.h"
@@ -55,8 +56,7 @@ std::string localizedAiModeLabel(UiLang lang, const AppConfig& cfg) {
         case AiProvider::ExternalLocal: return trUtf8(lang, StrId::SetProvExternalTitle);
         case AiProvider::CloudApi: {
             CloudApiMode cm = inferCloudApiMode(cfg.ai);
-            if (cm == CloudApiMode::GeminiOfficial) return trUtf8(lang, StrId::SetCloudModeGemini);
-            if (cm == CloudApiMode::OpenAiOfficial) return trUtf8(lang, StrId::SetCloudModeOpenAi);
+            if (cm != CloudApiMode::Custom) return trUtf8(lang, settings_ui::officialCloudModeLabelId(cm));
             return trUtf8(lang, StrId::SetProvCloudTitle);
         }
     }
@@ -679,12 +679,13 @@ struct MacOnboardingWindow::Impl {
         [aiTitle setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
         [aiHdr addArrangedSubview:aiTitle];
 
-        const bool isGem = (cloudOfficialMode == CloudApiMode::GeminiOfficial);
         NSSegmentedControl* cloudSeg = [NSSegmentedControl segmentedControlWithLabels:@[
             macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeGemini)),
+            macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeBailian)),
             macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeOpenAi))
         ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onCloudOfficialModeChanged:)];
-        cloudSeg.selectedSegment = isGem ? 0 : 1;
+        cloudSeg.selectedSegment = (cloudOfficialMode == CloudApiMode::GeminiOfficial) ? 0
+                                 : ((cloudOfficialMode == CloudApiMode::BailianOfficial) ? 1 : 2);
         [aiHdr addArrangedSubview:cloudSeg];
         pinCardChild(aiCard, aiHdr);
 
@@ -695,11 +696,10 @@ struct MacOnboardingWindow::Impl {
 
         cloudKeyTf = [[NSSecureTextField alloc] initWithFrame:NSZeroRect];
         cloudKeyTf.placeholderString = macui::nsFromUtf8(
-            trUtf8(lang, isGem ? StrId::OnbCloudKeyCueGemini : StrId::OnbCloudKeyCueOpenAi));
-        if (draftCfg.ai.effectiveProvider() == AiProvider::CloudApi &&
-            inferCloudApiMode(draftCfg.ai) == cloudOfficialMode &&
-            !draftCfg.ai.cloudApiKey.empty()) {
-            cloudKeyTf.stringValue = macui::nsFromUtf8(draftCfg.ai.cloudApiKey);
+            trUtf8(lang, settings_ui::onboardingCloudKeyCueId(cloudOfficialMode)));
+        const std::string savedModeKey = cloudApiKeyForMode(draftCfg.ai, cloudOfficialMode);
+        if (!savedModeKey.empty()) {
+            cloudKeyTf.stringValue = macui::nsFromUtf8(savedModeKey);
         }
         cloudKeyTf.delegate = delegate;
         [cloudKeyTf setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -712,7 +712,7 @@ struct MacOnboardingWindow::Impl {
         pinCardChild(aiCard, keyRow);
 
         NSTextField* aiDesc = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(
-            trUtf8(lang, isGem ? StrId::SetCloudOfficialGeminiDesc : StrId::SetCloudOfficialOpenAiDesc))];
+            trUtf8(lang, settings_ui::officialCloudDescId(cloudOfficialMode)))];
         aiDesc.font = macui::uiFont(11.5, NSFontWeightRegular);
         aiDesc.textColor = [NSColor secondaryLabelColor];
         [aiDesc setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -1075,23 +1075,28 @@ struct MacOnboardingWindow::Impl {
 - (void)onCloudOfficialModeChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     ++self.owner->cloudTestGen;
+    if (self.owner->cloudKeyTf) {
+        hoverdict::setCloudApiKeyForMode(
+            self.owner->draftCfg.ai,
+            self.owner->cloudOfficialMode,
+            hoverdict::trimAscii(hoverdict::macui::utf8FromNs(self.owner->cloudKeyTf.stringValue)));
+    }
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
     self.owner->cloudOfficialMode = (seg == 1)
-        ? hoverdict::CloudApiMode::OpenAiOfficial : hoverdict::CloudApiMode::GeminiOfficial;
-    std::string key = self.owner->cloudKeyTf
-        ? hoverdict::trimAscii(hoverdict::macui::utf8FromNs(self.owner->cloudKeyTf.stringValue))
-        : std::string{};
-    if (!key.empty()) {
+        ? hoverdict::CloudApiMode::BailianOfficial
+        : ((seg == 2) ? hoverdict::CloudApiMode::OpenAiOfficial : hoverdict::CloudApiMode::GeminiOfficial);
+    const std::string nextKey = hoverdict::trimAscii(
+        hoverdict::cloudApiKeyForMode(self.owner->draftCfg.ai, self.owner->cloudOfficialMode));
+    if (!nextKey.empty()) {
         self.owner->draftCfg.ai.enabled = true;
         self.owner->draftCfg.ai.provider = "cloud_api";
         self.owner->draftCfg.ai.mode = "openai_api";
         self.owner->draftCfg.ai.managedLlama.autoStart = false;
         self.owner->draftCfg.ai.managedLlama.translateAutoStart = false;
-        self.owner->draftCfg.ai.cloudApiKey = key;
         self.owner->draftCfg.ai.cloudVisionEnabled = true;
-        hoverdict::applyOfficialCloudApiMode(self.owner->draftCfg.ai, self.owner->cloudOfficialMode);
-        self.owner->persistDraftProgress();
+        hoverdict::activateCloudProfile(self.owner->draftCfg, self.owner->cloudOfficialMode);
     }
+    self.owner->persistDraftProgress();
     self.owner->rebuildStep();
     if (self.owner->cloudKeyTf && self.owner->window) {
         [self.owner->window makeFirstResponder:self.owner->cloudKeyTf];
@@ -1103,26 +1108,42 @@ struct MacOnboardingWindow::Impl {
     ++self.owner->cloudTestGen;
     std::string key = hoverdict::trimAscii(hoverdict::macui::utf8FromNs(self.owner->cloudKeyTf.stringValue));
     hoverdict::UiLang lang = hoverdict::resolveUiLanguage(self.owner->draftCfg.uiLanguage);
+    hoverdict::setCloudApiKeyForMode(self.owner->draftCfg.ai, self.owner->cloudOfficialMode, key);
     if (!key.empty()) {
         self.owner->draftCfg.ai.enabled = true;
         self.owner->draftCfg.ai.provider = "cloud_api";
         self.owner->draftCfg.ai.mode = "openai_api";
         self.owner->draftCfg.ai.managedLlama.autoStart = false;
         self.owner->draftCfg.ai.managedLlama.translateAutoStart = false;
-        self.owner->draftCfg.ai.cloudApiKey = key;
         self.owner->draftCfg.ai.cloudVisionEnabled = true;
-        hoverdict::applyOfficialCloudApiMode(self.owner->draftCfg.ai, self.owner->cloudOfficialMode);
+        hoverdict::activateCloudProfile(self.owner->draftCfg, self.owner->cloudOfficialMode);
         if (self.owner->aiStatusLbl) {
             self.owner->aiStatusLbl.stringValue = hoverdict::macui::nsFromUtf8(
-                hoverdict::trUtf8(lang, self.owner->cloudOfficialMode == hoverdict::CloudApiMode::GeminiOfficial
-                                            ? hoverdict::StrId::OnbCloudGeminiReady
-                                            : hoverdict::StrId::OnbCloudOpenAiReady));
+                hoverdict::trUtf8(lang, hoverdict::settings_ui::onboardingCloudReadyId(self.owner->cloudOfficialMode)));
             self.owner->aiStatusLbl.textColor = [NSColor systemGreenColor];
         }
     } else {
-        self.owner->draftCfg.ai.cloudApiKey.clear();
-        if (self.owner->draftCfg.ai.effectiveProvider() == hoverdict::AiProvider::CloudApi &&
+        const hoverdict::CloudApiMode kModes[3] = {
+            hoverdict::CloudApiMode::GeminiOfficial,
+            hoverdict::CloudApiMode::BailianOfficial,
+            hoverdict::CloudApiMode::OpenAiOfficial
+        };
+        bool fallbackActivated = false;
+        for (hoverdict::CloudApiMode alt : kModes) {
+            if (alt != self.owner->cloudOfficialMode &&
+                !hoverdict::trimAscii(hoverdict::cloudApiKeyForMode(self.owner->draftCfg.ai, alt)).empty()) {
+                self.owner->draftCfg.ai.enabled = true;
+                self.owner->draftCfg.ai.provider = "cloud_api";
+                self.owner->draftCfg.ai.mode = "openai_api";
+                hoverdict::activateCloudProfile(self.owner->draftCfg, alt);
+                fallbackActivated = true;
+                break;
+            }
+        }
+        if (!fallbackActivated &&
+            self.owner->draftCfg.ai.effectiveProvider() == hoverdict::AiProvider::CloudApi &&
             self.owner->draftCfg.ai.isExplicitOfficialCloudMode()) {
+            self.owner->draftCfg.ai.cloudApiKey.clear();
             self.owner->draftCfg.ai.provider = "builtin_local";
             self.owner->draftCfg.ai.mode = "local_vlm";
         }
@@ -1155,14 +1176,14 @@ struct MacOnboardingWindow::Impl {
         return;
     }
 
+    hoverdict::setCloudApiKeyForMode(self.owner->draftCfg.ai, self.owner->cloudOfficialMode, key);
     self.owner->draftCfg.ai.enabled = true;
     self.owner->draftCfg.ai.provider = "cloud_api";
     self.owner->draftCfg.ai.mode = "openai_api";
     self.owner->draftCfg.ai.managedLlama.autoStart = false;
     self.owner->draftCfg.ai.managedLlama.translateAutoStart = false;
-    self.owner->draftCfg.ai.cloudApiKey = key;
     self.owner->draftCfg.ai.cloudVisionEnabled = true;
-    hoverdict::applyOfficialCloudApiMode(self.owner->draftCfg.ai, self.owner->cloudOfficialMode);
+    hoverdict::activateCloudProfile(self.owner->draftCfg, self.owner->cloudOfficialMode);
     self.owner->persistDraftProgress();
 
     if (self.owner->aiStatusLbl) {
@@ -1192,7 +1213,11 @@ struct MacOnboardingWindow::Impl {
                 msg += " \xC2\xB7 Translate OK";
             }
         }
-        if (ok && !decMd.empty() && token->load(std::memory_order_acquire)) {
+        const bool distinctDec = !decMd.empty() &&
+            (hoverdict::isGeminiDecisionsTarget(ep, decMd) ||
+             hoverdict::isBailianDecisionsTarget(ep, decMd) ||
+             (decMd != md && decMd != trMd));
+        if (ok && distinctDec && token->load(std::memory_order_acquire)) {
             std::string decMsg;
             if (!hoverdict::testDecisionConnection(ep, decMd, key, decMsg)) {
                 ok = false;
@@ -1267,8 +1292,11 @@ void MacOnboardingWindow::show(const AppConfig& currentCfg,
                                ProgressCallback onSaveProgress) {
     @autoreleasepool {
         impl_->draftCfg = currentCfg;
-        impl_->cloudOfficialMode = (inferCloudApiMode(currentCfg.ai) == CloudApiMode::OpenAiOfficial)
-            ? CloudApiMode::OpenAiOfficial : CloudApiMode::GeminiOfficial;
+        syncCloudProfilesOnLoad(impl_->draftCfg);
+        const CloudApiMode inferred = inferCloudApiMode(impl_->draftCfg.ai);
+        impl_->cloudOfficialMode = (inferred == CloudApiMode::OpenAiOfficial)
+            ? CloudApiMode::OpenAiOfficial
+            : (inferred == CloudApiMode::BailianOfficial ? CloudApiMode::BailianOfficial : CloudApiMode::GeminiOfficial);
         impl_->dictDl = dictDownloader;
         impl_->modelMgr = modelMgr;
         impl_->onFinish = std::move(onFinish);
@@ -1298,6 +1326,10 @@ void MacOnboardingWindow::close() {
 
 void MacOnboardingWindow::setClosedCallback(std::function<void()> cb) {
     if (impl_) impl_->onClosed = std::move(cb);
+}
+
+void MacOnboardingWindow::syncRuntimeState(const AppConfig& liveCfg) {
+    if (impl_) syncRuntimeOverlayState(impl_->draftCfg, liveCfg);
 }
 
 bool MacOnboardingWindow::isOpen() const {

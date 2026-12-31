@@ -60,6 +60,49 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
         setupJson = buildGeminiLiveSetupJson(
             outModelName, /*isDedicatedTranscribe=*/true, /*minimalSetup=*/(setupTier >= 1),
             {}, curPromptHint, curLanguageCodes, manualActivityDetection);
+    } else if (cfg_.kind == RealtimeStreamKind::BailianLiveTranslate) {
+        if (!trimAscii(cfg_.apiKey).empty()) {
+            wsOpts.headers.push_back("Authorization: Bearer " + trimAscii(cfg_.apiKey));
+        }
+        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
+        if (setupTier == 0 || setupTier == 1) {
+            outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "qwen3.8-livetranslate-flash-realtime";
+            outWireMode = GeminiLiveWireMode::LiveTranslate;
+            connState->bailianInferenceTask = false;
+            wsOpts.url = buildBailianRealtimeWsUrl(cfg_.endpoint, outModelName);
+            setupJson = buildBailianLiveTranslateSetupJson(
+                outModelName, cfg_.targetLanguageCode, /*minimalSetup=*/(setupTier == 1), curGlossaryHint);
+        } else {
+            outModelName = "qwen-audio-3.1-asr-flash-streaming";
+            outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
+            connState->bailianInferenceTask = true;
+            connState->bailianTaskId = makeBailianInferenceTaskId();
+            wsOpts.url = buildBailianRealtimeWsUrl(cfg_.endpoint, outModelName);
+            setupJson = buildBailianInferenceRunTaskJson(
+                outModelName, connState->bailianTaskId, /*minimalSetup=*/(setupTier >= 3),
+                curPromptHint, curLanguageCodes);
+        }
+    } else if (cfg_.kind == RealtimeStreamKind::BailianRealtimeTranscribe) {
+        if (!trimAscii(cfg_.apiKey).empty()) {
+            wsOpts.headers.push_back("Authorization: Bearer " + trimAscii(cfg_.apiKey));
+        }
+        const bool customOverride = !trimAscii(cfg_.modelOverride).empty();
+        outModelName = customOverride ? trimAscii(cfg_.modelOverride) : "qwen-audio-3.1-asr-flash-streaming";
+        outWireMode = GeminiLiveWireMode::DedicatedTranscribe;
+        const bool useInferenceTask = isBailianInferenceWsAsrModel(outModelName);
+        connState->bailianInferenceTask = useInferenceTask;
+        wsOpts.url = buildBailianRealtimeWsUrl(cfg_.endpoint, outModelName);
+        if (useInferenceTask) {
+            connState->bailianTaskId = makeBailianInferenceTaskId();
+            setupJson = buildBailianInferenceRunTaskJson(
+                outModelName, connState->bailianTaskId, /*minimalSetup=*/(setupTier >= 1),
+                curPromptHint, curLanguageCodes);
+        } else {
+            outUseManualCommit = manualActivityDetection;
+            setupJson = buildBailianAsrRealtimeSetupJson(
+                outModelName, /*useServerVad=*/!outUseManualCommit, /*minimalSetup=*/(setupTier >= 1),
+                curPromptHint, curLanguageCodes);
+        }
     } else {
         wsOpts.url = buildOpenAiRealtimeWsUrl(cfg_.endpoint);
         if (!trimAscii(cfg_.apiKey).empty()) {
@@ -82,6 +125,8 @@ bool RealtimeCaptionSession::connectAndSetup(platform::WebSocketClient& ws,
         connState->peerCloseCode = 0;
         connState->peerCloseReason.clear();
         connState->peerError.clear();
+        connState->bailianTrailingQuietSamples16k = 0;
+        connState->bailianUnflushedAudibleSamples16k = 0;
         connState->wakeLoop.store(false, std::memory_order_release);
     }
 

@@ -52,6 +52,10 @@ public:
     bool isClickThroughLocked() const;
     void setAlwaysOnTop(bool alwaysOnTop);
     bool isAlwaysOnTop() const;
+    bool isTransparentMode() const;
+    int fontSizePt() const;
+    AudioCaptureSource currentSource() const;
+    CaptionDisplayMode currentDisplayMode() const;
     bool isVisible() const;
     bool isMinimized() const;
     uint32_t windowNumber() const;

@@ -145,6 +145,10 @@ std::string defaultLlamaServerRelPath() {
     return "runtime/llama-server.exe";
 }
 
+std::string findSystemLlamaServerFallbackUtf8() {
+    return {};
+}
+
 std::string detectSystemUiLanguageCode() {
     wchar_t name[LOCALE_NAME_MAX_LENGTH]{};
     LANGID langId = GetUserDefaultUILanguage();

@@ -83,6 +83,11 @@ enum ActionKind : int {
     ACT_CAP_TRANS_BG_SEG,
     ACT_TTS_ACCENT_SEG,
     ACT_TTS_PROVIDER_SEG,
+    ACT_OPEN_VOICE_DROP,
+    ACT_VOICE_PREVIEW_TOGGLE,
+    ACT_OPEN_TTS_SPEED_DROP,
+    ACT_OPEN_TTS_STYLE_DROP,
+    ACT_TTS_PITCH_SEG,
     ACT_TOGGLE_HISTORY,
     ACT_TOGGLE_HIGHLIGHT_WORD,
     ACT_TOGGLE_LAUNCH_STARTUP,
@@ -108,12 +113,56 @@ enum ActionKind : int {
     ACT_CANCEL
 };
 
-inline StrId geminiTranslateOptionSubId(int idx) {
+inline StrId cloudTranslateOptionSubId(CloudApiMode mode, int idx) {
+    if (mode == CloudApiMode::BailianOfficial) {
+        switch (idx) {
+            case 1:  return StrId::SetBailianTransQwen4Sub;
+            case 2:  return StrId::SetBailianTransLive38Sub;
+            default: return StrId::SetBailianTrans38FlashSub;
+        }
+    }
     switch (idx) {
         case 1:  return StrId::SetGemTrans35LiteSub;
         case 2:  return StrId::SetGemTransLive4Sub;
         default: return StrId::SetGemTransHeliumSub;
     }
+}
+
+inline StrId officialCloudModeLabelId(CloudApiMode mode) {
+    if (mode == CloudApiMode::GeminiOfficial)  return StrId::SetCloudModeGemini;
+    if (mode == CloudApiMode::BailianOfficial) return StrId::SetCloudModeBailian;
+    if (mode == CloudApiMode::OpenAiOfficial)  return StrId::SetCloudModeOpenAi;
+    return StrId::SetCloudModeCustom;
+}
+
+inline StrId officialCloudKeyLabelId(CloudApiMode mode) {
+    if (mode == CloudApiMode::GeminiOfficial)  return StrId::SetLblGeminiApiKey;
+    if (mode == CloudApiMode::BailianOfficial) return StrId::SetLblBailianApiKey;
+    return StrId::SetLblOpenAiApiKey;
+}
+
+inline StrId officialCloudTitleId(CloudApiMode mode) {
+    if (mode == CloudApiMode::GeminiOfficial)  return StrId::SetCloudOfficialGeminiTitle;
+    if (mode == CloudApiMode::BailianOfficial) return StrId::SetCloudOfficialBailianTitle;
+    return StrId::SetCloudOfficialOpenAiTitle;
+}
+
+inline StrId officialCloudDescId(CloudApiMode mode) {
+    if (mode == CloudApiMode::GeminiOfficial)  return StrId::SetCloudOfficialGeminiDesc;
+    if (mode == CloudApiMode::BailianOfficial) return StrId::SetCloudOfficialBailianDesc;
+    return StrId::SetCloudOfficialOpenAiDesc;
+}
+
+inline StrId onboardingCloudKeyCueId(CloudApiMode mode) {
+    if (mode == CloudApiMode::GeminiOfficial)  return StrId::OnbCloudKeyCueGemini;
+    if (mode == CloudApiMode::BailianOfficial) return StrId::OnbCloudKeyCueBailian;
+    return StrId::OnbCloudKeyCueOpenAi;
+}
+
+inline StrId onboardingCloudReadyId(CloudApiMode mode) {
+    if (mode == CloudApiMode::GeminiOfficial)  return StrId::OnbCloudGeminiReady;
+    if (mode == CloudApiMode::BailianOfficial) return StrId::OnbCloudBailianReady;
+    return StrId::OnbCloudOpenAiReady;
 }
 
 struct ShortcutPreset {
@@ -205,11 +254,13 @@ inline const std::vector<EndpointPreset>& cloudPresets() {
     static const std::vector<EndpointPreset> kPresets = []() {
         const auto& oai = officialCloudApiSpec(CloudApiMode::OpenAiOfficial);
         const auto& gem = officialCloudApiSpec(CloudApiMode::GeminiOfficial);
+        const auto& bln = officialCloudApiSpec(CloudApiMode::BailianOfficial);
         return std::vector<EndpointPreset>{
             { L"OpenAI",     oai.endpoint, oai.primaryModel, oai.fastPipeline, oai.translateModel, oai.decisionModel },
             { L"Gemini",     gem.endpoint, gem.primaryModel, gem.fastPipeline, gem.translateModel, gem.decisionModel },
             { L"DeepSeek",   "https://api.deepseek.com/v1/chat/completions",  "deepseek-chat",               false, "", "" },
-            { L"OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "google/gemini-3.5-flash-lite", false, "", "" }
+            { L"OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "google/gemini-3.5-flash-lite", false, "", "" },
+            { L"Bailian",    bln.endpoint, bln.primaryModel, bln.fastPipeline, bln.translateModel, bln.decisionModel }
         };
     }();
     return kPresets;

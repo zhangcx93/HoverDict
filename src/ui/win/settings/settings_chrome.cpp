@@ -100,11 +100,11 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
                 m.id == selectedTtsId_ });
         }
     } else if (kind == DropdownKind::GeminiTransModel) {
-        const auto& gOpts = officialGeminiTranslateOptions();
+        const auto& gOpts = officialCloudTranslateOptions(cloudApiMode_);
         for (int i = 0; i < static_cast<int>(gOpts.size()); ++i) {
             items.push_back({ std::to_string(i),
                               utf8ToWide(gOpts[static_cast<size_t>(i)].displayName),
-                              trW(uiLang_, geminiTranslateOptionSubId(i)),
+                              trW(uiLang_, cloudTranslateOptionSubId(cloudApiMode_, i)),
                               i == geminiTransIdx_ });
         }
     } else if (kind == DropdownKind::TouchpadGesture) {
@@ -173,16 +173,16 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
                  kind == DropdownKind::GeminiTransModel ||
                  kind == DropdownKind::ParaDrag || kind == DropdownKind::TouchpadGesture);
     RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_, anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
+    dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
     dropdown_.open(tag, std::move(items), anchorWin,
                    sidebarW_ + 10.0f, clientW_ - 14.0f, kHeaderH, clientH_ - kFooterH - 6.0f,
                    tall ? kDropItemH : kDropItemCompactH, tall, 280.0f, 240.0f);
-    positionNativeEdits();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void SettingsWindow::closeDropdown() {
+    previewErrorText_.clear();
     if (!dropdown_.close()) return;
-    positionNativeEdits();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -219,16 +219,35 @@ void SettingsWindow::handleDropdownPick(int idx) {
         workingCfg_.ai.activeSpeechModelId = selectedSpeechId_;
         footerNotice_.clear();
     } else if (kind == DropdownKind::TtsModel) {
+        stopVoicePreview();
         userPickedBuiltinModel_ = true;
         selectedTtsId_ = it.id;
         workingCfg_.ai.activeTtsModelId = selectedTtsId_;
         footerNotice_.clear();
     } else if (kind == DropdownKind::GeminiTransModel) {
         int picked = std::atoi(it.id.c_str());
-        const auto& gOpts = officialGeminiTranslateOptions();
+        const auto& gOpts = officialCloudTranslateOptions(cloudApiMode_);
         if (picked >= 0 && picked < static_cast<int>(gOpts.size())) {
             geminiTransIdx_ = picked;
-            applyOfficialGeminiTranslateOption(workingCfg_, picked);
+            applyOfficialCloudTranslateOption(workingCfg_, cloudApiMode_, geminiTransIdx_);
+            cloudStatusText_.clear();
+            cloudStatusKind_ = 0;
+            footerNotice_.clear();
+        }
+    } else if (kind == DropdownKind::TtsSpeed) {
+        const auto& presets = ttsSpeedPresets();
+        int picked = std::atoi(it.id.c_str());
+        if (picked >= 0 && picked < static_cast<int>(presets.size())) {
+            stopVoicePreview();
+            setConfiguredTtsSpeed(workingCfg_, activeVoicePlatform(), presets[static_cast<size_t>(picked)]);
+            footerNotice_.clear();
+        }
+    } else if (kind == DropdownKind::TtsStyle) {
+        const auto& presets = ttsStylePresets();
+        int picked = std::atoi(it.id.c_str());
+        if (picked >= 0 && picked < static_cast<int>(presets.size())) {
+            stopVoicePreview();
+            setConfiguredTtsStyle(workingCfg_, activeVoicePlatform(), presets[static_cast<size_t>(picked)]);
             footerNotice_.clear();
         }
     } else if (kind == DropdownKind::TouchpadGesture) {
@@ -246,6 +265,7 @@ void SettingsWindow::handleDropdownPick(int idx) {
         pickPresetIdx(captionShortcutIdx_, captionShortcutPresets().size());
     } else if (kind == DropdownKind::TargetLang) {
         pickPresetIdx(targetLangIdx_, targetLanguagePresets().size());
+        activeDemoLangCode_.clear();
     } else if (kind == DropdownKind::UiLang) {
         int uIdx = std::atoi(it.id.c_str());
         const auto& uiLangs = uiLanguagePresets();
@@ -254,6 +274,7 @@ void SettingsWindow::handleDropdownPick(int idx) {
             workingCfg_.uiLanguage = uiLangs[uIdx].code;
             uiLang_ = resolveUiLanguage(workingCfg_.uiLanguage);
             surface_.setUiLanguage(uiLang_);
+            dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
             updateEditCueBanners();
             if (hwnd_) SetWindowTextW(hwnd_, trW(uiLang_, StrId::SetWindowTitle).c_str());
             footerNotice_.clear();
@@ -351,10 +372,9 @@ void SettingsWindow::positionNativeEdits() {
 
     const float viewTop = kHeaderH + 2.0f;
     const float viewBot = clientH_ - kFooterH - 2.0f;
-    const RectF* occ = dropdown_.isOpen() ? &dropdown_.rect() : nullptr;
 
     auto placeDoc = [&](HWND h, const RectF& r, bool vis, float rightReserve = 10.0f) {
-        editHost_.place(h, r, dpiScale_, vis, true, rightReserve, scrollY_, viewTop, viewBot, occ);
+        editHost_.place(h, r, dpiScale_, vis, true, rightReserve, scrollY_, viewTop, viewBot);
     };
 
     bool extVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::ExternalLocal);
@@ -365,6 +385,7 @@ void SettingsWindow::positionNativeEdits() {
     bool cloudFastVis = cloudCustomVis && cloudFastPipeline_;
     bool ttsCloudVis = cloudVis && (ttsProviderIdx_ == 1);
     bool ttsCloudModelVis = ttsCloudVis && !isOfficialCloudTtsAuto();
+    bool ttsCloudVoiceVis = ttsCloudVis && !isOfficialCloudTtsAuto();
 
     editHost_.beginBatch();
     placeDoc(edHoldMs_,             genLay_.fHoldMs.control,              activeTab_ == Tab::General, 32.0f);
@@ -384,7 +405,7 @@ void SettingsWindow::positionNativeEdits() {
     placeDoc(edCloudTransModel_,    aiLay_.fCloudTransModel.control,      cloudFastVis);
     placeDoc(edCloudDecisionModel_, aiLay_.fCloudDecisionModel.control,   cloudFastVis);
     placeDoc(edTtsCloudModel_,      aiLay_.fTtsCloudModel.control,        ttsCloudModelVis);
-    placeDoc(edTtsCloudVoice_,      aiLay_.fTtsCloudVoice.control,        ttsCloudVis);
+    placeDoc(edTtsCloudVoice_,      aiLay_.fTtsCloudVoice.control,        ttsCloudVoiceVis);
     editHost_.endBatch();
 }
 
@@ -423,7 +444,7 @@ void SettingsWindow::renderToDC(HDC targetDc) {
 
     p.drawScrollbar({ m.contentX, kHeaderH, clientW_, m.footerTop }, scrollY_, maxScrollY_, bodyContentH_);
     renderFooter(p, m);
-    dropdown_.render(p);
+    dropdown_.renderShadowOnParent(p);
     surface_.endDrawAndBlit(targetDc, wPx, hPx);
 }
 
@@ -509,6 +530,8 @@ void SettingsWindow::renderFooter(const ui::UiPainter& p, const LayoutMetrics& m
         p.drawVCentered(txt, ui::text::caption(), dlLines.line1, p.br.accentTxt.Get());
         p.drawProgressBar({ dlLines.line2.left, dlLines.line2.top,
                             std::min(dlLines.line2.right, dlLines.line2.left + 260.0f), dlLines.line2.bottom }, pct);
+    } else if (!footerNotice_.empty() && footerNoticeKind_ == 3) {
+        p.drawVCentered(footerNotice_, ui::text::caption(), leftArea, noticeBrush(p, footerNoticeKind_));
     } else if (hasPendingAiChanges() || canSave) {
         std::wstring pendTxt = hasPendingAiChanges()
             ? trFmtW(uiLang_, StrId::SetPendingFmt, selectedPipelineSummaryW())

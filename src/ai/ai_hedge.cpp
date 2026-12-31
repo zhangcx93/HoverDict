@@ -108,9 +108,10 @@ public:
             int maxAllowed = std::max(250, std::min(budgetMs - 1500, (budgetMs * 45) / 100));
             return std::clamp(delay, 250, maxAllowed);
         }
+        const bool provenFastStream = isStream && !isSlowReasoning && !isVision && count >= 4 && p90 > 0 && p90 <= 900;
         const int floorMs = isSlowReasoning
             ? (isStream ? 4500 : 5500)
-            : (isStream ? 3400 : (isVision ? 2800 : 2200));
+            : (provenFastStream ? 1850 : (isStream ? 3400 : (isVision ? 2800 : 2200)));
         const int ceilMs  = isSlowReasoning ? 9500 : (isVision ? 6000 : 5500);
         const int coldMs  = isSlowReasoning
             ? (isStream ? 6500 : 8000)
@@ -123,7 +124,7 @@ public:
 private:
     static constexpr int kWindow = 20;
     static constexpr double kMaxTokens = 4.0;
-    static constexpr double kRefillPerSuccess = 0.35;
+    static constexpr double kRefillPerSuccess = 0.50;
 
     struct Bucket {
         int samples[kWindow]{};
@@ -636,7 +637,7 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
                 return out;
             }
             if (int rem = remMs(); rem >= 1500) {
-                launch(1, false, rem);
+                launch(1, true, rem);
                 continue;
             }
             chosen = 0;
@@ -657,7 +658,7 @@ HedgedStreamResult runHedgedStreamRequest(const HedgeCallParams& p,
                 lk.unlock();
                 logInfo("AI stream TTFB hedge launched after " + std::to_string(elapsed) +
                         "ms (threshold=" + std::to_string(hedgeDelayMs) + "ms)");
-                launch(1, false, rem);
+                launch(1, true, rem);
             } else {
                 specHedgeExhausted = true;
             }

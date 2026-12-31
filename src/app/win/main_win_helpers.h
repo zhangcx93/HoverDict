@@ -43,6 +43,10 @@ inline bool ttsChanged(const AppConfig& prev, const AppConfig& next) {
     return (prev.ai != next.ai) ||
            (prev.ttsAccent != next.ttsAccent) ||
            (prev.ttsVoiceHint != next.ttsVoiceHint) ||
+           (prev.ttsSystemVoiceWin != next.ttsSystemVoiceWin) ||
+           (prev.ttsSystemVoiceMac != next.ttsSystemVoiceMac) ||
+           (prev.ttsSystemSpeed != next.ttsSystemSpeed) ||
+           (prev.ttsSystemPitch != next.ttsSystemPitch) ||
            (prev.ttsProvider != next.ttsProvider) ||
            (prev.ttsCloudEndpoint != next.ttsCloudEndpoint) ||
            (prev.ttsCloudModel != next.ttsCloudModel) ||
@@ -124,19 +128,30 @@ inline bool runQaOnHiddenDesktop(const std::wstring& origCmdLine, int& outExitCo
     return true;
 }
 
-inline std::wstring extractQaOutputDirW(const std::wstring& cmdLine, const std::wstring& defaultOutDir) {
-    const size_t p = cmdLine.find(L"--qa-test");
-    if (p == std::wstring::npos) return defaultOutDir;
-    std::wstring rest = cmdLine.substr(p + 9);
-    while (!rest.empty() && rest.front() == L' ') rest.erase(rest.begin());
-    if (rest.empty()) return defaultOutDir;
+inline std::wstring extractQaArgAfterFlagW(const std::wstring& cmdLine, const wchar_t* flag) {
+    const size_t flen = wcslen(flag);
+    const size_t p = cmdLine.find(flag);
+    if (p == std::wstring::npos) return {};
+    std::wstring rest = cmdLine.substr(p + flen);
+    if (!rest.empty() && rest.front() == L'=') rest.erase(rest.begin());
+    else {
+        if (!rest.empty() && rest.front() != L' ' && rest.front() != L'\t') return {};
+        while (!rest.empty() && (rest.front() == L' ' || rest.front() == L'\t')) rest.erase(rest.begin());
+    }
+    if (rest.empty()) return {};
     if (rest.front() == L'"') {
         const size_t q = rest.find(L'"', 1);
-        return (q != std::wstring::npos) ? rest.substr(1, q - 1) : defaultOutDir;
+        return (q != std::wstring::npos) ? rest.substr(1, q - 1) : rest.substr(1);
     }
     const size_t sp = rest.find_first_of(L" \t");
     const std::wstring tok = (sp != std::wstring::npos) ? rest.substr(0, sp) : rest;
-    return (!tok.empty() && tok.rfind(L"--", 0) != 0) ? tok : defaultOutDir;
+    return (!tok.empty() && tok.rfind(L"--", 0) != 0) ? tok : std::wstring{};
+}
+
+inline std::wstring extractQaOutputDirW(const std::wstring& cmdLine, const std::wstring& defaultOutDir) {
+    std::wstring dir = extractQaArgAfterFlagW(cmdLine, L"--qa-test");
+    if (dir.empty()) dir = extractQaArgAfterFlagW(cmdLine, L"--qa-smoke");
+    return dir.empty() ? defaultOutDir : dir;
 }
 
 struct ParsedWinBootArgs {
@@ -149,7 +164,10 @@ struct ParsedWinBootArgs {
 
 inline ParsedWinBootArgs parseWinBootArgs(const std::wstring& cmdLine) {
     ParsedWinBootArgs out;
-    out.opts.isQaMode = (cmdLine.find(L"--qa-test") != std::wstring::npos);
+    out.opts.isQaSmoke = (cmdLine.find(L"--qa-smoke") != std::wstring::npos);
+    out.opts.qaFilter = wideToUtf8(extractQaArgAfterFlagW(cmdLine, L"--qa-filter"));
+    out.opts.isQaMode = (cmdLine.find(L"--qa-test") != std::wstring::npos) ||
+                        out.opts.isQaSmoke || !out.opts.qaFilter.empty();
     out.isQaDesktopChild = (cmdLine.find(L"--qa-desktop-child") != std::wstring::npos);
     out.isQaVisible = (cmdLine.find(L"--qa-visible") != std::wstring::npos);
     out.opts.forceOnboarding = (cmdLine.find(L"--onboarding") != std::wstring::npos);

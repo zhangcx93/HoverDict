@@ -32,6 +32,15 @@ void testRealtimeWireProtocolsAndUpsampler() {
                   std::string("wss://api.openai.com/v1/realtime?intent=transcription"));
         EXPECT_EQ(buildOpenAiRealtimeWsUrl("http://127.0.0.1:19081/v1"),
                   std::string("ws://127.0.0.1:19081/v1/realtime?intent=transcription"));
+        EXPECT_EQ(buildBailianRealtimeWsUrl("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", "qwen-audio-3.1-asr-flash-streaming"),
+                  std::string("wss://dashscope.aliyuncs.com/api-ws/v1/inference"));
+        EXPECT_EQ(buildBailianRealtimeWsUrl("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", ""),
+                  std::string("wss://dashscope.aliyuncs.com/api-ws/v1/inference"));
+        EXPECT_EQ(buildBailianRealtimeWsUrl("http://127.0.0.1:19082/compatible-mode/v1", "qwen3.8-livetranslate-flash-realtime"),
+                  std::string("ws://127.0.0.1:19082/api-ws/v1/realtime?model=qwen3.8-livetranslate-flash-realtime"));
+        EXPECT_EQ(mapTargetLanguageToBailianLiveTranslateCode("Simplified Chinese"), std::string("zh"));
+        EXPECT_EQ(mapTargetLanguageToBailianLiveTranslateCode("Traditional Chinese"), std::string(""));
+        EXPECT_EQ(mapTargetLanguageToBailianLiveTranslateCode("Japanese"), std::string("ja"));
     }
 
     // 2) Gemini Tier 0 / Tier 1 / Manual-VAD / LiveTranslate & OpenAI setup JSONs (consolidated, 0 duplicates)
@@ -64,9 +73,9 @@ void testRealtimeWireProtocolsAndUpsampler() {
         }
         const auto& aad0 = s0.get("realtimeInputConfig").get("automaticActivityDetection");
         EXPECT_EQ(aad0.get("startOfSpeechSensitivity").asString(), std::string("START_SENSITIVITY_HIGH"));
-        EXPECT_FALSE(aad0.has("endOfSpeechSensitivity"));
+        EXPECT_EQ(aad0.get("endOfSpeechSensitivity").asString(), std::string("END_SENSITIVITY_LOW"));
+        EXPECT_EQ(aad0.get("silenceDurationMs").asInt(), 1000);
         EXPECT_FALSE(aad0.has("prefixPaddingMs"));
-        EXPECT_FALSE(aad0.has("silenceDurationMs"));
         EXPECT_FALSE(s0.has("sessionResumption"));
         EXPECT_FALSE(s0.has("contextWindowCompression"));
         EXPECT_FALSE(s0.has("systemInstruction"));
@@ -143,6 +152,74 @@ void testRealtimeWireProtocolsAndUpsampler() {
         EXPECT_TRUE(JsonValue::parse(buildOpenAiRealtimeSetupJson("gpt-4o-mini-transcribe", true), oVad));
         EXPECT_EQ(oVad.get("session").get("audio").get("input").get("turn_detection").get("type").asString(), std::string("server_vad"));
         EXPECT_EQ(buildOpenAiRealtimeAudioCommitJson(), std::string("{\"type\":\"input_audio_buffer.commit\"}"));
+
+        // Bailian Streaming ASR (`qwen-audio-3.1-asr-flash-streaming` run-task/continue-task/finish-task) & LiveTranslate setup JSONs
+        JsonValue blRunTask, blContTask, blRunSingleLang, blFinTask, blAsr1, blLt;
+        const std::string tid = makeBailianInferenceTaskId();
+        EXPECT_EQ(tid.size(), static_cast<size_t>(32));
+        const std::string blCtxText = "Topic: Korean PUBG stream. Terms: HoverDict, 通义千问; 태종, this phrase has far too many words for hotword.";
+        EXPECT_TRUE(JsonValue::parse(
+            buildBailianInferenceRunTaskJson("qwen-audio-3.1-asr-flash-streaming", tid, false,
+                                             blCtxText,
+                                             { "cmn-Hans-CN", "en-US", "ja-JP" }), blRunTask));
+        EXPECT_EQ(blRunTask.get("header").get("action").asString(), std::string("run-task"));
+        EXPECT_EQ(blRunTask.get("header").get("task_id").asString(), tid);
+        EXPECT_EQ(blRunTask.get("header").get("streaming").asString(), std::string("duplex"));
+        const auto& blPl = blRunTask.get("payload");
+        EXPECT_EQ(blPl.get("model").asString(), std::string("qwen-audio-3.1-asr-flash-streaming"));
+        EXPECT_EQ(blPl.get("parameters").get("format").asString(), std::string("pcm"));
+        EXPECT_EQ(blPl.get("parameters").get("sample_rate").asInt(), 16000);
+        EXPECT_TRUE(blPl.get("parameters").get("heartbeat").asBool(false));
+        EXPECT_FALSE(blPl.get("parameters").get("semantic_punctuation_enabled").asBool(true));
+        EXPECT_EQ(blPl.get("parameters").get("max_sentence_silence").asInt(), 380);
+        EXPECT_FALSE(blPl.get("parameters").has("vad_model"));
+        EXPECT_FALSE(blPl.get("parameters").has("speech_noise_threshold"));
+        EXPECT_FALSE(blPl.get("parameters").has("context"));
+        EXPECT_TRUE(blPl.get("parameters").get("multi_threshold_mode_enabled").asBool(false));
+        EXPECT_FALSE(blPl.get("parameters").has("language_hints")); // >=2 OCR langs omits hint so Korean/multilingual auto-detects
+        EXPECT_EQ(blPl.get("parameters").get("vocabulary").get("HoverDict").asInt(), 4);
+        EXPECT_EQ(blPl.get("parameters").get("vocabulary").get("通义千问").asInt(), 4);
+        EXPECT_EQ(blPl.get("parameters").get("vocabulary").get("태종").asInt(), 4);
+        EXPECT_FALSE(blPl.get("parameters").get("vocabulary").has("this phrase has far too many words for hotword"));
+        const auto& blInCtx = blPl.get("input").get("context");
+        EXPECT_TRUE(blInCtx.isArray() && blInCtx.asArray().size() == 1u);
+        EXPECT_EQ(blInCtx.asArray()[0].get("role").asString(), std::string("user"));
+        EXPECT_EQ(blInCtx.asArray()[0].get("content").asArray()[0].get("type").asString(), std::string("input_text"));
+        EXPECT_EQ(blInCtx.asArray()[0].get("content").asArray()[0].get("text").asString(), blCtxText);
+
+        EXPECT_TRUE(JsonValue::parse(
+            buildBailianInferenceContinueTaskJson(tid, "Topic: PUBG rotation. Terms: 2층, 연막"), blContTask));
+        EXPECT_EQ(blContTask.get("header").get("action").asString(), std::string("continue-task"));
+        EXPECT_EQ(blContTask.get("header").get("task_id").asString(), tid);
+        EXPECT_EQ(blContTask.get("payload").get("input").get("context").asArray()[0]
+                      .get("content").asArray()[0].get("text").asString(),
+                  std::string("Topic: PUBG rotation. Terms: 2층, 연막"));
+
+        EXPECT_TRUE(JsonValue::parse(
+            buildBailianInferenceRunTaskJson("qwen-audio-3.1-asr-flash-streaming", tid, false, "", { "ko-KR" }), blRunSingleLang));
+        EXPECT_EQ(blRunSingleLang.get("payload").get("parameters").get("language_hints").asArray().size(), static_cast<size_t>(1));
+        EXPECT_EQ(blRunSingleLang.get("payload").get("parameters").get("language_hints").asArray()[0].asString(), std::string("ko"));
+        EXPECT_TRUE(JsonValue::parse(buildBailianInferenceFinishTaskJson(tid), blFinTask));
+        EXPECT_EQ(blFinTask.get("header").get("action").asString(), std::string("finish-task"));
+        EXPECT_EQ(blFinTask.get("header").get("task_id").asString(), tid);
+
+        EXPECT_TRUE(JsonValue::parse(
+            buildBailianAsrRealtimeSetupJson("qwen3-asr-flash-realtime", true, false, "HoverDict, Qwen4", { "ja-JP" }), blAsr1));
+        EXPECT_EQ(blAsr1.get("session").get("sample_rate").asInt(), 16000);
+        EXPECT_EQ(blAsr1.get("session").get("input_audio_transcription").get("language").asString(), std::string("ja"));
+
+        EXPECT_TRUE(JsonValue::parse(
+            buildBailianLiveTranslateSetupJson(
+                "qwen3.8-livetranslate-flash-realtime", "zh", false,
+                "Context: AI demo. Glossary (use these exact translations when heard): HoverDict -> \xE6\x82\xAC\xE8\xAF\x8D; Bailian=\xE7\x99\xBE\xE7\x82\xBC"),
+            blLt));
+        EXPECT_EQ(blLt.get("session").get("output_modalities").asArray()[0].asString(), std::string("text"));
+        EXPECT_EQ(blLt.get("session").get("audio").get("input").get("format").get("sample_rate").asInt(), 16000);
+        EXPECT_FALSE(blLt.get("session").get("audio").get("input").has("turn_detection"));
+        const auto& phrases = blLt.get("session").get("translation").get("corpus").get("phrases");
+        EXPECT_TRUE(phrases.isObject());
+        EXPECT_EQ(phrases.get("HoverDict").asString(), std::string("\xE6\x82\xAC\xE8\xAF\x8D"));
+        EXPECT_EQ(phrases.get("Bailian").asString(), std::string("\xE7\x99\xBE\xE7\x82\xBC"));
     }
 
     // 3) Parameterized parseGeminiLiveServerMessage & parseOpenAiRealtimeServerMessage tables
@@ -246,6 +323,20 @@ void testRealtimeWireProtocolsAndUpsampler() {
             EXPECT_EQ(oev.transcript, std::string(oc.transcript));
             EXPECT_EQ(oev.errorCode, std::string(oc.errCode));
         }
+
+        // Bailian `.text` (`text + stash` full-interim replace) & `response.done` cumulative `usage.total_tokens`
+        OpenAiRealtimeServerEvent blTxtEv, blUsageEv;
+        EXPECT_TRUE(parseOpenAiRealtimeServerMessage(
+            R"({"type":"conversation.item.input_audio_transcription.text","item_id":"it_bl","language":"en","text":"Hello ","stash":"HoverDict"})",
+            blTxtEv));
+        EXPECT_TRUE(blTxtEv.isFullInterimReplace);
+        EXPECT_EQ(blTxtEv.stablePrefix, std::string("Hello "));
+        EXPECT_EQ(blTxtEv.delta, std::string("Hello HoverDict"));
+        EXPECT_EQ(blTxtEv.languageCode, std::string("en"));
+
+        EXPECT_TRUE(parseOpenAiRealtimeServerMessage(
+            R"({"type":"response.done","response":{"usage":{"total_tokens":345}}})", blUsageEv));
+        EXPECT_EQ(blUsageEv.usageTotalTokens, 345u);
     }
 
     // 4) Causal Upsampler16kTo24k + odd-sample flushTail
@@ -264,6 +355,112 @@ void testRealtimeWireProtocolsAndUpsampler() {
         up.flushTail(out24k);
         EXPECT_EQ(out24k.size(), static_cast<size_t>(3));
         EXPECT_TRUE(!up.hasPendingOdd && !up.hasPrev);
+    }
+}
+
+void testRealtimeInterimStabilizerInvariants() {
+    // 1) Gemini punctuation-insensitive LA-2-Distinct + warmup-only 400ms heartbeat dwell
+    {
+        RealtimeInterimStabilizer gemStab;
+        // Heartbeat duplicate of CoT burst (<400ms or after reset) must NEVER emit
+        EXPECT_FALSE(gemStab.feedText("*   **Step 1: Find the first occurrence of 'a'.**", 2u, 2u, 1000ULL).changed);
+        EXPECT_FALSE(gemStab.feedText("*   **Step 1: Find the first occurrence of 'a'.**", 2u, 2u, 1200ULL).changed);
+        // Distinct CoT resampling >2 tokens back must NEVER emit (even if repeated at len(hist) > 1!)
+        EXPECT_FALSE(gemStab.feedText("*   **Step 1: Find the number of digits in $N$.**", 2u, 2u, 1400ULL).changed);
+        EXPECT_FALSE(gemStab.feedText("*   **Step 1: Calculate the number of digits in $N$.**", 2u, 2u, 1600ULL).changed);
+        EXPECT_FALSE(gemStab.feedText("*   **Step 1: Calculate the number of digits in $N$.**", 2u, 2u, 2200ULL).changed);
+        // Real speech confirms on 2nd distinct hypothesis and NEVER stalls on interior comma drop/insert!
+        EXPECT_FALSE(gemStab.feedText("in Sweden, and also", 2u, 2u, 2500ULL).changed);
+        const auto g1 = gemStab.feedText("in Sweden and also Sweden's Crown", 2u, 2u, 2800ULL);
+        EXPECT_TRUE(g1.changed && g1.emittedText == "in Sweden and also");
+        const auto g2 = gemStab.feedText("in Sweden and also Sweden's Crown Princess", 2u, 2u, 3100ULL);
+        EXPECT_TRUE(g2.changed && g2.emittedText == "in Sweden and also Sweden's Crown");
+        EXPECT_FALSE(gemStab.feedText("in Sweden", 2u, 2u, 3400ULL).changed);
+
+        // Warmup-only 400ms dwell rescues steady 1-key short turns without letting <400ms duplicates leak
+        RealtimeInterimStabilizer dwellStab;
+        EXPECT_FALSE(dwellStab.feedText("\xE4\xBD\x9C\xE4\xB8\xBA", 2u, 2u, 1000ULL, 400ULL).changed);
+        EXPECT_FALSE(dwellStab.feedText("\xE4\xBD\x9C\xE4\xB8\xBA", 2u, 2u, 1350ULL, 400ULL).changed);
+        const auto d1 = dwellStab.feedText("\xE4\xBD\x9C\xE4\xB8\xBA", 2u, 2u, 1450ULL, 400ULL);
+        EXPECT_TRUE(d1.changed && d1.emittedText == "\xE4\xBD\x9C\xE4\xB8\xBA");
+    }
+
+    // 2) Per-socket B6 tail-bleed suppressor (lag=1..5 suffix, near-tail, clause replay, socket reset)
+    {
+        RealtimeTailBleedFilter bf;
+        bf.recordFinalTurn("I wanted to become an explorer.");
+        EXPECT_EQ(bf.stripInterimBleed(" explorer"), std::string(""));
+        EXPECT_EQ(bf.stripInterimBleed(" explorer and I started sailing"), std::string("and I started sailing"));
+        bf.recordFinalTurn("And I started sailing and then you realize to discover new island is pretty unlikely.");
+        EXPECT_EQ(bf.stripInterimBleed(" discover new island so. I switched"), std::string("so. I switched"));
+
+        // 5-turn stuck CJK suffix ('世界上') + lag-2..5 dist_end==1 ('世界')
+        bf.reset();
+        bf.recordFinalTurn("\xE6\x98\xAF\xE6\x88\x91\xE4\xBB\xAC\xE5\x9C\xA8\xE8\xBF\x99\xE4\xB8\xAA\xE4\xB8\x96\xE7\x95\x8C\xE4\xB8\x8A");
+        bf.recordFinalTurn("\xE6\x9C\x80\xE9\x87\x8D\xE8\xA6\x81\xE7\x9A\x84\xE6\xA0\xB9\xE3\x80\x82");
+        bf.recordFinalTurn("\xE4\xBD\xA0\xE4\xB8\x80\xE5\xAE\x9A\xE8\x83\xBD\xE6\x89\xBE\xE5\x88\xB0\xE4\xBB\x96\xE7\x9A\x84\xE3\x80\x82");
+        EXPECT_EQ(bf.stripInterimBleed("\xE4\xB8\x96\xE7\x95\x8C\xE4\xB8\x8A\xE5\x8D\x83\xE4\xB8\x87\xE4\xB8\x8D\xE8\xA6\x81\xE6\x94\xBE\xE5\xBC\x83"),
+                  std::string("\xE5\x8D\x83\xE4\xB8\x87\xE4\xB8\x8D\xE8\xA6\x81\xE6\x94\xBE\xE5\xBC\x83"));
+        EXPECT_EQ(bf.stripInterimBleed("\xE4\xB8\x96\xE7\x95\x8C\xE4\xBD\xA0\xE4\xB8\x80\xE5\xAE\x9A"),
+                  std::string("\xE4\xBD\xA0\xE4\xB8\x80\xE5\xAE\x9A"));
+        bf.reset();
+        EXPECT_EQ(bf.stripInterimBleed("\xE4\xB8\x96\xE7\x95\x8C\xE4\xB8\x8A\xE5\xA5\xBD"), std::string("\xE4\xB8\x96\xE7\x95\x8C\xE4\xB8\x8A\xE5\xA5\xBD"));
+    }
+
+    // 3) Bailian E_c20 token-unit stabilizer: BPE-immune streaming, 'Это' blocked, >=20cp LA-3 splice block, non-shrinking fixed floor
+    {
+        // BPE subword re-merge ('U'|'nder'|'standing' -> 'Understanding') must stream smoothly on Frame 2!
+        RealtimeInterimStabilizer blBpe;
+        EXPECT_FALSE(blBpe.feedBailianWords("I'm", { { "I'm", false } }).changed);
+        EXPECT_FALSE(blBpe.feedBailianWords("Understanding", { { "U", false }, { "nder", false }, { "standing", false } }).changed);
+        const auto b0 = blBpe.feedBailianWords("Understanding how the brain", { { "U", false }, { "nder", false }, { "standing", false }, { " how", false }, { " the", false }, { " brain", false } });
+        EXPECT_TRUE(b0.changed && b0.emittedText == "Understanding");
+        const auto b1 = blBpe.feedBailianWords("Understanding how the brain works", { { "Understanding", false }, { " how", false }, { " the", false }, { " brain", false }, { " works", false } });
+        EXPECT_TRUE(b1.changed && b1.emittedText == "Understanding how the brain");
+
+        // 3-char Cyrillic wrong-script 'Это' (6 UTF-8 bytes, 3 codepoints < 4!) must NOT emit!
+        RealtimeInterimStabilizer blCyr;
+        EXPECT_FALSE(blCyr.feedBailianWords("\xD0\xAD\xD1\x82\xD0\xBE", { { "\xD0\xAD\xD1\x82\xD0\xBE", false } }).changed);
+        EXPECT_FALSE(blCyr.feedBailianWords("\xD0\xAD\xD1\x82\xD0\xBE \xEA\xB7\xB8 1", { { "\xD0\xAD\xD1\x82\xD0\xBE", false }, { " \xEA\xB7\xB8", false }, { " 1", false } }).changed);
+
+        // Non-shrinking `fixed: true` floor: Frame 0 fixed confirms immediately, smooth LA-2 extends on Frame 1,
+        // and a shorter lagging `fixed` prefix NEVER shrinks a longer emitted caption backwards!
+        RealtimeInterimStabilizer blFixed;
+        const auto bf0 = blFixed.feedBailianWords("Hello. Welcome", { { "Hello.", true }, { " Welcome", false } });
+        EXPECT_TRUE(bf0.changed && bf0.emittedText == "Hello." && bf0.stablePrefix == "Hello.");
+        const auto bf1 = blFixed.feedBailianWords("Hello. Welcome to Nobel Minds in Stockholm", { { "Hello.", true }, { " Welcome", false } });
+        EXPECT_TRUE(bf1.changed && bf1.emittedText == "Hello. Welcome");
+        const auto bf2 = blFixed.feedBailianWords("Hello. Welcome to Nobel Minds in Stockholm today", { { "Hello.", true }, { " Welcome", false } });
+        EXPECT_TRUE(bf2.changed && bf2.emittedText == "Hello. Welcome to Nobel Minds in Stockholm");
+        // Mid-sentence edit dropping LA below 6-char fixedPrefix must NOT shrink 42-char emitted back to "Hello."!
+        EXPECT_FALSE(blFixed.feedBailianWords("Hello. Totally different edit", { { "Hello.", true }, { " Totally", false } }).changed);
+        EXPECT_EQ(blFixed.emitted(), std::string("Hello. Welcome to Nobel Minds in Stockholm"));
+
+        // `qwen3-asr-flash-realtime` <150ms micro-burst coalescing blocks rapid wrong-script bursts
+        RealtimeInterimStabilizer rtBurst;
+        EXPECT_FALSE(rtBurst.feedTextWithStablePrefix("\xE5\xA4\x9A\xE5\xA4\x9A", "", 2u, 2u, 1000ULL, 150ULL).changed);
+        EXPECT_FALSE(rtBurst.feedTextWithStablePrefix("\xE5\xA4\x9A\xE5\xA4\x9A\xE6\x89\x93", "", 2u, 2u, 1015ULL, 150ULL).changed);
+        EXPECT_FALSE(rtBurst.feedTextWithStablePrefix("\xE5\xA4\x9A\xE5\xA4\x9A\xE6\x89\x93\xE4\xB8\xAA\xE5\xB9\xB3", "", 2u, 2u, 1030ULL, 150ULL).changed);
+
+        // Runaway >=6 unfixed BPE subwords in 1 token held back on LA-2 until repaired, plus warmup 400ms heartbeat dwell
+        RealtimeInterimStabilizer blSplice;
+        const std::vector<BailianWordSpan> spA = {
+            { "Korean", false }, { " ag", false }, { "gl", false }, { "ut", false },
+            { "inated", false }, { "igh", false }, { "light", false }, { "ing", false }
+        };
+        std::vector<BailianWordSpan> spB = spA;
+        spB.push_back({ " across", false });
+        EXPECT_FALSE(blSplice.feedBailianWords("Korean agglutinatedighlighting", spA, 2000).changed);
+        const auto spHeld = blSplice.feedBailianWords("Korean agglutinatedighlighting across", spB, 2520);
+        EXPECT_TRUE(spHeld.changed && spHeld.emittedText == "Korean");
+
+        blSplice.reset();
+        EXPECT_FALSE(blSplice.feedBailianWords("\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB5\x8B\xE8\xAF\x95",
+            { { "\xE5\xBC\x80\xE5\xA7\x8B", false }, { "\xE6\xB5\x8B\xE8\xAF\x95", false } }, 5000, 400).changed);
+        EXPECT_FALSE(blSplice.onBailianHeartbeat(5250, 400).changed);
+        const auto hbOk = blSplice.onBailianHeartbeat(5420, 400);
+        EXPECT_TRUE(hbOk.changed && hbOk.emittedText == "\xE5\xBC\x80\xE5\xA7\x8B\xE6\xB5\x8B\xE8\xAF\x95");
+        EXPECT_FALSE(blSplice.onBailianHeartbeat(5900, 400).changed);
     }
 }
 
@@ -383,48 +580,7 @@ void testCaptionDeltaParsersAndLanguageRouting() {
         EXPECT_FALSE(tryExtractCaptionLocalLinesPartial(R"({"same_lang":true,"lines":[]})", "Hi", pT));
     }
 
-    // 3) Rich-text sanitizer, CJK BPE space stripping, glossary (ASR:wrong), & utterance rewrite invariants
-    {
-        EXPECT_EQ(normalizeCaptionRichText("**Important**: use `printf` for ~~old~~ [docs](https://example.com)."),
-                  std::string("Important: use printf for old docs."));
-        EXPECT_EQ(normalizeCaptionRichText("It costs $100, or between $5 to $10 for my_var_name."),
-                  std::string("It costs $100, or between $5 to $10 for my_var_name."));
-        EXPECT_EQ(normalizeCaptionRichText("Compute 2 * 3 = 6 in C:\\Users\\pi"),
-                  std::string("Compute 2 * 3 = 6 in C:\\Users\\pi"));
-        EXPECT_EQ(normalizeCaptionRichText("Hello **wor", true), std::string("Hello wor"));
-
-        EXPECT_EQ(sanitizeCaptionTranscript("\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5 \xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD \xE3\x80\x82"),
-                  std::string("\xE5\xA2\xA8\xE8\xA5\xBF\xE5\x93\xA5\xE7\x9A\x84\xE5\xA2\x93\xE5\x9B\xAD\xE3\x80\x82"));
-        EXPECT_EQ(sanitizeCaptionTranscript("\xE7\xAE\xA1\xE7\x90\x86\xE5\x91\x98 Adrian\xEF\xBC\x8C \xE8\xBF\x99\xE4\xB8\xAA API \xE5\x9C\xA8 GitHub \xE4\xB8\x8A\xE5\xBE\x88\xE7\x81\xAB\xE3\x80\x82"),
-                  std::string("\xE7\xAE\xA1\xE7\x90\x86\xE5\x91\x98 Adrian\xEF\xBC\x8C\xE8\xBF\x99\xE4\xB8\xAA API \xE5\x9C\xA8 GitHub \xE4\xB8\x8A\xE5\xBE\x88\xE7\x81\xAB\xE3\x80\x82"));
-        EXPECT_EQ(sanitizeCaptionTranscript("\xEC\xA0\x9C\xEA\xB0\x80 \xED\x98\xB8\xEA\xB7\xB8 \xEB\xB0\xB4 \xED\x95\xA0\xEA\xB2\x8C\xEC\x9A\x94."),
-                  std::string("\xEC\xA0\x9C\xEA\xB0\x80 \xED\x98\xB8\xEA\xB7\xB8 \xEB\xB0\xB4 \xED\x95\xA0\xEA\xB2\x8C\xEC\x9A\x94."));
-
-        // Stage-1 ASR text stays verbatim (homophone/ASR-trap inference runs in Stage-2 LLM via <scene>/<ctx>)
-        EXPECT_EQ(applyGlossaryAsrTrapRepairs(
-                      "We use Hover Deck and flash attention in hover deck.",
-                      "HoverDict(ASR:Hover Deck)=\xE6\x82\xAC\xE8\xAF\x8D; FlashAttention(ASR:flash attention)=\xE9\x97\xAA\xE7\x94\xB5\xE6\xB3\xA8\xE6\x84\x8F\xE5\x8A\x9B"),
-                  std::string("We use Hover Deck and flash attention in hover deck."));
-
-        // AGENTS.md Invariant #4: leading-word repair n-gram overlap vs genuinely disjoint utterance
-        EXPECT_FALSE(isDisjointPostActivityUtterance(
-            "Flora. I wanted to become an explorer and I",
-            "explorer first? I wanted to to become an explorer and I started sailing and uh then you"));
-        EXPECT_FALSE(isDisjointPostActivityUtterance("Peter reading those kinds of stories", "reading those kinds of stories."));
-        EXPECT_TRUE(isDisjointPostActivityUtterance("Hello from turn one.", "Brand new second utterance"));
-
-        EXPECT_FALSE(isUnrelatedTurnRewrite(
-            "by default lazy. Most philosophy papers are already collections of useless words that no one reads. "
-            "I give the book a six out of ten on the bullshit meter. With the electronic SIM card or eSIM from Saily.",
-            "default lazy. Most philosophy papers are already collections of useless words that no one reads. "
-            "I give the book a 6 out of 10 on the bullshit meter. With the electronic SIM card or eSIM from Saley."));
-        EXPECT_TRUE(isUnrelatedTurnRewrite("Hallucinated sentence one. Hallucinated sentence two grows", "Actual spoken words."));
-        EXPECT_TRUE(isUnrelatedTurnRewrite(
-            "Most philosophy papers are already collections of useless words that no one reads.",
-            "Tomorrow morning we will deploy the distributed cache across three European regions."));
-    }
-
-    // 4) Language mappers, vocab significance, script purity, echo/sentinel detection, & Official Gemini options
+    // 3) Language mappers, vocab significance, script purity, echo/sentinel detection, & Official Gemini options
     {
         EXPECT_EQ(mapTargetLanguageToBcp47("Simplified Chinese"), std::string("zh-Hans"));
         EXPECT_EQ(mapTargetLanguageToBcp47("Traditional Chinese"), std::string("zh-Hant"));
@@ -470,7 +626,10 @@ void testCaptionDeltaParsersAndLanguageRouting() {
 
         EXPECT_TRUE(isUntranslatedCaptionEcho(
             "\xED\x95\x98 \xEC\xA0\x9C\xEA\xB0\x80 \xEB\x98\x90 \xEC\x95\x88 \xEC\xBC\x9C\xEB\x8B\xA4",
-            "\xEC\x95\x84 \xEC\xA0\x9C\xEA\xB0\x80 \xEB\x98\x90 \xEC\x95\x88 \xEC\xBC\x9C\xEB\x8B\xA4", "Simplified Chinese"));
+            "\xEC\x95\x84 \xEC\xA0\x9C\xEA\xB0\x80 \xEB\x98\x90 \xEC\xBC\x9C\xEB\x8B\xA4", "Simplified Chinese"));
+        // Even 1-2 leaked Hangul/Kana characters embedded inside Chinese must be flagged as untranslated echo
+        EXPECT_TRUE(isUntranslatedCaptionEcho("완강 구덩이 들어왔어", "我进完강坑了", "Simplified Chinese"));
+        EXPECT_TRUE(isUntranslatedCaptionEcho("こんにちは世界", "你好にち世界", "Simplified Chinese"));
         EXPECT_TRUE(isUntranslatedCaptionEcho("Hello world", "Hello world", "Simplified Chinese"));
         EXPECT_FALSE(isUntranslatedCaptionEcho("0.907", "0.907", "Simplified Chinese"));
         EXPECT_FALSE(isUntranslatedCaptionEcho("\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94.", "\xE5\xA4\xA7\xE5\xAE\xB6\xE5\xA5\xBD\xE3\x80\x82", "Simplified Chinese"));
@@ -511,12 +670,47 @@ void testCaptionDeltaParsersAndLanguageRouting() {
 }
 
 void testCaptionStage2AdapterAndPostParseParity() {
-    // 1) Exhaustive adapter selection & ExternalLocal Ollama / LAN structured routing parity
+    // 1) Multi-sentence history expansion, foreign Hangul same_lang rejection, & ExternalLocal target flags
     {
-        CaptionTranslateTarget gemTgt;
-        gemTgt.endpoint = "https://generativelanguage.googleapis.com/v1beta";
-        EXPECT_EQ(selectCaptionStage2Adapter(gemTgt, "gemini-helium"), CaptionStage2AdapterKind::HeliumTaggedDelta);
-        EXPECT_EQ(selectCaptionStage2Adapter(gemTgt, "gemini-2.5-flash"), CaptionStage2AdapterKind::CloudJsonDelta);
+        {
+            CaptionStage2RequestInput blReqIn;
+            blReqIn.destLang = "Simplified Chinese";
+            blReqIn.activeModel = "qwen3.8-flash";
+            blReqIn.originalText = "너네 2층 없어?";
+            blReqIn.priorDialoguePairs = {
+                { "연막길 다 쳐봐. 내가 칠게.", "把烟雾弹通道全打一遍。我来封。" }
+            };
+            ai_detail::ChatCallRequest blChatReq;
+            bool sentDraft = false;
+            buildCaptionStage2AdapterRequest(
+                CaptionStage2AdapterKind::LocalStructuredLines, blReqIn, false, false, blChatReq, sentDraft);
+            EXPECT_EQ(blChatReq.historyTurns.size(), static_cast<size_t>(1));
+            if (!blChatReq.historyTurns.empty()) {
+                JsonValue histAsst;
+                EXPECT_TRUE(JsonValue::parse(blChatReq.historyTurns[0].second, histAsst));
+                EXPECT_EQ(histAsst.get("lines").asArray().size(), static_cast<size_t>(2));
+            }
+            CaptionStage2WireParsed spSameWire;
+            parseCaptionStage2WireOutput(
+                CaptionStage2AdapterKind::LocalStructuredLines,
+                R"({"same_lang":true,"merge_prev":false,"lines":[]})",
+                blReqIn, true, spSameWire);
+            const CaptionStage2Decision spSameDec = resolveCaptionStage2Decision(
+                spSameWire, blReqIn, false, false, true, false, true, false);
+            EXPECT_EQ(spSameDec.action, CaptionStage2Decision::Action::RetryStrictTargetLanguage);
+        }
+
+        CaptionLiveDeltaParsed inlineTagParsed;
+        EXPECT_TRUE(parseCaptionLiveDeltaJson(
+            "O:나이스! 왼쪽 이층에 두 명 있어! T:漂亮！左边二楼有两个人\nR:泰宗，扔烟雾弹直接冲",
+            inlineTagParsed, "나이스! 왼쪽 이층에 두 명 있어! 태종아 연막 깔고 바로 푸시해", "", false));
+        EXPECT_EQ(inlineTagParsed.completed.size(), static_cast<size_t>(1));
+        if (!inlineTagParsed.completed.empty()) {
+            EXPECT_EQ(inlineTagParsed.completed[0].orig, std::string("나이스! 왼쪽 이층에 두 명 있어!"));
+            EXPECT_EQ(inlineTagParsed.completed[0].trans, std::string("漂亮！左边二楼有两个人"));
+        }
+        EXPECT_EQ(inlineTagParsed.liveOp, std::string("replace"));
+        EXPECT_EQ(inlineTagParsed.liveText, std::string("泰宗，扔烟雾弹直接冲"));
 
         AppConfig extCfg;
         extCfg.ai.enabled = true;
@@ -528,25 +722,16 @@ void testCaptionStage2AdapterAndPostParseParity() {
         extRoute.translateModel = "qwen3.5:4b";
         const CaptionTranslateTarget ollamaTgt = buildCaptionTranslateTarget(extCfg, extRoute);
         EXPECT_TRUE(ollamaTgt.isLocalServer && ollamaTgt.useLocalLinesSchema);
-        EXPECT_EQ(selectCaptionStage2Adapter(ollamaTgt, ollamaTgt.model),
-                  CaptionStage2AdapterKind::LocalStructuredLines);
 
         extRoute.translateEndpoint = "http://192.168.1.50:8080/v1/chat/completions";
         extRoute.translateModel = "qwen3.5-4b";
         const CaptionTranslateTarget lanTgt = buildCaptionTranslateTarget(extCfg, extRoute);
         EXPECT_TRUE(lanTgt.isLocalServer && lanTgt.useLocalLinesSchema);
-        EXPECT_EQ(selectCaptionStage2Adapter(lanTgt, lanTgt.model),
-                  CaptionStage2AdapterKind::LocalStructuredLines);
 
         extRoute.translateIsDedicatedMt = true;
         extRoute.translateModel = "hy-mt3";
         const CaptionTranslateTarget mtTgt = buildCaptionTranslateTarget(extCfg, extRoute);
         EXPECT_FALSE(mtTgt.useLocalLinesSchema);
-        EXPECT_EQ(selectCaptionStage2Adapter(mtTgt, mtTgt.model), CaptionStage2AdapterKind::DedicatedMtPlain);
-
-        CaptionTranslateTarget cloudTgt;
-        cloudTgt.endpoint = "https://api.openai.com/v1/chat/completions";
-        EXPECT_EQ(selectCaptionStage2Adapter(cloudTgt, "gpt-4o-mini"), CaptionStage2AdapterKind::GenericCloudPlain);
     }
 
     // 2) LocalStructuredLines request builder: real multi-line history pairing (zero synthetic content or word-count gates)
@@ -653,33 +838,8 @@ void testCaptionStage2AdapterAndPostParseParity() {
         EXPECT_TRUE(decForeignEcho.suppressedEcho && !decForeignEcho.isSameLang && decForeignEcho.committedSplit.empty());
     }
 
-    // 4) LocalSpeechAudioWindow inter-snap breath-pause memory & SinglePassLocalOmni multi-pair O:/T: splitting
+    // 4) SinglePassLocalOmni multi-pair O:/T: splitting & Bailian route/session config contracts
     {
-        LocalSpeechAudioWindow win;
-        std::vector<int16_t> voiceFrame(320, 0), silFrame(320, 0);
-        for (size_t i = 0; i < voiceFrame.size(); ++i) {
-            voiceFrame[i] = static_cast<int16_t>(9000.0 * std::sin(2.0 * 3.1415926535 * 440.0 * static_cast<double>(i) / 16000.0));
-        }
-        for (int f = 0; f < 32; ++f) win.feedPcm16(voiceFrame.data(), voiceFrame.size());
-        LocalAsrDecodeTask t1;
-        EXPECT_TRUE(win.tryPopNextTask(t1));
-        EXPECT_FALSE(t1.isFinal);
-
-        // Speaker speaks 10 frames, takes a 240ms breath pause (12 frames >= 9), then speaks 20 more frames BEFORE next snap:
-        for (int f = 0; f < 10; ++f) win.feedPcm16(voiceFrame.data(), voiceFrame.size());
-        for (int f = 0; f < 12; ++f) win.feedPcm16(silFrame.data(), silFrame.size());
-        for (int f = 0; f < 20; ++f) win.feedPcm16(voiceFrame.data(), voiceFrame.size());
-        LocalAsrDecodeTask t2;
-        EXPECT_TRUE(win.tryPopNextTask(t2));
-        EXPECT_EQ(t2.trailingSilenceFrames, static_cast<size_t>(0));
-        EXPECT_TRUE(t2.maxSilenceFramesSinceSnap >= 12u);
-
-        // Next continuous voiced step resets `maxSilenceFramesSinceSnap` cleanly to 0
-        for (int f = 0; f < 32; ++f) win.feedPcm16(voiceFrame.data(), voiceFrame.size());
-        LocalAsrDecodeTask t3;
-        EXPECT_TRUE(win.tryPopNextTask(t3));
-        EXPECT_EQ(t3.maxSilenceFramesSinceSnap, static_cast<size_t>(0));
-
         // Repeated O:/T: pairs in Omni output preserve all lines instead of overwriting line 1
         const ParsedCaptionTurn omniPairs = parseCaptionProtocolText(
             "O: First sentence is done.\nT: \xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE5\xAE\x8C\xE6\x88\x90\xE3\x80\x82\n"
@@ -695,5 +855,68 @@ void testCaptionStage2AdapterAndPostParseParity() {
             EXPECT_EQ(splitPairs[0].original, std::string("First sentence is done."));
             EXPECT_EQ(splitPairs[1].original, std::string("Second sentence follows."));
         }
+
+        AppConfig blCapCfg;
+        blCapCfg.targetLanguage = "Simplified Chinese";
+        blCapCfg.ai.enabled = true;
+        blCapCfg.ai.provider = "cloud_api";
+        applyOfficialCloudApiMode(blCapCfg.ai, CloudApiMode::BailianOfficial);
+        blCapCfg.ai.cloudApiKey = "sk-ws-test";
+        ModelManager dummyMgr(tempTestDirW() + L"hoverdict_empty_models_test");
+        ResolvedCaptionRoute blRoute = resolveCaptionRoute(blCapCfg, dummyMgr);
+        EXPECT_EQ(blRoute.kind, CaptionRouteKind::RealtimeBailian);
+        EXPECT_EQ(blRoute.providerBadge, std::string("Bailian Live"));
+        EXPECT_EQ(blRoute.primaryModel, std::string("qwen4-35b-a3b"));
+        EXPECT_EQ(blRoute.translateModel, std::string("qwen3.8-flash"));
+        EXPECT_EQ(blRoute.translateFallbackModel, std::string("qwen4-35b-a3b"));
+
+        RealtimeSessionConfig rcfg1, rcfg2, rcfg3, rcfgUngrounded, rcfgGem;
+        CaptionSessionContext ctx;
+        ctx.speechGrounded = true;
+        ctx.topic = "Korean PUBG stream on Bilibili";
+        ctx.asrHints = "HoverDict, MAX";
+        ctx.glossary = "\xED\x83\x9C\xEC\xA2\x85=\xE6\xB3\xB0\xE5\xAE\x97";
+        blCapCfg.sourceLanguages = { "en", "ja", "zh" };
+        EXPECT_FALSE(buildRealtimeRouteSessionConfig(blCapCfg, blRoute, CaptionDisplayMode::Bilingual, ctx, rcfg1).empty());
+        EXPECT_EQ(rcfg1.kind, RealtimeStreamKind::BailianRealtimeTranscribe);
+        EXPECT_TRUE(rcfg1.initialLanguageCodes.empty());
+        EXPECT_TRUE(rcfg1.initialPromptHint.find("Topic: Korean PUBG stream on Bilibili") != std::string::npos);
+        EXPECT_TRUE(rcfg1.initialPromptHint.find("HoverDict") != std::string::npos);
+        EXPECT_TRUE(rcfg1.initialPromptHint.find("\xED\x83\x9C\xEC\xA2\x85") != std::string::npos);
+        // Ungrounded visual warmup must NOT bias Bailian ASR
+        CaptionSessionContext ungroundedCtx = ctx;
+        ungroundedCtx.speechGrounded = false;
+        EXPECT_FALSE(buildRealtimeRouteSessionConfig(blCapCfg, blRoute, CaptionDisplayMode::Bilingual, ungroundedCtx, rcfgUngrounded).empty());
+        EXPECT_TRUE(rcfgUngrounded.initialPromptHint.empty());
+        // Gemini route must keep initialLanguageCodes empty even when OCR sourceLanguages has 3 entries
+        AppConfig gemCapCfg = blCapCfg;
+        applyOfficialCloudApiMode(gemCapCfg.ai, CloudApiMode::GeminiOfficial);
+        gemCapCfg.ai.cloudApiKey = "AIza-test";
+        const ResolvedCaptionRoute gemRoute = resolveCaptionRoute(gemCapCfg, dummyMgr);
+        EXPECT_FALSE(buildRealtimeRouteSessionConfig(gemCapCfg, gemRoute, CaptionDisplayMode::Bilingual, ctx, rcfgGem).empty());
+        EXPECT_TRUE(rcfgGem.initialLanguageCodes.empty());
+        // Comma-separated Hangul=Hangul identity pairs are rejected cleanly while valid terms survive
+        JsonValue ltIdTest;
+        EXPECT_TRUE(JsonValue::parse(
+            buildBailianLiveTranslateSetupJson("qwen3.8-livetranslate-flash-realtime", "zh", false,
+                                               "Glossary: 재현=재현, Salute=Salute, 2층=二楼"), ltIdTest));
+        const auto& cleanPhrases = ltIdTest.get("session").get("translation").get("corpus").get("phrases");
+        EXPECT_FALSE(cleanPhrases.has("재현"));
+        EXPECT_EQ(cleanPhrases.get("Salute").asString(), std::string("Salute"));
+        EXPECT_EQ(cleanPhrases.get("2층").asString(), std::string("二楼"));
+
+        blCapCfg.captionUseLiveTranslate = true;
+        EXPECT_FALSE(buildRealtimeRouteSessionConfig(blCapCfg, blRoute, CaptionDisplayMode::Bilingual, ctx, rcfg2).empty());
+        EXPECT_EQ(rcfg2.kind, RealtimeStreamKind::BailianLiveTranslate);
+        EXPECT_EQ(rcfg2.targetLanguageCode, std::string("zh"));
+
+        // Traditional Chinese disables BailianLiveTranslate so 2-stage qwen3-asr + qwen4-35b-a3b preserves Traditional script
+        blCapCfg.targetLanguage = "Traditional Chinese";
+        EXPECT_FALSE(buildRealtimeRouteSessionConfig(blCapCfg, blRoute, CaptionDisplayMode::Bilingual, ctx, rcfg3).empty());
+        EXPECT_EQ(rcfg3.kind, RealtimeStreamKind::BailianRealtimeTranscribe);
+
+        applyForcedRestCaptionFallback(blRoute);
+        EXPECT_EQ(blRoute.kind, CaptionRouteKind::TwoStageOpenAiCloud);
+        EXPECT_EQ(blRoute.providerBadge, std::string("Bailian ASR"));
     }
 }

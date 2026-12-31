@@ -466,6 +466,7 @@ bool isUntranslatedCaptionEcho(const std::string& originalText,
         return true;
     }
     if (fam == TargetScriptFamily::HanSimplified || fam == TargetScriptFamily::HanTraditional) {
+        if ((tSc.hangul > 0 && oSc.hangul > 0) || (tSc.kana > 0 && oSc.kana > 0)) return true;
         if (tSc.hangul > 0 && tSc.hangul >= tSc.cjk) return true;
         if (tSc.kana > 0 && tSc.kana >= tSc.cjk) return true;
         const int tOther = tSc.hebrew + tSc.indic + tSc.unspacedBrahmic + tSc.otherAlpha;
@@ -560,7 +561,7 @@ bool evaluateCaptionTurnSameLanguage(const std::string& detectedLanguageCode,
     if (!ioStreamSameLang) return false;
 
     if (fam == TargetScriptFamily::Latin) {
-        if (!hasIncompatibleLatinOrthography(toLowerAscii(effTarget), lat)) {
+        if (!detectedLanguageCode.empty() && !hasIncompatibleLatinOrthography(toLowerAscii(effTarget), lat)) {
             return true;
         }
         ioStreamSameLang = false;

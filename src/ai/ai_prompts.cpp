@@ -103,6 +103,7 @@ const char* kThreePanelLayout =
 
 const char* kVisionWordReadRule =
     "ALWAYS read exact characters directly from the bottom-right red-framed close-up and bottom-left magnified strip FIRST before consulting any Fast OCR hint. "
+    "In unspaced CJK/Japanese lines where the close-up shows multiple characters, lock strictly onto the exact character aligned with the red border ticks, top/bottom red arrows, and hollow red ring center (expand to a multi-character compound ONLY when that exact cursor character belongs to that compound — NEVER pick an adjacent word to the left or right of the cursor markers). "
     "Trust unoccluded pixels and sentence sense over any Fast OCR hint, and correct `word` whenever pixels differ. "
     "If a Local pixel-stroke glyph match is provided and fits the close-up pixels and context, use that exact character (never substitute a more common look-alike). "
     "Extract the complete lexical word or natural compound at the cursor in its native script and capitalization — use the wider bottom-left strip so long words are never clipped, preserve all diacritics, detach only grammatical particles/clitics/punctuation when dictionaries index the stem without clipping root characters, ignore surrounding code/math operators, join hyphenated line-wraps, never mistake the red ring for 'O'/'0', and set `word`=\"\" if no readable word is at the cursor.";
@@ -523,7 +524,7 @@ std::string buildVisionUserPrompt(const std::string& lead,
             }
         } else if (ocrHit.fromDirectText && ocrHit.sentence.empty()) {
             out += "\nAccessibility context: Standalone UI button/control label (NOT inside a sentence — set in_sentence=false and leave sentence/translation empty; NEVER invent an example sentence).";
-        } else {
+        } else if (!ocrHit.isProvisionalCjkChar) {
             const bool hasCleanSpatial = !ocrHit.spatialLinesContext.empty() && !looksLikeGarbledOcrText(ocrHit.spatialLinesContext);
             const bool hasCleanLine = !ocrHit.sentence.empty() && !looksLikeGarbledOcrText(ocrHit.sentence);
             if (hasCleanSpatial || hasCleanLine) {

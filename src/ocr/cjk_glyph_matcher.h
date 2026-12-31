@@ -28,15 +28,15 @@ struct CjkGlyphMatch {
     int queryNorm2 = 0;
 };
 
-// Fast, font-independent local CJK character stroke-geometry matcher (8x8 x 5-channel DEF/HOG).
+// Fast, font-independent local CJK character stroke-geometry matcher (10x10 x 5-channel DEF/HOG).
 // Built asynchronously on a background thread (and cached to disk) using platform::GlyphRasterizer
 // so startup latency is untouched and hover queries take ~1-3ms with zero frequency bias.
 class CjkGlyphMatcher {
 public:
-    static constexpr int kGridSize = 32;
-    static constexpr int kBins = 8;
+    static constexpr int kGridSize = 40;
+    static constexpr int kBins = 10;
     static constexpr int kChannels = 5; // 4 unsigned gradient orientations + blurred ink density
-    static constexpr int kDim = kBins * kBins * kChannels; // 320
+    static constexpr int kDim = kBins * kBins * kChannels; // 500
 
     CjkGlyphMatcher() = default;
     ~CjkGlyphMatcher();

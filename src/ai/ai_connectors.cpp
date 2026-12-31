@@ -387,15 +387,25 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
     }
 
     if (!omitReasoning) {
-        std::string effort = (forceReasoningEffort && forceReasoningEffort[0] != '\0')
-            ? std::string(forceReasoningEffort)
-            : chooseDefaultReasoningEffort(req.endpoint, req.model);
-        if (!effort.empty()) payload["reasoning_effort"] = effort;
+        if (kind == CloudConnectorKind::Bailian) {
+            // Hybrid Qwen3.5+ / Qwen4 / DeepSeek-V4.1 models on Bailian default to thinking ON
+            // (burning 200+ hidden CoT tokens and rejecting response_format unless disabled).
+            payload["enable_thinking"] = req.preferLowThinking;
+            if (req.preferLowThinking) payload["thinking_budget"] = 256;
+        } else {
+            std::string effort = (forceReasoningEffort && forceReasoningEffort[0] != '\0')
+                ? std::string(forceReasoningEffort)
+                : chooseDefaultReasoningEffort(req.endpoint, req.model);
+            if (!effort.empty()) payload["reasoning_effort"] = effort;
+        }
     }
 
     if (req.schema != AiJsonSchemaKind::None && !omitResponseFormat) {
         const bool supportsStrictJsonSchema =
             (kind == CloudConnectorKind::OpenAiNative) ||
+            (kind == CloudConnectorKind::Bailian &&
+             req.schema != AiJsonSchemaKind::CaptionLiveDelta &&
+             req.schema != AiJsonSchemaKind::CaptionLocalLines) ||
             (kind == CloudConnectorKind::GenericOpenAi &&
              (isLocalEndpointUrl(req.endpoint) || req.schema == AiJsonSchemaKind::CaptionLocalLines));
         if (supportsStrictJsonSchema && !omitJsonSchema && req.schema != AiJsonSchemaKind::GenericJson) {
@@ -423,28 +433,42 @@ JsonValue buildOpenAiCompatiblePayload(const ChatCallRequest& req,
         }
     }
 
-    // DeepSeek chat/reasoner endpoints are text-only and reject image_url / input_audio parts with HTTP 400.
-    const bool attachImg = (!isDeepSeek && req.jpegImage && !req.jpegImage->empty());
+    // DeepSeek chat/reasoner endpoints and legacy Bailian text aliases (e.g. qwen-flash) do not accept images.
+    const bool bailianTextOnly = (kind == CloudConnectorKind::Bailian) && isBailianTextOnlyModelName(lowMd);
+    const bool attachImg = (!isDeepSeek && !bailianTextOnly && req.jpegImage && !req.jpegImage->empty());
     if (attachImg || attachAud) {
         JsonValue parts = JsonValue::array();
         if (attachAud) {
             JsonValue audObj = JsonValue::object();
-            audObj["data"] = base64Encode(req.audioBytes->data(), req.audioBytes->size());
+            const std::string b64Aud = base64Encode(req.audioBytes->data(), req.audioBytes->size());
+            if (kind == CloudConnectorKind::Bailian) {
+                const char* mime = (req.audioMimeType && req.audioMimeType[0] != '\0') ? req.audioMimeType : "audio/wav";
+                audObj["data"] = std::string("data:") + mime + ";base64," + b64Aud;
+            } else {
+                audObj["data"] = b64Aud;
+            }
             audObj["format"] = (req.audioFormatTag && req.audioFormatTag[0] != '\0') ? req.audioFormatTag : "wav";
             JsonValue audPart = JsonValue::object(); audPart["type"] = "input_audio"; audPart["input_audio"] = std::move(audObj);
             parts.push_back(std::move(audPart));
         }
+        auto pushImagePart = [&]() {
+            JsonValue imgUrl = JsonValue::object();
+            imgUrl["url"] = "data:image/jpeg;base64," + base64Encode(req.jpegImage->data(), req.jpegImage->size());
+            if (req.imageDetail && (std::strcmp(req.imageDetail, "low") == 0 ||
+                                    std::strcmp(req.imageDetail, "high") == 0 ||
+                                    std::strcmp(req.imageDetail, "auto") == 0)) {
+                imgUrl["detail"] = req.imageDetail;
+            }
+            JsonValue imgPart = JsonValue::object(); imgPart["type"] = "image_url"; imgPart["image_url"] = std::move(imgUrl);
+            parts.push_back(std::move(imgPart));
+        };
+        // Alibaba Qwen-VL / Qwen4 specification places `image_url` before `text` so visual patches attend first.
+        if (attachImg && kind == CloudConnectorKind::Bailian) pushImagePart();
         if (!req.userText.empty() || !attachAud) {
             JsonValue textPart = JsonValue::object(); textPart["type"] = "text"; textPart["text"] = req.userText;
             parts.push_back(std::move(textPart));
         }
-        if (attachImg) {
-            JsonValue imgUrl = JsonValue::object();
-            imgUrl["url"] = "data:image/jpeg;base64," + base64Encode(req.jpegImage->data(), req.jpegImage->size());
-            if (req.imageDetail && req.imageDetail[0] != '\0') imgUrl["detail"] = req.imageDetail;
-            JsonValue imgPart = JsonValue::object(); imgPart["type"] = "image_url"; imgPart["image_url"] = std::move(imgUrl);
-            parts.push_back(std::move(imgPart));
-        }
+        if (attachImg && kind != CloudConnectorKind::Bailian) pushImagePart();
         messages.push_back(makeChatMessage("user", std::move(parts)));
     } else {
         messages.push_back(makeChatMessage("user", JsonValue(req.userText)));

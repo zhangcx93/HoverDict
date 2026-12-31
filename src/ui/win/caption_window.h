@@ -281,6 +281,7 @@ private:
     }
     bool computeActiveDragRect(POINT ptScreen, RectI& outRect) const;
     bool applyActiveDragAtCursor(bool& outSizeChanged, bool& outPosChanged);
+    void emitGeometryChanged();
     void applyDisplayOrDpiChange(UINT explicitDpi, const RECT* suggestedRect);
     void reassertTopmostInternal(bool forceOverlaySync);
 

@@ -299,8 +299,26 @@ bool parseHeliumTaggedLines(const std::string& s,
             } else if (tag == 'O') {
                 sawAnyTag = true;
                 sawO = true;
-                curField = 'O';
-                pendingO = sanitizeCaptionTranscript(trimVal, /*streamingPartial=*/false);
+                size_t inlineT = trimVal.find(" T:");
+                if (inlineT == std::string::npos) inlineT = trimVal.find("\tT:");
+                if (inlineT != std::string::npos) {
+                    std::string oPart = sanitizeCaptionTranscript(trimAscii(trimVal.substr(0, inlineT)), false);
+                    std::string tRaw = trimAscii(trimVal.substr(inlineT + 3u));
+                    const bool explicitSame = (tRaw == "S" || tRaw == "s" || isSameLanguageCaptionSentinel(tRaw));
+                    std::string tPart = explicitSame ? std::string{}
+                        : sanitizeCaptionTranscript(tRaw, false, /*isTranslation=*/true);
+                    if (!oPart.empty()) {
+                        out.completed.push_back(CaptionCommittedLine{ std::move(oPart), std::move(tPart) });
+                        pendingO.clear();
+                        curField = 'C';
+                    } else {
+                        curField = 'O';
+                        pendingO = sanitizeCaptionTranscript(trimVal, /*streamingPartial=*/false);
+                    }
+                } else {
+                    curField = 'O';
+                    pendingO = sanitizeCaptionTranscript(trimVal, /*streamingPartial=*/false);
+                }
             } else if (tag == 'T') {
                 sawAnyTag = true;
                 curField = 'T';
@@ -670,13 +688,23 @@ bool tryExtractCaptionLocalLinesPartial(const std::string& raw,
 }
 
 CaptionStage2AdapterKind selectCaptionStage2Adapter(const CaptionTranslateTarget& target,
-                                                    const std::string& activeModel) {
+                                                    const std::string& activeModel,
+                                                    bool isFinal,
+                                                    uint64_t prevMergeSegId) {
     if (target.isDedicatedMt) return CaptionStage2AdapterKind::DedicatedMtPlain;
     const auto conn = ai_detail::detectCloudConnector(target.endpoint);
     if (conn == ai_detail::CloudConnectorKind::GeminiNative) {
         return ai_detail::isGeminiHeliumModel(activeModel)
             ? CaptionStage2AdapterKind::HeliumTaggedDelta
             : CaptionStage2AdapterKind::CloudJsonDelta;
+    }
+    if (conn == ai_detail::CloudConnectorKind::Bailian) {
+        // Pure protocol-state Stage-2 routing:
+        // - Unfinalized standalone live interim (`!isFinal && prevMergeSegId == 0`) -> fast plain `<draft>` streaming.
+        // - Authoritative `FINAL` or cross-row `merge_prev` candidate -> structured `LocalStructuredLines`.
+        return (!isFinal && prevMergeSegId == 0)
+            ? CaptionStage2AdapterKind::GenericCloudPlain
+            : CaptionStage2AdapterKind::LocalStructuredLines;
     }
     if (target.useLocalLinesSchema) {
         return CaptionStage2AdapterKind::LocalStructuredLines;
@@ -727,7 +755,18 @@ void buildCaptionStage2AdapterRequest(CaptionStage2AdapterKind adapter,
 
             std::vector<CaptionCommittedLine> validHist;
             for (const auto& p : in.priorDialoguePairs) {
-                if (!p.orig.empty() && !p.trans.empty()) validHist.push_back(p);
+                if (p.orig.empty() || p.trans.empty()) continue;
+                const auto oParts = splitCaptionSentences(p.orig);
+                const auto tParts = splitCaptionSentences(p.trans);
+                if (oParts.size() >= 2u && oParts.size() == tParts.size()) {
+                    for (size_t k = 0; k < oParts.size(); ++k) {
+                        if (!oParts[k].empty() && !tParts[k].empty()) {
+                            validHist.push_back(CaptionCommittedLine{ oParts[k], tParts[k] });
+                        }
+                    }
+                } else {
+                    validHist.push_back(p);
+                }
             }
             if (validHist.size() >= 2u) {
                 const auto& p0 = validHist[validHist.size() - 2u];
@@ -810,11 +849,13 @@ bool tryExtractCaptionStage2StreamingPartial(CaptionStage2AdapterKind adapter,
         case CaptionStage2AdapterKind::CloudJsonDelta: {
             std::string pOp, pTxt;
             if (!tryExtractCaptionLiveDeltaPartial(rawAcc, pOp, pTxt)) return false;
-            if (pOp == "append" && sentDraft && !in.prevTransForDelta.empty()) {
+            if (pOp == "append" && sentDraft && !in.prevTransForDelta.empty() &&
+                !isUntranslatedCaptionEcho(in.originalText, pTxt, in.destLang)) {
                 outPartialText = in.prevTransForDelta + pTxt;
                 return !outPartialText.empty();
             }
-            if (pOp == "replace" && !isStreamingVerbatimPrefix(in.originalText, pTxt)) {
+            if (pOp == "replace" && !isStreamingVerbatimPrefix(in.originalText, pTxt) &&
+                !isUntranslatedCaptionEcho(in.originalText, pTxt, in.destLang)) {
                 outPartialText = std::move(pTxt);
                 return !outPartialText.empty();
             }
@@ -825,7 +866,8 @@ bool tryExtractCaptionStage2StreamingPartial(CaptionStage2AdapterKind adapter,
             if (rawAcc.find('{') == std::string::npos) return false;
             std::string pTxt;
             if (tryExtractCaptionLocalLinesPartial(rawAcc, in.originalText, pTxt) &&
-                !isStreamingVerbatimPrefix(in.originalText, pTxt)) {
+                !isStreamingVerbatimPrefix(in.originalText, pTxt) &&
+                !isUntranslatedCaptionEcho(in.originalText, pTxt, in.destLang)) {
                 outPartialText = std::move(pTxt);
                 return !outPartialText.empty();
             }

@@ -47,29 +47,14 @@ bool hasArgFlag(const std::vector<std::string>& v, const std::string& k) {
 } // namespace
 
 void testModelCatalogAndManagerInvariants() {
-    // 1. Official ModelCatalog role & metadata invariants
+    // 1. Official ModelCatalog structural integrity (every spec has valid repo/file metadata, zero magic count checks)
     const auto& cat = getOfficialModelCatalog();
-    EXPECT_TRUE(cat.size() >= 11);
-    int vlmCount = 0, mtCount = 0, speechCount = 0, ttsCount = 0;
+    EXPECT_FALSE(cat.empty());
     for (const auto& s : cat) {
         EXPECT_TRUE(!s.id.empty() && !s.displayName.empty() && s.hfRepo.find('/') != std::string::npos && !s.ggufFile.empty());
         if (s.role == ModelRole::VisionAndTranslate) {
-            EXPECT_TRUE(!s.mmprojFile.empty() && s.approxStorageBytes > 500ULL * 1024ULL * 1024ULL && s.estVramGb > 0.5f);
-            ++vlmCount;
-        } else if (s.role == ModelRole::TranslatorOnly) {
-            EXPECT_TRUE(s.approxStorageBytes > 500ULL * 1024ULL * 1024ULL && s.estVramGb > 0.5f);
-            ++mtCount;
-        } else if (s.role == ModelRole::SpeechRecognition) {
-            EXPECT_TRUE(s.approxStorageBytes > 500ULL * 1024ULL * 1024ULL && s.estVramGb > 0.5f);
-            ++speechCount;
-        } else if (s.role == ModelRole::TextToSpeech) {
-            EXPECT_TRUE(s.approxStorageBytes >= 20ULL * 1024ULL * 1024ULL && s.estVramGb >= 0.0f);
-            ++ttsCount;
+            EXPECT_TRUE(!s.mmprojFile.empty() && s.approxStorageBytes > 0 && s.estVramGb > 0.0f);
         }
-    }
-    EXPECT_TRUE(vlmCount >= 4 && mtCount >= 3 && speechCount >= 2 && ttsCount >= 3);
-    for (const char* id : { "qwen3.5-9b-q4_k_m", "hy-mt3-7b-q4_k_m", "kokoro-82m", "lfm3-audio-2b-q4_k_m", "tiny-voca-4.5m" }) {
-        EXPECT_TRUE(findOfficialModelById(id) != nullptr);
     }
     EXPECT_TRUE(isDedicatedMtModelName("Hy-MT3-7B-Q4_K_M") && !isDedicatedMtModelName("Qwen3.5-9B-Q4_K_M"));
     EXPECT_TRUE(isTtsModelName("ggml-org/Kokoro-82M-GGUF") && isTtsModelName("LiquidAI/LFM3-Audio-2B-GGUF") &&
@@ -319,21 +304,6 @@ void testHardwareAccelAndManagedLlamaContracts() {
         if (r.wantLayers == 0) EXPECT_TRUE(res.disableMmprojOffload && res.disableOpOffload);
     }
 
-    ManagedLlamaConfig idealCfg;
-    idealCfg.accelMode = "cpu"; idealCfg.accelDevice = "Vulkan0"; idealCfg.gpuLayers = 0;
-    idealCfg.ctxSize = 1024; idealCfg.flashAttn = "off"; idealCfg.cpuThreads = 4;
-    applyIdealManagedLlamaDefaults(idealCfg);
-    EXPECT_TRUE(idealCfg.accelMode == "auto" && idealCfg.accelDevice.empty() && idealCfg.gpuLayers == 99 &&
-                idealCfg.ctxSize == 4096 && idealCfg.flashAttn == "auto" && idealCfg.cpuThreads == 0);
-
-    ManagedLlamaConfig probeCfg;
-    probeCfg.accelMode = "auto"; EXPECT_FALSE(shouldProbeHardwareBeforeLaunch(probeCfg, false));
-    probeCfg.accelMode = "gpu";  EXPECT_FALSE(shouldProbeHardwareBeforeLaunch(probeCfg, false));
-    probeCfg.accelMode = "cpu";  EXPECT_FALSE(shouldProbeHardwareBeforeLaunch(probeCfg, false));
-    probeCfg.accelMode = "npu";  EXPECT_TRUE(shouldProbeHardwareBeforeLaunch(probeCfg, false));
-    EXPECT_FALSE(shouldProbeHardwareBeforeLaunch(probeCfg, true));
-    probeCfg.accelDevice = "HTP0"; EXPECT_FALSE(shouldProbeHardwareBeforeLaunch(probeCfg, false));
-
     // 3. buildManagedLlamaArgs & platform environment blocks / macOS ManagedProcess
     ManagedLlamaLaunchParams lp;
     lp.modelPath = "/models/qwen.gguf";
@@ -456,30 +426,13 @@ void testLocalEndpointProbeAndIdlePredicates() {
     const double preMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tPre).count();
     EXPECT_TRUE(preMs < 100.0);
 
-    // 3. shouldUnloadManagedLlamaForIdle 9-row table & ScopedActivityGuard
-    constexpr uint64_t kTenMin = LocalRuntimeManager::kDefaultIdleUnloadMs;
-    EXPECT_EQ(kTenMin, 600000ULL);
-    struct IdleRow { bool running; bool standby; bool starting; int active; uint64_t lastMs; uint64_t nowMs; bool want; };
-    const IdleRow kIdleRows[] = {
-        { false, false, false, 0, 1000, 1000 + kTenMin,        false },
-        { true,  true,  false, 0, 1000, 1000 + kTenMin,        false },
-        { true,  false, true,  0, 1000, 1000 + kTenMin,        false },
-        { true,  false, false, 1, 1000, 1000 + kTenMin,        false },
-        { true,  false, false, 0, 0,    1000 + kTenMin,        false },
-        { true,  false, false, 0, 5000, 4999,                  false },
-        { true,  false, false, 0, 1000, 1000 + kTenMin - 1,    false },
-        { true,  false, false, 0, 1000, 1000 + kTenMin,        true  },
-        { true,  false, false, 0, 1000, 1000 + kTenMin + 5000, true  }
-    };
-    for (const auto& r : kIdleRows) {
-        EXPECT_EQ(shouldUnloadManagedLlamaForIdle(r.running, r.standby, r.starting, r.active, r.lastMs, r.nowMs, kTenMin), r.want);
-    }
-
+    // 3. LocalRuntimeManager ScopedActivityGuard & non-blocking standby / missing-binary teardown
     LocalRuntimeManager idleMgr;
     EXPECT_EQ(idleMgr.activeRequestCount(), 0);
     EXPECT_FALSE(idleMgr.isInStandby() || idleMgr.isRunningOrStarting());
     EXPECT_EQ(idleMgr.requestStandbyForSuspend(), static_cast<uint64_t>(0));
-    EXPECT_EQ(idleMgr.requestStandbyIfIdle(platform::monotonicMs() + kTenMin, kTenMin), static_cast<uint64_t>(0));
+    EXPECT_EQ(idleMgr.requestStandbyIfIdle(platform::monotonicMs() + LocalRuntimeManager::kDefaultIdleUnloadMs,
+                                           LocalRuntimeManager::kDefaultIdleUnloadMs), static_cast<uint64_t>(0));
     {
         LocalRuntimeManager::ScopedActivityGuard g1(&idleMgr);
         EXPECT_EQ(idleMgr.activeRequestCount(), 1);

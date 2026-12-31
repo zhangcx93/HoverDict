@@ -83,6 +83,7 @@ protected:
     virtual void onMouseWheel(int delta) {}
     virtual bool onOverlayMouseMove(float x, float y) { return false; }
     virtual bool onOverlayClick(float x, float y) { return false; }
+    virtual void onEditInteraction() {}
     virtual bool onEscapeKey() { return false; }
     virtual void onDialogClosed();
 

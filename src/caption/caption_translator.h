@@ -189,6 +189,7 @@ public:
     // Returns the process-monotonic job revision currently firing a callback on this thread (0 outside callbacks).
     uint64_t currentCallbackRevision() const;
 
+    bool isSegmentInFlight(uint64_t segId) const;
     bool hasActiveWork() const;
 
 private:
@@ -220,6 +221,7 @@ private:
         std::string translation;
         uint64_t prevMergeSegId = 0;
         bool fromHeldMultiLine = false;
+        bool fromPlainAdapter = false;
     };
 
     struct StreamedSegDraft {
@@ -269,7 +271,6 @@ private:
     std::unordered_map<uint64_t, uint64_t> latestRevBySeg_;
     std::unordered_map<uint64_t, uint64_t> latestFinalRevBySeg_;
     std::unordered_map<uint64_t, uint64_t> latestAppliedRevBySeg_;
-    std::unordered_map<uint64_t, uint32_t> consecutiveSpecCancelsBySeg_;
     std::unordered_map<uint64_t, CompletedSegCache> completedBySeg_;
     std::unordered_map<uint64_t, StreamedSegDraft> streamedBySeg_;
     std::unordered_map<std::string, std::string> activeModelFallback_;

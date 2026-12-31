@@ -71,6 +71,7 @@ void SettingsWindow::releaseIdleResources() {
 }
 
 void SettingsWindow::close() {
+    stopVoicePreview();
     closeAllChildDialogs();
     detachAllObservers();
     if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
@@ -136,15 +137,14 @@ void SettingsWindow::relayoutAndRepaint() {
 
 void SettingsWindow::selectTab(int tabIndex) {
     if (tabIndex < 0 || tabIndex > 4) return;
-    if (activeTab_ == Tab::AiSetup) {
-        if (activeProvider_ == AiProvider::ExternalLocal) saveExternalEditsToConfig();
-        else if (activeProvider_ == AiProvider::CloudApi) saveCloudEditsToConfig();
-    }
     activeTab_ = static_cast<Tab>(tabIndex);
     dropdown_.close();
     stopAnimPacer();
     scrollY_ = targetScrollY_ = 0.0f;
     if (activeTab_ == Tab::AiSetup) refreshInstalledModels();
+    if (activeTab_ == Tab::Languages || activeTab_ == Tab::AiSetup) {
+        if (!osSystemVoicesLoaded_) startSystemVoicesScan();
+    }
     relayoutAndRepaint();
 }
 
@@ -155,7 +155,7 @@ void SettingsWindow::selectProviderForQa(int providerIndex) {
 }
 
 void SettingsWindow::selectCloudModeForQa(int modeIndex) {
-    if (modeIndex >= 0 && modeIndex <= 2) {
+    if (modeIndex >= 0 && modeIndex <= 3) {
         handleClickTarget({ ACT_CLOUD_MODE_SEG, modeIndex });
     }
 }
@@ -199,6 +199,7 @@ void SettingsWindow::updateThemeVisuals() {
     std::string pref = (themeIdx_ == 1) ? "dark" : (themeIdx_ == 2 ? "light" : "auto");
     dark_ = ui::resolveDarkTheme(pref);
     editHost_.updateTheme(dark_);
+    dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
     if (hwnd_) {
         ui::applyWindowTheme(hwnd_, dark_);
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -217,6 +218,7 @@ void SettingsWindow::show(HINSTANCE hInst,
                           ApplyUpdateRestartCallback onApplyUpdateAndRestart,
                           int initialTab) {
     if (hwnd_) {
+        syncRuntimeState(currentCfg);
         if (initialTab >= 0 && initialTab <= 4) selectTab(initialTab);
         if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
         SetForegroundWindow(hwnd_);
@@ -224,7 +226,9 @@ void SettingsWindow::show(HINSTANCE hInst,
     }
 
     hInst_ = hInst;
-    savedCfg_ = workingCfg_ = currentCfg;
+    savedCfg_ = currentCfg;
+    syncCloudProfilesOnLoad(savedCfg_);
+    workingCfg_ = savedCfg_;
     uiLang_ = resolveUiLanguage(currentCfg.uiLanguage);
     onApply_ = std::move(onApply);
     onBeforeDelete_ = std::move(onBeforeDelete);
@@ -264,6 +268,9 @@ void SettingsWindow::show(HINSTANCE hInst,
     deletedActiveModel_ = false;
     userPickedBuiltinModel_ = false;
     dirtyCacheValid_ = false;
+    previewPlaying_ = false;
+    previewLoading_ = false;
+    previewVoiceId_.clear();
     hwInv_ = {};
     dlSnap_ = modelMgr_->downloadState();
 
@@ -317,6 +324,7 @@ void SettingsWindow::show(HINSTANCE hInst,
         ShowWindow(hwnd_, SW_SHOW);
         SetForegroundWindow(hwnd_);
         startHardwareProbe();
+        if (activeTab_ == Tab::Languages || activeTab_ == Tab::AiSetup) startSystemVoicesScan();
     }
 }
 
@@ -365,6 +373,9 @@ void SettingsWindow::updateCloudApiKeyCue() {
     if (cloudApiMode_ == CloudApiMode::GeminiOfficial) {
         editHost_.setCue(edCloudApiKey_, L"AIza...");
         editHost_.setCue(edTtsCloudVoice_, L"Kore");
+    } else if (cloudApiMode_ == CloudApiMode::BailianOfficial) {
+        editHost_.setCue(edCloudApiKey_, L"sk-...");
+        editHost_.setCue(edTtsCloudVoice_, L"longanlingxin_v3.1");
     } else if (cloudApiMode_ == CloudApiMode::OpenAiOfficial) {
         editHost_.setCue(edCloudApiKey_, L"sk-...");
         editHost_.setCue(edTtsCloudVoice_, L"coral");
@@ -536,10 +547,10 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
             return;
         case ACT_SAVE: {
             if (!hasPendingChanges()) return;
+            stopVoicePreview();
             closeDropdown();
             AppConfig updated = buildFinalConfig();
             savedCfg_ = workingCfg_ = updated;
-            if (cloudApiMode_ != CloudApiMode::Custom) hasSavedCustomCloudDraft_ = false;
             deletedActiveModel_ = false;
             userPickedBuiltinModel_ = false;
             if (edHoldMs_) {
@@ -578,10 +589,9 @@ void SettingsWindow::handleClickTarget(const ClickTarget& ct) {
 LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     {
         LRESULT chromeRes = 0;
-        if (msg == WM_NCMOUSEMOVE && (hoveredTargetIdx_ >= 0 || dropdown_.hoverIdx() >= 0)) {
+        if (msg == WM_NCMOUSEMOVE && hoveredTargetIdx_ >= 0) {
             lastMouseClientPx_ = { -99999, -99999 };
             hoveredTargetIdx_ = -1;
-            dropdown_.clearHover();
             requestHoverRepaint();
         }
         auto isTitleInteractive = [this](float xDip, float yDip) {
@@ -598,28 +608,37 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             editHost_.attach(hwnd_, hInst_, {
                 nullptr,
                 [this]() { if (dropdown_.isOpen()) closeDropdown(); else if (hwnd_) DestroyWindow(hwnd_); },
-                [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); }
+                [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); },
+                [this]() { if (dropdown_.isOpen()) closeDropdown(); }
             });
+            dropdown_.attach(hwnd_, hInst_, {
+                [this](int tag, const DropdownHit& hit) {
+                    if (tag == static_cast<int>(DropdownKind::TtsVoice)) {
+                        handleVoiceDropdownHit(hit);
+                    } else if (hit.kind == DropdownHit::Kind::SelectItem && hit.index >= 0) {
+                        handleDropdownPick(hit.index);
+                    }
+                }
+            });
+            dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
             createEditControls();
             populateFromConfig(workingCfg_);
             return 0;
 
         case WM_COMMAND:
-            if (HIWORD(wParam) == EN_CHANGE &&
-                (activeTab_ == Tab::AiSetup || activeTab_ == Tab::General || activeTab_ == Tab::Languages)) {
-                if (!suppressEditChange_) {
-                    footerNotice_.clear();
-                    int id = LOWORD(wParam);
-                    if (id >= IDE_EXT_ENDPOINT && id <= IDE_EXT_KEY) {
-                        externalStatusText_.clear();
-                        externalStatusKind_ = 0;
-                    } else if (id >= IDE_CLOUD_ENDPOINT && id <= IDE_CLOUD_DECISION_MODEL) {
-                        cloudStatusText_.clear();
-                        cloudStatusKind_ = 0;
-                    }
-                    invalidateDirtyCache();
-                    InvalidateRect(hwnd_, nullptr, FALSE);
+            if (HIWORD(wParam) == EN_CHANGE && !suppressEditChange_) {
+                int id = LOWORD(wParam);
+                syncEditToWorkingConfig(id);
+                footerNotice_.clear();
+                if (id >= IDE_EXT_ENDPOINT && id <= IDE_EXT_KEY) {
+                    externalStatusText_.clear();
+                    externalStatusKind_ = 0;
+                } else if (id >= IDE_CLOUD_ENDPOINT && id <= IDE_CLOUD_DECISION_MODEL) {
+                    cloudStatusText_.clear();
+                    cloudStatusKind_ = 0;
                 }
+                invalidateDirtyCache();
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
 
@@ -674,7 +693,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (dropdown_.isOpen()) {
-                if (dropdown_.handleWheel(delta)) requestHoverRepaint();
+                dropdown_.handleWheel(delta);
                 return 0;
             }
             const float bodyViewH = std::max(22.0f, clientH_ - kHeaderH - kFooterH);
@@ -718,12 +737,8 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float y = static_cast<float>(myPx) / dpiScale_;
             float ys = y + scrollY_;
 
-            bool dropDirty = false;
             int nextTarget = -1;
-            if (dropdown_.isOpen()) {
-                dropDirty = dropdown_.handleMouseMove(x, y);
-            } else {
-                dropDirty = dropdown_.clearHover();
+            if (!dropdown_.isOpen()) {
                 for (int i = static_cast<int>(targets_.size()) - 1; i >= 0; --i) {
                     const auto& t = targets_[i];
                     bool hit = t.sticky ? t.rect.contains(x, y)
@@ -734,7 +749,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     }
                 }
             }
-            if (chromeDirty || dropDirty || nextTarget != hoveredTargetIdx_) {
+            if (chromeDirty || nextTarget != hoveredTargetIdx_) {
                 hoveredTargetIdx_ = nextTarget;
                 if (chromeDirty) InvalidateRect(hwnd_, nullptr, FALSE);
                 else requestHoverRepaint();
@@ -745,7 +760,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSELEAVE:
             trackingMouseLeave_ = false;
             lastMouseClientPx_ = { -99999, -99999 };
-            if (hoveredTargetIdx_ >= 0 || dropdown_.clearHover()) {
+            if (hoveredTargetIdx_ >= 0) {
                 hoveredTargetIdx_ = -1;
                 requestHoverRepaint();
             }
@@ -753,10 +768,10 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
-                bool hand = (dropdown_.hoverIdx() >= 0) ||
-                            (hoveredTargetIdx_ >= 0 &&
-                             hoveredTargetIdx_ < static_cast<int>(targets_.size()) &&
-                             isTargetEnabled(targets_[hoveredTargetIdx_]));
+                bool hand = !dropdown_.isOpen() &&
+                            hoveredTargetIdx_ >= 0 &&
+                            hoveredTargetIdx_ < static_cast<int>(targets_.size()) &&
+                            isTargetEnabled(targets_[hoveredTargetIdx_]);
                 SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
                 return TRUE;
             }
@@ -769,9 +784,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float ys = y + scrollY_;
 
             if (dropdown_.isOpen()) {
-                int idx = dropdown_.hitTest(x, y);
-                if (idx >= 0) handleDropdownPick(idx);
-                else closeDropdown();
+                closeDropdown();
                 return 0;
             }
 
@@ -828,6 +841,8 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DESTROY:
+            stopVoicePreview();
+            dropdown_.destroy();
             closeAllChildDialogs();
             detachAllObservers();
             if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }

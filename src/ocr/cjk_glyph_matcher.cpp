@@ -10,16 +10,30 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <thread>
 
 namespace hoverdict {
 
 namespace {
 
 constexpr char kCacheMagic[8] = { 'H', 'D', 'C', 'J', 'K', 'D', 'E', 'F' };
-constexpr uint32_t kDefFeatureVersion = 1;
+constexpr uint32_t kDefFeatureVersion = 3;
 constexpr uint32_t kCacheFormatVersion = 2; // v2 places 4-byte invNorms before 1-byte validMask/descriptors
 constexpr int kGlyphCanvas = 52;
 constexpr float kQuantScale = 420.0f;
+
+// Minimax 5th-order polynomial unsigned atan2 in [0, pi), accurate to < 2e-5 rad (zero libm atan2 overhead).
+inline float fastUnsignedAnglePi(float gy, float gx) {
+    const float ax = std::fabs(gx);
+    const float ay = std::fabs(gy);
+    const float mx = std::max(ax, ay);
+    const float mn = std::min(ax, ay);
+    const float r = mn / mx;
+    const float r2 = r * r;
+    float a = r * (0.9998660f + r2 * (-0.3302995f + r2 * (0.1801410f + r2 * (-0.0851330f + 0.0208351f * r2))));
+    if (ay > ax) a = 1.57079633f - a;
+    return ((gx >= 0.0f) == (gy >= 0.0f)) ? a : (3.14159265f - a);
+}
 
 struct CacheHeader {
     char magic[8];
@@ -50,12 +64,28 @@ std::string cpToUtf8(uint32_t cp) {
     return out;
 }
 
-void computeDefFrom32x32(const float* img32, float* outFeat) {
+void computeDefFrom32x32(const float* rawImg, float* outFeat) {
     constexpr int G = CjkGlyphMatcher::kGridSize;
     constexpr int B = CjkGlyphMatcher::kBins;
     constexpr int C = CjkGlyphMatcher::kChannels;
     constexpr int DIM = CjkGlyphMatcher::kDim;
     std::memset(outFeat, 0, sizeof(float) * DIM);
+
+    // Light separable [1, 2, 1]/4 binomial pre-smoothing eliminates sub-pixel ClearType/scale aliasing.
+    float tmpH[G * G]{};
+    float img32[G * G]{};
+    for (int y = 0; y < G; ++y) {
+        const float* src = rawImg + y * G;
+        float* dst = tmpH + y * G;
+        dst[0] = 0.75f * src[0] + 0.25f * src[1];
+        for (int x = 1; x < G - 1; ++x) dst[x] = 0.25f * (src[x - 1] + src[x + 1]) + 0.5f * src[x];
+        dst[G - 1] = 0.25f * src[G - 2] + 0.75f * src[G - 1];
+    }
+    for (int y = 1; y < G - 1; ++y) {
+        const float* r0 = tmpH + (y - 1) * G, *r1 = tmpH + y * G, *r2 = tmpH + (y + 1) * G;
+        float* dst = img32 + y * G;
+        for (int x = 0; x < G; ++x) dst[x] = 0.25f * (r0[x] + r2[x]) + 0.5f * r1[x];
+    }
 
     for (int y = 1; y < G - 1; ++y) {
         const float by = (y + 0.5f) * B / static_cast<float>(G) - 0.5f;
@@ -82,12 +112,12 @@ void computeDefFrom32x32(const float* img32, float* outFeat) {
 
             float o[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             if (mag > 1e-4f) {
-                double ang = std::atan2(static_cast<double>(gy), static_cast<double>(gx));
-                if (ang < 0.0) ang += 3.14159265358979323846;
-                const double binF = ang * (4.0 / 3.14159265358979323846);
-                const int b0 = static_cast<int>(std::floor(binF)) & 3;
+                const float ang = fastUnsignedAnglePi(gy, gx);
+                const float binF = ang * (4.0f / 3.14159265f);
+                const float fl = std::floor(binF);
+                const int b0 = static_cast<int>(fl) & 3;
                 const int b1 = (b0 + 1) & 3;
-                const float frac = static_cast<float>(binF - std::floor(binF));
+                const float frac = binF - fl;
                 o[b0] += mag * (1.0f - frac);
                 o[b1] += mag * frac;
             }
@@ -193,26 +223,113 @@ void resampleBoxTo32x32(const float* mask, int w, int h,
 
 inline int dotInt8(const int8_t* a, const int8_t* b) {
     int sum = 0;
-    for (int i = 0; i < CjkGlyphMatcher::kDim; ++i) {
-        sum += static_cast<int>(a[i]) * static_cast<int>(b[i]);
-    }
+    for (int i = 0; i < CjkGlyphMatcher::kDim; ++i) sum += static_cast<int>(a[i]) * static_cast<int>(b[i]);
     return sum;
 }
 
-bool ensureParentDirExists(const std::wstring& filePath) {
-    hoverdict::ensureParentDirExists(fsPathFromWide(filePath));
-    return true;
+void extractOutlinedFillMask(const CapturedImage& img, int x0, int y0, int w, int h,
+                             int c0x, int c1x, int c0y, int c1y,
+                             int bgR, int bgG, int bgB, int bgLum, int bgSat,
+                             const std::vector<int>& lum, const std::vector<int>& sat,
+                             const std::vector<float>& distBg, std::vector<float>& mask) {
+    const size_t wh = static_cast<size_t>(w) * h;
+    double oSumR = 0.0, oSumG = 0.0, oSumB = 0.0;
+    int oN = 0;
+    float bestFillDist = 28.0f;
+    for (int y = c0y; y < c1y; ++y) {
+        const uint8_t* row = img.bgra.data() + (static_cast<size_t>(y0 + y) * img.width + x0) * 4;
+        for (int x = c0x; x < c1x; ++x) {
+            const size_t p = static_cast<size_t>(y) * w + x;
+            if (lum[p] < 48) { oSumB += row[x * 4 + 0]; oSumG += row[x * 4 + 1]; oSumR += row[x * 4 + 2]; ++oN; }
+            if (lum[p] > 78 && (sat[p] > bgSat + 32 || lum[p] > bgLum + 20) && distBg[p] > bestFillDist) bestFillDist = distBg[p];
+        }
+    }
+    const float oR = (oN > 0) ? static_cast<float>(oSumR / oN) : 16.0f;
+    const float oG = (oN > 0) ? static_cast<float>(oSumG / oN) : 16.0f;
+    const float oB = (oN > 0) ? static_cast<float>(oSumB / oN) : 16.0f;
+
+    double fSumR = 0.0, fSumG = 0.0, fSumB = 0.0;
+    int fN = 0;
+    const float coreMin = std::max(28.0f, bestFillDist * 0.72f);
+    for (int y = c0y; y < c1y; ++y) {
+        const uint8_t* row = img.bgra.data() + (static_cast<size_t>(y0 + y) * img.width + x0) * 4;
+        for (int x = c0x; x < c1x; ++x) {
+            const size_t p = static_cast<size_t>(y) * w + x;
+            if (lum[p] > 85 && (sat[p] > bgSat + 30 || lum[p] > bgLum + 18) && distBg[p] >= coreMin) {
+                fSumB += row[x * 4 + 0]; fSumG += row[x * 4 + 1]; fSumR += row[x * 4 + 2]; ++fN;
+            }
+        }
+    }
+    const float fR = (fN > 0) ? static_cast<float>(fSumR / fN) : 245.0f;
+    const float fG = (fN > 0) ? static_cast<float>(fSumG / fN) : 245.0f;
+    const float fB = (fN > 0) ? static_cast<float>(fSumB / fN) : 245.0f;
+
+    std::vector<uint8_t> exterior(wh, 0), confFill(wh, 0);
+    std::vector<int> bfs;
+    bfs.reserve(wh / 2);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t p = static_cast<size_t>(y) * w + x;
+            if (lum[p] > 78 && (sat[p] > bgSat + 30 || lum[p] > bgLum + 18) && distBg[p] > 26.0f) confFill[p] = 1;
+            if ((x < 2 || x >= w - 2 || y < 2 || y >= h - 2) && lum[p] >= 56 && distBg[p] < 38.0f) {
+                exterior[p] = 1; bfs.push_back(static_cast<int>(p));
+            }
+        }
+    }
+    for (size_t qi = 0; qi < bfs.size(); ++qi) {
+        const int idx = bfs[qi], py = idx / w, px = idx - py * w;
+        const int nb[4][2] = { { px - 1, py }, { px + 1, py }, { px, py - 1 }, { px, py + 1 } };
+        for (const auto& d : nb) {
+            if (d[0] < 0 || d[0] >= w || d[1] < 0 || d[1] >= h) continue;
+            const size_t q = static_cast<size_t>(d[1]) * w + d[0];
+            if (!exterior[q] && lum[q] >= 56 && distBg[q] < 40.0f && !confFill[q]) {
+                exterior[q] = 1; bfs.push_back(static_cast<int>(q));
+            }
+        }
+    }
+
+    const float vfR = fR - oR, vfG = fG - oG, vfB = fB - oB;
+    const float vfLen2 = std::max(1.0f, vfR * vfR + vfG * vfG + vfB * vfB);
+    const float vbR = static_cast<float>(bgR) - oR, vbG = static_cast<float>(bgG) - oG, vbB = static_cast<float>(bgB) - oB;
+    const float vbLen2 = std::max(1.0f, vbR * vbR + vbG * vbG + vbB * vbB);
+
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* row = img.bgra.data() + (static_cast<size_t>(y0 + y) * img.width + x0) * 4;
+        for (int x = 0; x < w; ++x) {
+            const size_t p = static_cast<size_t>(y) * w + x;
+            if (exterior[p]) continue;
+            const float pr = static_cast<float>(row[x * 4 + 2]) - oR;
+            const float pg = static_cast<float>(row[x * 4 + 1]) - oG;
+            const float pb = static_cast<float>(row[x * 4 + 0]) - oB;
+            const float alpha = std::clamp((pr * vfR + pg * vfG + pb * vfB) / vfLen2, 0.0f, 1.0f);
+            if (alpha <= 0.12f) continue;
+
+            const float efR = pr - alpha * vfR, efG = pg - alpha * vfG, efB = pb - alpha * vfB;
+            const float beta = std::clamp((pr * vbR + pg * vbG + pb * vbB) / vbLen2, 0.0f, 1.0f);
+            const float ebR = pr - beta * vbR, ebG = pg - beta * vbG, ebB = pb - beta * vbB;
+            if (distBg[p] < 30.0f && (ebR * ebR + ebG * ebG + ebB * ebB) + 64.0f < (efR * efR + efG * efG + efB * efB)) continue;
+
+            if (!confFill[p] && distBg[p] < 24.0f) {
+                bool nearFill = false;
+                for (int dy = -1; dy <= 1 && !nearFill; ++dy) {
+                    const int ny = y + dy;
+                    if (ny < 0 || ny >= h) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = x + dx;
+                        if (nx >= 0 && nx < w && confFill[static_cast<size_t>(ny) * w + nx]) { nearFill = true; break; }
+                    }
+                }
+                if (!nearFill) continue;
+            }
+            mask[p] = std::clamp((alpha - 0.12f) * (1.0f / 0.80f), 0.0f, 1.0f);
+        }
+    }
 }
 
 } // namespace
 
-CjkGlyphMatcher::~CjkGlyphMatcher() {
-    stop();
-}
-
-void CjkGlyphMatcher::stop() {
-    stopFlag_.store(true, std::memory_order_release);
-}
+CjkGlyphMatcher::~CjkGlyphMatcher() { stop(); }
+void CjkGlyphMatcher::stop() { stopFlag_.store(true, std::memory_order_release); }
 
 size_t CjkGlyphMatcher::indexedCharCount() const {
     std::lock_guard<std::mutex> lock(dataMu_);
@@ -262,15 +379,12 @@ bool CjkGlyphMatcher::loadCacheLocked(const std::wstring& cachePath, uint64_t ex
     CacheHeader hdr{};
     std::memcpy(&hdr, base, sizeof(hdr));
     const bool hdrOk = std::memcmp(hdr.magic, kCacheMagic, sizeof(kCacheMagic)) == 0 &&
-                       (hdr.version == kCacheFormatVersion || hdr.version == 1u) &&
+                       hdr.version == kCacheFormatVersion &&
                        hdr.fontCount == IndexData::kFontCount &&
                        hdr.dim == kDim &&
                        hdr.poolHash == expectedHash &&
                        hdr.charCount > 0 && hdr.charCount <= 30000;
-    if (!hdrOk) {
-        out.mappedFile.close();
-        return false;
-    }
+    if (!hdrOk) { out.mappedFile.close(); return false; }
 
     const size_t n = hdr.charCount;
     const size_t slots = n * IndexData::kFontCount;
@@ -278,36 +392,15 @@ bool CjkGlyphMatcher::loadCacheLocked(const std::wstring& cachePath, uint64_t ex
     const size_t normBytes = slots * sizeof(float);
     const size_t maskBytes = slots * sizeof(uint8_t);
     const size_t descBytes = slots * static_cast<size_t>(kDim) * sizeof(int8_t);
-    const uint64_t expectedBytes = static_cast<uint64_t>(sizeof(CacheHeader)) +
-                                   cpBytes + normBytes + maskBytes + descBytes;
-    if (fileBytes != expectedBytes) {
+    if (fileBytes != static_cast<uint64_t>(sizeof(CacheHeader)) + cpBytes + normBytes + maskBytes + descBytes) {
         out.mappedFile.close();
         return false;
     }
 
     size_t off = sizeof(CacheHeader);
-    out.codepointsPtr = reinterpret_cast<const uint32_t*>(base + off);
-    off += cpBytes;
-
-    if (hdr.version == kCacheFormatVersion) {
-        // v2 layout: CacheHeader (32B) -> codepoints (4B*n) -> invNorms (4B*slots) -> validMask -> descriptors.
-        // Guaranteed 4-byte aligned for every `n`.
-        out.invNormsPtr = reinterpret_cast<const float*>(base + off);
-        off += normBytes;
-        out.validMaskPtr = base + off;
-        off += maskBytes;
-    } else {
-        // Legacy v1 layout: validMask precedes invNorms; only zero-copy map when `slots` is 4-byte aligned
-        // (true for standard 20,992-char BMP cache where slots == 62,976); otherwise rebuild once into v2.
-        if ((slots & 3u) != 0) {
-            out.mappedFile.close();
-            return false;
-        }
-        out.validMaskPtr = base + off;
-        off += maskBytes;
-        out.invNormsPtr = reinterpret_cast<const float*>(base + off);
-        off += normBytes;
-    }
+    out.codepointsPtr = reinterpret_cast<const uint32_t*>(base + off); off += cpBytes;
+    out.invNormsPtr = reinterpret_cast<const float*>(base + off);      off += normBytes;
+    out.validMaskPtr = base + off;                                     off += maskBytes;
     out.descriptorsPtr = reinterpret_cast<const int8_t*>(base + off);
     out.poolHash = hdr.poolHash;
     out.charCount = n;
@@ -316,10 +409,8 @@ bool CjkGlyphMatcher::loadCacheLocked(const std::wstring& cachePath, uint64_t ex
 
 void CjkGlyphMatcher::saveCache(const std::wstring& cachePath, const IndexData& data) const {
     if (cachePath.empty() || data.charCount == 0 || !data.codepointsPtr ||
-        !data.invNormsPtr || !data.validMaskPtr || !data.descriptorsPtr) {
-        return;
-    }
-    if (!ensureParentDirExists(cachePath)) return;
+        !data.invNormsPtr || !data.validMaskPtr || !data.descriptorsPtr) return;
+    hoverdict::ensureParentDirExists(fsPathFromWide(cachePath));
 
     std::wstring tmpPath = cachePath + L".tmp";
     bool ok = false;
@@ -362,9 +453,7 @@ bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& code
 
     platform::GlyphRasterizer rasterizer;
     auto fonts = platform::defaultCjkGlyphFonts();
-    if (fonts.size() > static_cast<size_t>(IndexData::kFontCount)) {
-        fonts.resize(IndexData::kFontCount);
-    }
+    if (fonts.size() > static_cast<size_t>(IndexData::kFontCount)) fonts.resize(IndexData::kFontCount);
     if (!rasterizer.init(kGlyphCanvas, fonts)) return false;
 
     const size_t n = codepoints.size();
@@ -375,39 +464,74 @@ bool CjkGlyphMatcher::buildIndexFromCodepoints(const std::vector<uint32_t>& code
     out.ownedInvNorms.assign(slots, 0.0f);
     out.ownedDescriptors.assign(slots * kDim, 0);
 
-    std::vector<float> mask(static_cast<size_t>(kGlyphCanvas) * kGlyphCanvas, 0.0f);
-    float img32[kGridSize * kGridSize];
-    float feat[kDim];
+    // Rasterize sequentially on 1 thread (avoiding OS GDI/CoreText global font-cache kernel mutex
+    // contention), then fan out pure C++ resampling + DEF/HOG feature extraction across workers.
+    constexpr size_t kBatch = 512;
+    struct GlyphJob { size_t slot = 0; int minX = 0, maxX = 0, minY = 0, maxY = 0; };
+    const size_t maskPixels = static_cast<size_t>(kGlyphCanvas) * kGlyphCanvas;
+    std::vector<float> batchMasks(kBatch * maskPixels, 0.0f);
+    std::vector<GlyphJob> jobs;
+    jobs.reserve(kBatch);
+    std::vector<float> tmpMask(maskPixels, 0.0f);
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const size_t numWorkers = std::min<size_t>(8u, std::max<size_t>(1u, hw / 2u));
+
+    auto flushJobs = [&]() {
+        const size_t m = jobs.size();
+        if (m == 0) return;
+        auto processRange = [&](size_t b, size_t e) {
+            float imgGrid[kGridSize * kGridSize];
+            float feat[kDim];
+            for (size_t k = b; k < e; ++k) {
+                const auto& jb = jobs[k];
+                resampleBoxTo32x32(batchMasks.data() + k * maskPixels, kGlyphCanvas, kGlyphCanvas,
+                                   jb.minX, jb.minY, jb.maxX, jb.maxY, imgGrid);
+                computeDefFrom32x32(imgGrid, feat);
+                const int norm2 = quantizeDefVec(feat, out.ownedDescriptors.data() + jb.slot * kDim);
+                if (norm2 > 0) {
+                    out.ownedValidMask[jb.slot] = 1;
+                    out.ownedInvNorms[jb.slot] = 1.0f / std::sqrt(static_cast<float>(norm2));
+                }
+            }
+        };
+        if (numWorkers <= 1 || m < 64) {
+            processRange(0, m);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(numWorkers - 1);
+            const size_t chunk = (m + numWorkers - 1) / numWorkers;
+            for (size_t t = 1; t < numWorkers; ++t) {
+                const size_t b = std::min(m, t * chunk), e = std::min(m, b + chunk);
+                if (b < e) workers.emplace_back(processRange, b, e);
+            }
+            processRange(0, std::min(m, chunk));
+            for (auto& th : workers) th.join();
+        }
+        jobs.clear();
+    };
 
     bool cancelled = false;
     const int fontCount = std::min(IndexData::kFontCount, rasterizer.fontCount());
     for (int f = 0; f < fontCount && !cancelled; ++f) {
         if (!rasterizer.hasFont(f)) continue;
-
         for (size_t i = 0; i < n; ++i) {
-            if ((i & 255) == 0 &&
+            if ((i & 255u) == 0u &&
                 (stopFlag.load(std::memory_order_acquire) ||
                  (cancelFlag && cancelFlag->load(std::memory_order_acquire)))) {
                 cancelled = true;
                 break;
             }
             int minX = 0, maxX = 0, minY = 0, maxY = 0;
-            if (!rasterizer.rasterizeCodepoint(f, codepoints[i], mask, minX, maxX, minY, maxY)) {
-                continue;
-            }
-
-            resampleBoxTo32x32(mask.data(), kGlyphCanvas, kGlyphCanvas, minX, minY, maxX, maxY, img32);
-            computeDefFrom32x32(img32, feat);
-
-            const size_t slot = i * IndexData::kFontCount + static_cast<size_t>(f);
-            int norm2 = quantizeDefVec(feat, out.ownedDescriptors.data() + slot * kDim);
-            if (norm2 > 0) {
-                out.ownedValidMask[slot] = 1;
-                out.ownedInvNorms[slot] = 1.0f / std::sqrt(static_cast<float>(norm2));
-            }
+            if (!rasterizer.rasterizeCodepoint(f, codepoints[i], tmpMask, minX, maxX, minY, maxY)) continue;
+            const size_t idx = jobs.size();
+            std::memcpy(batchMasks.data() + idx * maskPixels, tmpMask.data(), maskPixels * sizeof(float));
+            jobs.push_back({ i * IndexData::kFontCount + static_cast<size_t>(f), minX, maxX, minY, maxY });
+            if (jobs.size() == kBatch) flushJobs();
         }
     }
     if (!cancelled) {
+        flushJobs();
         out.bindOwnedViews();
     }
     return !cancelled;
@@ -599,10 +723,8 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
 
     std::vector<float> mask(wh, 0.0f);
     if (isOutlined) {
-        for (size_t i = 0; i < wh; ++i) {
-            const bool isFill = (lum[i] > 78) && (sat[i] > bgSat + 30 || lum[i] > bgLum + 18) && distBg[i] > 26.0f;
-            mask[i] = isFill ? 1.0f : 0.0f;
-        }
+        extractOutlinedFillMask(img, x0, y0, w, h, c0x, c1x, c0y, c1y,
+                                bgR, bgG, bgB, bgLum, bgSat, lum, sat, distBg, mask);
     } else {
         float maxL = 1.0f, maxC = 1.0f;
         for (int y = c0y; y < c1y; ++y) {
@@ -625,29 +747,24 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
         }
     }
 
-    auto trimInkRows = [&](int& top, int& bot, int left, int right, float thresh) {
-        while (top < bot) {
-            float s = 0.0f; for (int x = left; x <= right; ++x) s += mask[static_cast<size_t>(top) * w + x];
-            if (s > thresh) break;
-            ++top;
-        }
-        while (bot > top) {
-            float s = 0.0f; for (int x = left; x <= right; ++x) s += mask[static_cast<size_t>(bot) * w + x];
-            if (s > thresh) break;
-            --bot;
-        }
+    auto rowPeak = [&](int y, int left, int right) {
+        float m = 0.0f;
+        const size_t base = static_cast<size_t>(y) * w;
+        for (int x = left; x <= right; ++x) m = std::max(m, mask[base + x]);
+        return m;
     };
-    auto trimInkCols = [&](int& left, int& right, int top, int bot, float thresh) {
-        while (left < right) {
-            float s = 0.0f; for (int y = top; y <= bot; ++y) s += mask[static_cast<size_t>(y) * w + left];
-            if (s > thresh) break;
-            ++left;
-        }
-        while (right > left) {
-            float s = 0.0f; for (int y = top; y <= bot; ++y) s += mask[static_cast<size_t>(y) * w + right];
-            if (s > thresh) break;
-            --right;
-        }
+    auto colPeak = [&](int x, int top, int bot) {
+        float m = 0.0f;
+        for (int y = top; y <= bot; ++y) m = std::max(m, mask[static_cast<size_t>(y) * w + x]);
+        return m;
+    };
+    auto trimInkRows = [&](int& top, int& bot, int left, int right, float minPeak) {
+        while (top < bot && rowPeak(top, left, right) <= minPeak) ++top;
+        while (bot > top && rowPeak(bot, left, right) <= minPeak) --bot;
+    };
+    auto trimInkCols = [&](int& left, int& right, int top, int bot, float minPeak) {
+        while (left < right && colPeak(left, top, bot) <= minPeak) ++left;
+        while (right > left && colPeak(right, top, bot) <= minPeak) --right;
     };
 
     int bx0 = 0, by0 = 0, bx1 = -1, by1 = -1;
@@ -656,8 +773,8 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
         by0 = std::clamp(kt - y0, 0, h - 1);
         bx1 = std::clamp(kr - 1 - x0, bx0, w - 1);
         by1 = std::clamp(kb - 1 - y0, by0, h - 1);
-        trimInkCols(bx0, bx1, by0, by1, 0.2f);
-        trimInkRows(by0, by1, bx0, bx1, 0.2f);
+        trimInkCols(bx0, bx1, by0, by1, 0.14f);
+        trimInkRows(by0, by1, bx0, bx1, 0.14f);
     } else {
         // Auto-segment the single CJK character at (lcx, lcy) using tight horizontal/vertical projection
         const int tightRx = std::min(w / 2, static_cast<int>(std::lround((isOutlined ? 22.0f : 14.0f) * dpiScale)));
@@ -767,7 +884,22 @@ CjkGlyphMatch CjkGlyphMatcher::matchAtCursor(const CapturedImage& img,
         if (bestL < 0 || bestR2 <= bestL) return out;
 
         bx0 = bestL; bx1 = bestR2; by0 = lineTop; by1 = lineBot;
-        trimInkRows(by0, by1, bx0, bx1, 0.3f);
+        // Recover 1px vertical stem/dot tips inside [bx0..bx1] that fell below multi-char `rThresh`.
+        const int maxExpandY = std::max(3, lineH / 4);
+        for (int step = 0, gap = 0; step < maxExpandY && by0 > 0; ++step) {
+            if (rowPeak(by0 - 1, bx0, bx1) > 0.16f) { --by0; gap = 0; }
+            else if (++gap > 1) break;
+            else if (by0 > 1 && rowPeak(by0 - 2, bx0, bx1) > 0.22f) { by0 -= 2; ++step; gap = 0; }
+            else break;
+        }
+        for (int step = 0, gap = 0; step < maxExpandY && by1 + 1 < h; ++step) {
+            if (rowPeak(by1 + 1, bx0, bx1) > 0.16f) { ++by1; gap = 0; }
+            else if (++gap > 1) break;
+            else if (by1 + 2 < h && rowPeak(by1 + 2, bx0, bx1) > 0.22f) { by1 += 2; ++step; gap = 0; }
+            else break;
+        }
+        trimInkCols(bx0, bx1, by0, by1, 0.14f);
+        trimInkRows(by0, by1, bx0, bx1, 0.14f);
     }
 
     const int gw = bx1 - bx0 + 1;

@@ -75,6 +75,11 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     // verifies [CC] starts AND stops Live Caption without being swallowed as HTCAPTION!
     ctx.captionWnd.hide();
     ctx.caption.stopAsync();
+    if (!ctx.mainWnd.hwnd()) {
+        ctx.mainWnd.showAndFocus();
+        pumpMessages(60);
+        ctx.mainWnd.hide();
+    }
     const RectF ccDip = ctx.mainWnd.captionButtonRectDip();
     const float mainSc = std::max(1.0f, ctx.mainWnd.dpiScale());
     const int mainCcX = static_cast<int>(std::lround(((ccDip.left + ccDip.right) * 0.5f) * mainSc));
@@ -574,6 +579,90 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     }
     ctx.captionWnd.hide();
 
+    // End-to-end Reopen State Persistence QA (including open SettingsWindow save regression):
+    // 1) Start with captionTransparent=true and open real SettingsWindow (which snapshots cfg).
+    // 2) Open Live Caption via MainWindow [CC], switch Transparent Mode OFF, pin Always on Top,
+    //    switch to ModeOrig, wheel-zoom font size, and close via real CloseButton click.
+    // 3) Save a change in the still-open SettingsWindow -> must NOT clobber Live Caption back to transparent!
+    // 4) Reopen via MainWindow [CC] -> verifies solid card mode + pin + ModeOrig + font size all persisted.
+    // 5) Toggle Transparent Mode ON, close, and reopen via MainWindow [CC] -> verifies transparent mode also persists.
+    bool reopenStatePersistOk = false;
+    {
+        const AppConfig savedQaCfg = ctx.cfg;
+        auto clickMainCc = [&]() {
+            SendMessageW(ctx.mainWnd.hwnd(), WM_MOUSEMOVE, 0, mainCcLp);
+            SendMessageW(ctx.mainWnd.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, mainCcLp);
+            SendMessageW(ctx.mainWnd.hwnd(), WM_LBUTTONUP, 0, mainCcLp);
+        };
+
+        AppConfig initTransCfg = savedQaCfg;
+        initTransCfg.captionTransparent = true;
+        initTransCfg.captionAlwaysOnTop = false;
+        initTransCfg.captionDisplayMode = "bilingual";
+        initTransCfg.captionFontSize = 17;
+        ctx.applyConfig(initTransCfg);
+
+        ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, ctx.cfg, &ctx.modelMgr,
+                          ctx.applyConfig,
+                          nullptr, &ctx.dictDownloader, nullptr, nullptr, nullptr, 0);
+        qa::pumpMessages(30);
+
+        clickMainCc();
+        ctx.captionWnd.finishAnimationsNow();
+        const bool openedInitiallyTrans = ctx.captionWnd.isVisible() && ctx.captionWnd.isTransparentMode();
+
+        const bool switchedToSolid =
+            clickCapDip(ctx.captionWnd.chromeLayoutDip().transparentBtnDip) &&
+            !ctx.captionWnd.isTransparentMode() &&
+            clickCapDip(ctx.captionWnd.chromeLayoutDip().alwaysOnTopBtnDip) &&
+            ctx.captionWnd.isAlwaysOnTop() &&
+            clickCapDip(ctx.captionWnd.chromeLayoutDip().modeOrigDip) &&
+            ctx.captionWnd.currentDisplayMode() == CaptionDisplayMode::OriginalOnly;
+        SendMessageW(ctx.captionWnd.hwnd(), WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), 0);
+        const int expectedFontPt = ctx.captionWnd.fontSizePt();
+
+        const bool closedFromSolid =
+            clickCapDip(ctx.captionWnd.chromeLayoutDip().closeBtnDip) &&
+            !ctx.captionWnd.isVisible();
+
+        // Mutate & save in the still-open SettingsWindow (opened earlier when captionTransparent was true!)
+        ctx.settings.toggleAutoReadForQa();
+        const bool settingsSavedOk = ctx.settings.clickSaveForQa();
+        qa::pumpMessages(20);
+
+        // Reopen Live Caption via MainWindow [CC]: must remain in Solid Card mode with user's last state!
+        clickMainCc();
+        ctx.captionWnd.finishAnimationsNow();
+        const bool reopenedInSolid =
+            ctx.captionWnd.isVisible() &&
+            !ctx.captionWnd.isTransparentMode() &&
+            ctx.captionWnd.isAlwaysOnTop() &&
+            ctx.captionWnd.currentDisplayMode() == CaptionDisplayMode::OriginalOnly &&
+            ctx.captionWnd.fontSizePt() == expectedFontPt &&
+            !ctx.cfg.captionTransparent;
+
+        // Now switch back to Transparent Mode, close, and reopen -> must reopen in Transparent Mode!
+        const bool switchedBackToTrans =
+            clickCapDip(ctx.captionWnd.chromeLayoutDip().transparentBtnDip) &&
+            ctx.captionWnd.isTransparentMode() &&
+            clickCapDip(ctx.captionWnd.chromeLayoutDip().closeBtnDip) &&
+            !ctx.captionWnd.isVisible();
+        clickMainCc();
+        ctx.captionWnd.finishAnimationsNow();
+        const bool reopenedInTrans =
+            ctx.captionWnd.isVisible() &&
+            ctx.captionWnd.isTransparentMode() &&
+            ctx.cfg.captionTransparent;
+
+        clickMainCc(); // stop Live Caption cleanly
+        ctx.settings.close();
+        ctx.settings.waitForBackgroundTasks();
+        ctx.applyConfig(savedQaCfg);
+
+        reopenStatePersistOk = openedInitiallyTrans && switchedToSolid && closedFromSolid &&
+                               settingsSavedOk && reopenedInSolid && switchedBackToTrans && reopenedInTrans;
+    }
+
     // Region selection clean-box rendering & HiDPI BindDC resize preservation verification:
     // drag across draft -> initial ready -> larger resized -> smaller resized rects and snapshot both themes.
     ctx.regionOverlay.updateDragRect({ 200, 200, 224, 218 }, true);
@@ -619,7 +708,8 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
     rep.check("Live Caption floating overlay & real Win32 button clicks (Main CC + toolbar controls)",
               normalAppWindowPolicy && capOpenMs < 120.0 && mainCcBtnValid && allToolbarClicksOk &&
               snap2SlotOk && tallModeActive && bottomAnchoredSingleOk && transOnlyNoOrigFlash && snapTallLightOk &&
-              restartUnlockedOk && restartClickOk && transStreamEventDrivenOk && regionDarkOk && regionLightOk && d2dOversizeDpiOk,
+              restartUnlockedOk && restartClickOk && transStreamEventDrivenOk && reopenStatePersistOk &&
+              regionDarkOk && regionLightOk && d2dOversizeDpiOk,
               "open=" + std::to_string(static_cast<int>(capOpenMs)) + "ms transToggle60Seg=" +
               std::to_string(static_cast<int>(maxTransToggleMs)) + "ms moveAvg=" +
               std::to_string(static_cast<int>(std::lround(avgMove60Ms * 10.0)) / 10) + "." +
@@ -632,6 +722,7 @@ void runLiveCaptionQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outD
               std::to_string(mainCcBtnValid ? 1 : 0) + " toolbar=" + std::to_string(allToolbarClicksOk ? 1 : 0) +
               " minPauseResume=" + std::to_string(minimizePauseResumeOk ? 1 : 0) +
               " restart=" + std::to_string((restartUnlockedOk && restartClickOk) ? 1 : 0) +
+              " reopenPersist=" + std::to_string(reopenStatePersistOk ? 1 : 0) +
               " transEventDriven=" + std::to_string(transStreamEventDrivenOk ? 1 : 0) +
               " regionBox=" + std::to_string((regionDarkOk && regionLightOk && d2dOversizeDpiOk) ? 1 : 0));
     rep.check("Live Caption direct hover word pickup, freeze-on-lookup & click-through lock",

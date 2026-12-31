@@ -1,6 +1,7 @@
 #include "caption/caption_translator.h"
 #include "ai/ai_chat_transport.h"
 #include "caption/caption_context.h"
+#include "caption/caption_fallback_pipeline.h"
 #include "caption/caption_reconciler.h"
 #include "caption/caption_stage2_adapter.h"
 #include "caption/caption_stream_align.h"
@@ -44,37 +45,21 @@ bool isModelUnavailableError(const std::string& err) {
            lo.find("unavailable") != std::string::npos;
 }
 
-// UTF-8 codepoint-safe continuation check (never slices multi-byte CJK/Hangul/Cyrillic codepoints).
-bool isMinorEditContinuation(const std::string& prevNorm, const std::string& nextNorm) {
-    if (prevNorm.empty() || nextNorm.size() <= prevNorm.size()) return false;
-    if (nextNorm.compare(0, prevNorm.size(), prevNorm) == 0) return true;
-    std::vector<size_t> pos;
-    pos.reserve(prevNorm.size());
-    for (size_t i = 0; i < prevNorm.size(); ) { pos.push_back(i); decodeUtf8Codepoint(prevNorm, i); }
-    if (pos.size() < 6u) return false;
-    pos.push_back(prevNorm.size());
-    size_t total = 0, matched = 0;
-    for (size_t i = 0; i + 3u < pos.size(); i += 3u) {
-        ++total;
-        if (nextNorm.find(prevNorm.data() + pos[i], 0, pos[i + 3u] - pos[i]) != std::string::npos) ++matched;
-    }
-    return total > 0 && (matched * 100u >= total * 70u);
-}
-
-bool isTrailingSentencePunctCp(uint32_t cp) {
+bool isClauseOrSentencePunctCp(uint32_t cp) {
     return cp == '.' || cp == ',' || cp == '?' || cp == '!' || cp == ';' || cp == ':' ||
            cp == 0x3002u || cp == 0xFF0Cu || cp == 0xFF1Fu || cp == 0xFF01u ||
-           cp == 0x3001u || cp == 0xFF1Bu || cp == 0x2026u;
+           cp == 0x3001u || cp == 0xFF1Bu || cp == 0xFF1Au || cp == 0x2026u;
 }
 
-// Preserves interior sentence-splitting punctuation while ignoring trailing punctuation/case tweaks on FINAL.
+// Preserves presence/position of interior clause/sentence breaks (so unpunctuated -> punctuated finals still
+// trigger fresh semantic splits) while ignoring trailing punct, case, and `,` <-> `。` interior upgrades.
 std::string stripTrailingSentencePunctKey(const std::string& raw) {
     std::string t = trimAscii(raw);
     while (!t.empty()) {
         size_t i = 0, lastStart = 0;
         uint32_t lastCp = 0;
         while (i < t.size()) { lastStart = i; lastCp = decodeUtf8Codepoint(t, i); }
-        if (lastCp <= 0x20u || lastCp == 0x3000u || isTrailingSentencePunctCp(lastCp)) t.erase(lastStart);
+        if (lastCp <= 0x20u || lastCp == 0x3000u || isClauseOrSentencePunctCp(lastCp)) t.erase(lastStart);
         else break;
     }
     std::string out;
@@ -83,8 +68,12 @@ std::string stripTrailingSentencePunctKey(const std::string& raw) {
     for (size_t i = 0; i < t.size(); ) {
         const size_t b0 = i;
         const uint32_t cp = decodeUtf8Codepoint(t, i);
-        if (cp <= 0x20u) {
-            if (!out.empty() && !prevSpace) { out.push_back(' '); prevSpace = true; }
+        if (cp <= 0x20u || cp == 0x3000u) {
+            if (!out.empty() && !prevSpace && out.back() != ',') { out.push_back(' '); prevSpace = true; }
+        } else if (isClauseOrSentencePunctCp(cp)) {
+            if (!out.empty() && out.back() == ' ') out.pop_back();
+            if (out.empty() || out.back() != ',') out.push_back(',');
+            prevSpace = false;
         } else {
             prevSpace = false;
             if (cp >= 'A' && cp <= 'Z') out.push_back(static_cast<char>(cp + 32));
@@ -259,7 +248,6 @@ void CaptionTranslationPool::resetQueueAndCachesLocked() {
     latestRevBySeg_.clear();
     latestFinalRevBySeg_.clear();
     latestAppliedRevBySeg_.clear();
-    consecutiveSpecCancelsBySeg_.clear();
     completedBySeg_.clear();
     streamedBySeg_.clear();
     for (auto& slot : inFlight_) if (slot.cancel) signalCancel(*slot.cancel);
@@ -320,13 +308,21 @@ void CaptionTranslationPool::cancelSegment(uint64_t sessionGen, uint64_t segId, 
         else latestFinalRevBySeg_.erase(segId);
         completedBySeg_.erase(segId);
         streamedBySeg_.erase(segId);
-        consecutiveSpecCancelsBySeg_.erase(segId);
         pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
                                       [&](const QueuedEntry& e) { return e.job.segId == segId; }), pending_.end());
         for (auto& slot : inFlight_) {
             if (slot.segId == segId && slot.cancel) signalCancel(*slot.cancel);
         }
     }
+}
+
+bool CaptionTranslationPool::isSegmentInFlight(uint64_t segId) const {
+    if (segId == 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& slot : inFlight_) {
+        if (slot.segId == segId && (!slot.cancel || !slot.cancel->load(std::memory_order_acquire))) return true;
+    }
+    return false;
 }
 
 bool CaptionTranslationPool::hasActiveWork() const {
@@ -379,10 +375,17 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
             const auto cit = completedBySeg_.find(job.segId);
             const bool heldMulti = (cit != completedBySeg_.end() && cit->second.fromHeldMultiLine);
             const std::string trailKey = stripTrailingSentencePunctKey(job.originalText);
+            const bool finalWantsStruct = isStructuredStage2Adapter(
+                selectCaptionStage2Adapter(job.target, wantModel, /*isFinal=*/true, job.prevMergeSegId));
+            const bool singleSentFinal = !finalWantsStruct ||
+                                         (job.prevMergeSegId == 0 && splitCaptionSentences(job.originalText).size() <= 1u);
             for (auto& slot : inFlight_) {
+                const bool adapterPromoteOk = slot.isStructuredSegmenter
+                    ? (stripTrailingSentencePunctKey(slot.origRawText) == trailKey)
+                    : (!finalWantsStruct || (singleSentFinal && stripTrailingSentencePunctKey(slot.origRawText) == trailKey));
                 if (!heldMulti && slot.segId == job.segId && slot.cancel &&
                     !slot.cancel->load(std::memory_order_acquire) &&
-                    (!slot.isStructuredSegmenter || stripTrailingSentencePunctKey(slot.origRawText) == trailKey) &&
+                    adapterPromoteOk &&
                     slot.prevMergeSegId == job.prevMergeSegId &&
                     slot.origNormKey == normKey && slot.targetLang == effTargetLang && slot.model == wantModel) {
                     slot.isFinal = true;
@@ -407,7 +410,7 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
                 for (auto it = mp.begin(); it != mp.end(); ) it = (it->first < minKeep) ? mp.erase(it) : std::next(it);
             };
             prune(latestRevBySeg_); prune(latestFinalRevBySeg_); prune(latestAppliedRevBySeg_);
-            prune(completedBySeg_); prune(streamedBySeg_); prune(consecutiveSpecCancelsBySeg_);
+            prune(completedBySeg_); prune(streamedBySeg_);
         }
 
         for (auto& slot : inFlight_) {
@@ -415,16 +418,10 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
                 slot.cancel->load(std::memory_order_acquire)) continue;
             if (job.isFinal) {
                 signalCancel(*slot.cancel);
-            } else {
-                const bool sameTM = (slot.targetLang == effTargetLang && slot.model == wantModel);
-                const bool keepRunning = sameTM && !slot.origNormKey.empty() && normKey.size() >= slot.origNormKey.size() &&
-                    (normKey.compare(0, slot.origNormKey.size(), slot.origNormKey) == 0 ||
-                     isMinorEditContinuation(slot.origNormKey, normKey));
-                auto& cancelStreak = consecutiveSpecCancelsBySeg_[job.segId];
-                if (!keepRunning && (!sameTM || cancelStreak == 0u)) {
-                    signalCancel(*slot.cancel);
-                    if (sameTM) ++cancelStreak;
-                }
+            } else if (slot.targetLang != effTargetLang || slot.model != wantModel) {
+                // Only cancel an in-flight live call if target language or model changed; letting healthy
+                // same-model live calls complete avoids wasting paid input tokens on minor ASR edits.
+                signalCancel(*slot.cancel);
             }
         }
 
@@ -501,7 +498,8 @@ bool CaptionTranslationPool::popNextJob(WorkerNode* selfNode,
             const std::string effLang = effectiveTargetLanguage(outEntry.job.target);
             const std::string slotModel = resolveEffectiveModelLocked(outEntry.job.target.endpoint, outEntry.job.target.model);
             const bool isStructSeg = isStructuredStage2Adapter(
-                selectCaptionStage2Adapter(outEntry.job.target, slotModel));
+                selectCaptionStage2Adapter(outEntry.job.target, slotModel,
+                                           outEntry.job.isFinal, outEntry.job.prevMergeSegId));
             inFlight_.push_back(InFlightSlot{
                 outEntry.job.segId, outEntry.revision, outEntry.job.isFinal, isStructSeg,
                 outEntry.job.prevMergeSegId, trimAscii(outEntry.job.originalText),
@@ -562,14 +560,18 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
             cfg = cfgSnap_;
             cbs = cbs_;
             activeModel = resolveEffectiveModelLocked(entry.job.target.endpoint, entry.job.target.model);
-            adapter = selectCaptionStage2Adapter(entry.job.target, activeModel);
+            adapter = selectCaptionStage2Adapter(entry.job.target, activeModel,
+                                                 entry.job.isFinal, entry.job.prevMergeSegId);
             auto cit = completedBySeg_.find(entry.job.segId);
             const bool compValid = (cit != completedBySeg_.end() &&
                                     cit->second.targetLang == targetLang && cit->second.model == activeModel);
             if (!normKey.empty() && compValid) {
                 const bool prevMergeChanged = (entry.job.prevMergeSegId != 0 &&
                                                cit->second.prevMergeSegId != entry.job.prevMergeSegId);
-                needFinalSplit = entry.job.isFinal && cit->second.fromHeldMultiLine;
+                const bool multiSentFromPlain = entry.job.isFinal && cit->second.fromPlainAdapter &&
+                                                isStructuredStage2Adapter(adapter) &&
+                                                splitCaptionSentences(entry.job.originalText).size() >= 2u;
+                needFinalSplit = (entry.job.isFinal && cit->second.fromHeldMultiLine) || multiSentFromPlain;
                 const bool exactSegMatch = !isStructuredStage2Adapter(adapter) ||
                     stripTrailingSentencePunctKey(cit->second.origText) ==
                     stripTrailingSentencePunctKey(entry.job.originalText);
@@ -644,11 +646,10 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
                 if (stillCurrent && jobOk) {
                     auto& applied = latestAppliedRevBySeg_[entry.job.segId];
                     if (entry.revision > applied) applied = entry.revision;
-                    consecutiveSpecCancelsBySeg_.erase(entry.job.segId);
                     if (cacheableOk && !normKey.empty()) {
                         completedBySeg_[entry.job.segId] = CompletedSegCache{
                             entry.job.originalText, normKey, targetLang, activeModel, cacheTrans,
-                            entry.job.prevMergeSegId, false
+                            entry.job.prevMergeSegId, false, !isStructuredStage2Adapter(adapter)
                         };
                         if (!cacheTrans.empty()) {
                             streamedBySeg_[entry.job.segId] = StreamedSegDraft{
@@ -715,12 +716,13 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
         req.timeoutMs = isLocal ? 9000 : (entry.job.isFinal ? 7500 : 6500);
         req.cancelFlag = cancel.get();
         req.allowLocalTransientRetry = isLocal;
-        req.allowHedge = !isLocal;
+        req.allowHedge = !isLocal && (entry.job.isFinal || promotedFinal->load(std::memory_order_acquire));
 
         bool sentDraftInReq = false;
         auto configureRequestBody = [&](bool includeDraft, bool permitSame) {
             reqIn.activeModel = activeModel;
-            adapter = selectCaptionStage2Adapter(entry.job.target, activeModel);
+            adapter = selectCaptionStage2Adapter(entry.job.target, activeModel,
+                                                 entry.job.isFinal, entry.job.prevMergeSegId);
             req.maxTokens = isStructuredStage2Adapter(adapter) ? 512 : 320;
             buildCaptionStage2AdapterRequest(adapter, reqIn, includeDraft, permitSame, req, sentDraftInReq);
         };
@@ -774,19 +776,24 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
         };
 
         ai_detail::ChatCallResponse resp = runAttempt();
+        const bool modelUnavailable = !resp.ok && isModelUnavailableError(resp.error);
+        const bool finalCloudFallback = !resp.ok && !isLocal &&
+                                        (entry.job.isFinal || promotedFinal->load(std::memory_order_acquire));
         if (!resp.ok && !cancel->load(std::memory_order_acquire) &&
             !entry.job.target.fallbackModel.empty() && activeModel != entry.job.target.fallbackModel &&
-            isModelUnavailableError(resp.error)) {
-            logWarn("LiveCaption [Translate] model '" + activeModel + "' unavailable (" + resp.error +
+            (modelUnavailable || finalCloudFallback)) {
+            logWarn("LiveCaption [Translate] model '" + activeModel + "' failed (" + resp.error +
                     ") — falling back to '" + entry.job.target.fallbackModel + "'");
+            const std::string prevActive = activeModel;
             activeModel = entry.job.target.fallbackModel;
-            {
+            if (modelUnavailable) {
                 std::lock_guard<std::mutex> lk(mu_);
                 activeModelFallback_[fallbackKey] = activeModel;
                 for (auto& slot : inFlight_) if (slot.cancel == cancel) { slot.model = activeModel; break; }
             }
             configureRequestBody(/*includeDraft=*/true, /*permitSame=*/allowSameSentinel);
             resp = runAttempt();
+            if (!modelUnavailable) activeModel = prevActive;
         }
 
         std::string rawResult = ai_detail::stripThinkBlocks(acc.empty() ? resp.assistantText : acc);
@@ -887,6 +894,8 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
                         (resp.usageSummary.empty() ? "" : (" (" + resp.usageSummary + ")")));
                 if (effFinal && cbs.onFinished && !prevTransForDelta.empty())
                     cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, prevTransForDelta, true, {});
+                else if (!effFinal && cbs.onFinished)
+                    cbs.onFinished(entry.job.sessionGen, entry.job.segId, true, {}, false, "hold_noop");
             });
             continue;
         }

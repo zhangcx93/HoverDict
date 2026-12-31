@@ -484,7 +484,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     // is out-of-dictionary (e.g. "gguf", "iGluSnFR3", proper nouns, or technical terms) so the VLM stays anchored
     // on the cursor word instead of drifting to a nearby familiar dictionary word.
     const bool includeVisionOcrHint = visionOcrGrounded ||
-        (!ocrHit.word.empty() && !ocrHit.isProvisionalCjkChar && !ocrHit.ocrContradictedByGlyphMatch &&
+        (!ocrHit.word.empty() && !ocrHit.ocrContradictedByGlyphMatch &&
          !looksLikeMojibakeToken(ocrHit.word) && !ocrSentGarbled && !ocrLineLowGrounding &&
          !isDigitCorruptedOcrToken(ocrHit.rawToken, ocrHit.word) &&
          (ocrHit.fromDirectText || ocrHit.lineKnownWords >= 2));
@@ -502,9 +502,10 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
     const std::string sourceHintLine = buildSourceHintLine(cfg);
     const std::string screenContextBlock = formatScreenContextForPrompt(screenCtx, ocrHit.nearbyUiTexts);
     // For Vision prompts, avoid echoing the unverified cursor line as ground-truth "Nearby visible UI/screen text"
-    // so misread OCR tokens on the hovered line (e.g. "不想闫汽车味") never anchor the VLM against the actual pixels.
+    // (and omit adjacent-line text altogether when cursor-line OCR is withheld so zero-thinking VLMs read the
+    // close-up pixels directly rather than latching onto an adjacent line's text).
     std::vector<std::string> visionNearbyTexts;
-    if (!ocrHit.nearbyUiTexts.empty()) {
+    if (includeVisionOcrHint && !ocrHit.isProvisionalCjkChar && !ocrHit.nearbyUiTexts.empty()) {
         const std::string cursorLineLow = toLowerUtf8(trimAscii(ocrHit.sentence));
         visionNearbyTexts.reserve(ocrHit.nearbyUiTexts.size());
         for (const auto& s : ocrHit.nearbyUiTexts) {
@@ -766,6 +767,8 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             outVisRejected = false;
             std::string sysPrompt, userPrompt;
             const bool compactHelium = ep.isCloud && isGeminiHeliumModel(ep.primaryModel);
+            const bool zeroCoTTypoPass = !useImg && enableTypoCheck && !includeInlineAlign &&
+                (!ep.isCloud || detectCloudConnector(ep.primaryEp) == CloudConnectorKind::Bailian);
             if (useImg) {
                 sysPrompt = !ep.isCloud
                     ? buildLocalHoverSystemPrompt(targetLang, true, sourceHintLine, enableTypoCheck, true)
@@ -776,7 +779,7 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
                 userPrompt = buildVisionUserPrompt(lead, visionScreenContextBlock, ocrHit, ocrHasSafeSentence,
                                                    dictGapHint, includeVisionOcrHint);
             } else {
-                sysPrompt = !ep.isCloud
+                sysPrompt = (!ep.isCloud || zeroCoTTypoPass)
                     ? buildLocalHoverSystemPrompt(targetLang, false, sourceHintLine, enableTypoCheck, !dictHasPhonetic || ocrLowConfidence)
                     : buildCloudHoverSystemPrompt(targetLang, false, sourceHintLine, dictGapRule, hoverExamples, includeInlineAlign, compactHelium);
                 if (enableTypoCheck && promptDict && !promptDict->spellingSuggestions.empty()) {
@@ -825,11 +828,13 @@ AiExplainResult AiClient::explainAndTranslate(const AppConfig& cfg,
             const bool needMediumDetail = ocrHit.word.empty() || ocrLowConfidence || smallGlyphBox ||
                                           !ocrHit.visualGlyphHint.empty();
             const char* imgDetail = (ep.isCloud && useImg && !needMediumDetail) ? "low" : nullptr;
-            const AiJsonSchemaKind hoverSchema = ep.isCloud
-                ? (includeInlineAlign ? AiJsonSchemaKind::HoverExplain : AiJsonSchemaKind::HoverExplainFast)
-                : (enableTypoCheck
-                    ? (useImg ? AiJsonSchemaKind::HoverExplainFast : AiJsonSchemaKind::HoverExplainLocalTypo)
-                    : AiJsonSchemaKind::HoverExplainFastNoTypo);
+            const AiJsonSchemaKind hoverSchema = zeroCoTTypoPass
+                ? AiJsonSchemaKind::HoverExplainLocalTypo
+                : (ep.isCloud
+                    ? (includeInlineAlign ? AiJsonSchemaKind::HoverExplain : AiJsonSchemaKind::HoverExplainFast)
+                    : (enableTypoCheck
+                        ? (useImg ? AiJsonSchemaKind::HoverExplainFast : AiJsonSchemaKind::HoverExplainLocalTypo)
+                        : AiJsonSchemaKind::HoverExplainFastNoTypo));
             const std::string provLabel = formatProviderLabel(
                 ep.sourceTag + " · " + ep.primaryModel,
                 ep.isCloud ? ep.sourceTag : (useImg ? (ep.sourceTag + " VLM") : ep.sourceTag));

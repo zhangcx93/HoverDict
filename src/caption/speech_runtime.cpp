@@ -132,12 +132,10 @@ bool SpeechRuntimeRunner::ensureReady(const AppConfig& cfg,
     if (isCancelled()) { outError = "Cancelled"; return false; }
 
     std::string resolvedExe = resolvePathUtf8(serverExeCfg);
-#ifdef __APPLE__
     if (!fileExistsUtf8(resolvedExe)) {
-        if (fileExistsUtf8("/opt/homebrew/bin/llama-server")) resolvedExe = "/opt/homebrew/bin/llama-server";
-        else if (fileExistsUtf8("/usr/local/bin/llama-server")) resolvedExe = "/usr/local/bin/llama-server";
+        const std::string sysFallback = platform::findSystemLlamaServerFallbackUtf8();
+        if (!sysFallback.empty()) resolvedExe = sysFallback;
     }
-#endif
 
     HardwareAccelInventory inv;
     if (!LocalRuntimeManager::tryGetCachedHardwareAccel(serverExeCfg, inv)) {

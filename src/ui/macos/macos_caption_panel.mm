@@ -3333,6 +3333,10 @@ void MacCaptionPanel::setAlwaysOnTop(bool alwaysOnTop) {
     }
 }
 bool MacCaptionPanel::isAlwaysOnTop() const { return impl_->state.alwaysOnTop; }
+bool MacCaptionPanel::isTransparentMode() const { return impl_->state.transparentMode; }
+int MacCaptionPanel::fontSizePt() const { return impl_->fontSizePt; }
+AudioCaptureSource MacCaptionPanel::currentSource() const { return impl_->state.displayedSnapshot.source; }
+CaptionDisplayMode MacCaptionPanel::currentDisplayMode() const { return impl_->state.displayedSnapshot.displayMode; }
 bool MacCaptionPanel::isVisible() const { return impl_->visible; }
 bool MacCaptionPanel::isMinimized() const { return impl_->minimized; }
 

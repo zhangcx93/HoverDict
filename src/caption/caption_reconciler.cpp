@@ -18,39 +18,6 @@ bool isPureAcousticNoiseOrEmpty(const std::string& trimmed, bool isTranslation) 
     return !hasCaptionSpokenToken(trimmed);
 }
 
-bool endsWithSentenceTerminalPunct(const std::string& s) {
-    std::string t = trimAscii(s);
-    while (!t.empty()) {
-        if (t.back() == '"' || t.back() == '\'' || t.back() == ')' || t.back() == ']') {
-            t.pop_back();
-            continue;
-        }
-        bool poppedUtf8Closer = false;
-        for (const char* q : { "\xE2\x80\x9D", "\xE2\x80\x99", "\xE3\x80\x8D", "\xE3\x80\x8F", "\xEF\xBC\x89", "\xE3\x80\x91", "\xE3\x80\x8B" }) {
-            const size_t n = std::strlen(q);
-            if (t.size() >= n && t.compare(t.size() - n, n, q) == 0) {
-                t.erase(t.size() - n);
-                poppedUtf8Closer = true;
-                break;
-            }
-        }
-        if (!poppedUtf8Closer) break;
-    }
-    if (t.empty()) return false;
-    const char last = t.back();
-    if (last == '?' || last == '!') return true;
-    if (last == '.' && (t.size() < 2 || t[t.size() - 2] != '.')) return true;
-    static constexpr const char* kTerms[] = {
-        "\xE3\x80\x82", "\xEF\xBC\x9F", "\xEF\xBC\x81", // 。 ？ ！
-        "\xD8\x9F", "\xDB\x94", "\xE0\xA5\xA4"          // ؟ ۔ ।
-    };
-    for (const char* p : kTerms) {
-        const size_t n = std::strlen(p);
-        if (t.size() >= n && t.compare(t.size() - n, n, p) == 0) return true;
-    }
-    return false;
-}
-
 std::vector<std::string> splitSpaceWords(const std::string& s) {
     std::vector<std::string> out;
     size_t i = 0;
@@ -256,8 +223,9 @@ std::string joinOverlapDedupedTranscript(const std::string& existingPrefix, cons
     }
     bOffsets.push_back(b.size());
     const size_t maxChars = std::min<size_t>(6, bOffsets.size() > 0 ? bOffsets.size() - 1 : 0);
+    const size_t minChars = (countUtf8Codepoints(normA) >= 2u && countUtf8Codepoints(normB) >= 2u) ? 2u : 1u;
     size_t skipBytesInB = 0;
-    for (size_t k = maxChars; k >= 1; --k) {
+    for (size_t k = maxChars; k >= minChars; --k) {
         const std::string bHeadNorm = normalizeCaptionCompareKey(b.substr(0, bOffsets[k]));
         if (!bHeadNorm.empty() && normA.size() >= bHeadNorm.size() &&
             normA.compare(normA.size() - bHeadNorm.size(), bHeadNorm.size(), bHeadNorm) == 0) {
@@ -540,6 +508,7 @@ uint64_t CaptionReconciler::beginSegment(bool isContinuation, uint64_t nowMs) {
     seg.streaming = true;
     seg.isContinuation = isContinuation;
     seg.createdAtMs = nowMs;
+    seg.sourceUpdatedAtMs = nowMs;
     seg.updatedAtMs = nowMs;
     const uint64_t id = seg.id;
     insertSegmentOrdered(std::move(seg));
@@ -558,7 +527,8 @@ PreparedCaptionTurn CaptionReconciler::prepareTurnContext(bool chunkIsContinuati
         const CaptionSegment& tail = segments_.back();
         const bool noNewerAllocated = (tail.id + 1 == nextId_);
         if (noNewerAllocated && (!tail.streaming || allowExtendStreamingTail)) {
-            const uint64_t gapMs = (nowMs >= tail.updatedAtMs) ? (nowMs - tail.updatedAtMs) : 0;
+            const uint64_t tailSrcMs = tail.sourceUpdatedAtMs ? tail.sourceUpdatedAtMs : tail.updatedAtMs;
+            const uint64_t gapMs = (nowMs >= tailSrcMs) ? (nowMs - tailSrcMs) : 0;
             const bool cjk = isUnspacedCjkUtf8(tail.original);
             const size_t curUnits = countUtf8Codepoints(tail.original);
             const size_t maxGrowUnits = cjk ? 46 : 124;
@@ -598,6 +568,7 @@ bool CaptionReconciler::upsertStreamingSegment(uint64_t segId,
         created.streaming = true;
         created.isContinuation = isContinuation;
         created.createdAtMs = nowMs;
+        created.sourceUpdatedAtMs = nowMs;
         created.updatedAtMs = nowMs;
         insertSegmentOrdered(std::move(created));
     } else {
@@ -612,7 +583,10 @@ void CaptionReconciler::updateStreamingSegment(uint64_t segId,
                                                uint64_t nowMs) {
     CaptionSegment* seg = findById(segId);
     if (!seg) return;
-    if (!parsed.original.empty()) seg->original = parsed.original;
+    if (!parsed.original.empty()) {
+        seg->original = parsed.original;
+        seg->sourceUpdatedAtMs = nowMs;
+    }
     if (!parsed.translation.empty()) seg->translation = parsed.translation;
     seg->updatedAtMs = nowMs;
     if (!seg->empty()) lastActivityMs_ = nowMs;
@@ -630,9 +604,11 @@ bool CaptionReconciler::upsertSegmentOriginalDraft(uint64_t segId,
         CaptionSegment created;
         created.id = segId;
         created.streaming = stillStreaming;
+        created.sourceFinalized = !stillStreaming;
         created.isContinuation = isContinuation;
         created.original = clean;
         created.createdAtMs = nowMs;
+        created.sourceUpdatedAtMs = nowMs;
         created.updatedAtMs = nowMs;
         insertSegmentOrdered(std::move(created));
         lastActivityMs_ = nowMs;
@@ -640,6 +616,8 @@ bool CaptionReconciler::upsertSegmentOriginalDraft(uint64_t segId,
     }
     seg->original = clean;
     seg->streaming = stillStreaming;
+    if (!stillStreaming) seg->sourceFinalized = true;
+    seg->sourceUpdatedAtMs = nowMs;
     seg->updatedAtMs = nowMs;
     lastActivityMs_ = nowMs;
     return true;
@@ -652,7 +630,10 @@ void CaptionReconciler::finalizeSegment(uint64_t segId,
                                         bool allowPostHocSplit,
                                         bool preserveExistingOnSilence) {
     if (finalParsed.explicitlyEmpty && preserveExistingOnSilence) {
-        if (CaptionSegment* existing = findById(segId)) existing->streaming = false;
+        if (CaptionSegment* existing = findById(segId)) {
+            existing->streaming = false;
+            existing->sourceFinalized = true;
+        }
         return;
     }
 
@@ -665,9 +646,11 @@ void CaptionReconciler::finalizeSegment(uint64_t segId,
     for (auto it = segments_.begin(); it != segments_.end(); ++it) {
         if (it->id != segId) continue;
         it->streaming = false;
+        it->sourceFinalized = true;
         if (!it->original.empty() && it->translation.empty() && finalParsed.explicitSameLanguage) {
             it->sameLanguage = true;
         }
+        it->sourceUpdatedAtMs = nowMs;
         it->updatedAtMs = nowMs;
         if (finalParsed.explicitlyEmpty || it->empty()) {
             if (!preserveExistingOnSilence || it->empty()) segments_.erase(it);
@@ -683,7 +666,9 @@ void CaptionReconciler::finalizeSegment(uint64_t segId,
             const uint64_t origCreatedMs = it->createdAtMs ? it->createdAtMs : nowMs;
             parts[0].id = segId;
             parts[0].streaming = false;
+            parts[0].sourceFinalized = true;
             parts[0].createdAtMs = origCreatedMs;
+            parts[0].sourceUpdatedAtMs = nowMs;
             parts[0].updatedAtMs = nowMs;
             *it = std::move(parts[0]);
 
@@ -691,7 +676,9 @@ void CaptionReconciler::finalizeSegment(uint64_t segId,
             for (size_t k = 1; k < parts.size(); ++k) {
                 parts[k].id = nextId_++;
                 parts[k].streaming = false;
+                parts[k].sourceFinalized = true;
                 parts[k].createdAtMs = nowMs;
+                parts[k].sourceUpdatedAtMs = nowMs;
                 parts[k].updatedAtMs = nowMs;
                 recordSplitChildOrigin(parts[k].id, segId);
                 insertPos = std::next(segments_.insert(insertPos, std::move(parts[k])));
@@ -748,6 +735,8 @@ std::vector<RealtimeSegmentAction> CaptionReconciler::sealOpenRealtimeTurn(uint6
             continue;
         }
         if (!alreadyFinal) {
+            seg->sourceFinalized = true;
+            seg->sourceUpdatedAtMs = nowMs;
             if (openTurnHasNativeTranslation_ && (!expectTranslation || !seg->translation.empty() || seg->sameLanguage)) {
                 seg->streaming = false;
                 if (seg->translation.empty()) seg->sameLanguage = true;
@@ -784,11 +773,16 @@ void CaptionReconciler::sealSessionForStop(uint64_t nowMs) {
             }
         } else {
             seg->streaming = false;
+            seg->sourceFinalized = true;
+            seg->sourceUpdatedAtMs = nowMs;
             seg->updatedAtMs = nowMs;
         }
     }
     resetOpenTurnState();
-    for (auto& s : segments_) s.streaming = false;
+    for (auto& s : segments_) {
+        s.streaming = false;
+        s.sourceFinalized = true;
+    }
 }
 
 bool CaptionReconciler::queryMergePrevCandidate(uint64_t segId,
@@ -806,20 +800,32 @@ bool CaptionReconciler::queryMergePrevCandidate(uint64_t segId,
         if (segments_[i].id != segId) continue;
         const auto& cur = segments_[i];
         const auto& prev = segments_[i - 1];
-        if (cur.splitTail || prev.mergedFromPrev || prev.sameLanguage || prev.original.empty()) {
-            return false;
-        }
-        if (isOpenTurnSegment(prev.id) || endsWithSentenceTerminalPunct(prev.original)) {
+        if (cur.splitTail || prev.sameLanguage || prev.original.empty() || isOpenTurnSegment(prev.id)) {
             return false;
         }
         const bool prevCjk = isUnspacedCjkUtf8(prev.original);
-        if (countUtf8Codepoints(prev.original) > (prevCjk ? 48u : 140u)) {
+        const size_t prevCps = countUtf8Codepoints(prev.original);
+        // Allow chained merges & weak-period (`.`/`。`, excluding `?`/`!`) re-merges when `prev` is still short,
+        // so ASR-injected periods on mid-sentence pauses can still be re-corrected by Stage-2 LLM.
+        if (prev.mergedFromPrev && prevCps > (prevCjk ? 20u : 70u)) return false;
+        if (endsWithSentenceTerminalPunct(prev.original)) {
+            const std::string tPrev = trimAscii(prev.original);
+            const bool strongEnd = !tPrev.empty() &&
+                (tPrev.back() == '?' || tPrev.back() == '!' ||
+                 (tPrev.size() >= 3u && (tPrev.compare(tPrev.size() - 3u, 3u, "\xEF\xBC\x9F") == 0 ||
+                                         tPrev.compare(tPrev.size() - 3u, 3u, "\xEF\xBC\x81") == 0)));
+            const std::string tCur = trimAscii(cur.original);
+            const bool curLowerCont = !tCur.empty() && (tCur[0] >= 'a' && tCur[0] <= 'z');
+            const bool tinyPrev = prevCjk ? (prevCps <= 14u) : (splitSpaceWords(tPrev).size() <= 2u && prevCps <= 24u);
+            if (strongEnd || (!curLowerCont && !tinyPrev) || prevCps > (prevCjk ? 28u : 95u)) return false;
+        } else if (prevCps > (prevCjk ? 48u : 140u)) {
             return false;
         }
         const uint64_t curStartMs = (cur.createdAtMs > 0) ? cur.createdAtMs : nowMs;
-        const uint64_t pauseGapMs = (prev.updatedAtMs > 0 && curStartMs >= prev.updatedAtMs)
-            ? (curStartMs - prev.updatedAtMs) : 0ULL;
-        const uint64_t maxGapMs = (maxAgeMs > 0) ? std::min<uint64_t>(maxAgeMs, 2500ULL) : 2500ULL;
+        const uint64_t prevSrcMs = (prev.sourceUpdatedAtMs > 0) ? prev.sourceUpdatedAtMs : prev.updatedAtMs;
+        const uint64_t pauseGapMs = (prevSrcMs > 0 && curStartMs >= prevSrcMs)
+            ? (curStartMs - prevSrcMs) : 0ULL;
+        const uint64_t maxGapMs = (maxAgeMs > 0) ? std::min<uint64_t>(maxAgeMs, 3000ULL) : 3000ULL;
         if (pauseGapMs > maxGapMs) {
             return false;
         }
@@ -855,12 +861,13 @@ bool CaptionReconciler::isOpenTurnUnfinalizedSegment(uint64_t segId) const {
     return false;
 }
 
-bool CaptionReconciler::rollbackOpenTurn(bool /*keepFirstSlot*/,
+bool CaptionReconciler::rollbackOpenTurn(bool keepCommittedRows,
                                          uint64_t nowMs,
                                          bool emitCancelActions,
                                          std::vector<RealtimeSegmentAction>& outActions) {
     bool changed = false;
-    if (openTurnMergedFromPrev_ && openTurnMergedPrevId_ != 0) {
+    const bool preserveCommitted = keepCommittedRows && !openTurnCommittedSegIds_.empty();
+    if (!preserveCommitted && openTurnMergedFromPrev_ && openTurnMergedPrevId_ != 0) {
         if (CaptionSegment* p = findById(openTurnMergedPrevId_)) {
             p->original = !openTurnMergedOrig_.empty() ? openTurnMergedOrig_ : openTurnMergedPrefix_;
             p->translation = openTurnMergedPrevTrans_;
@@ -870,9 +877,14 @@ bool CaptionReconciler::rollbackOpenTurn(bool /*keepFirstSlot*/,
             changed = true;
         }
     }
-    const uint64_t keepPrevId = openTurnMergedFromPrev_ ? openTurnMergedPrevId_ : 0;
-    std::vector<uint64_t> turnSegs = openTurnCommittedSegIds_;
+    const uint64_t keepPrevId = (!preserveCommitted && openTurnMergedFromPrev_) ? openTurnMergedPrevId_ : 0;
+    std::vector<uint64_t> turnSegs = preserveCommitted ? std::vector<uint64_t>{} : openTurnCommittedSegIds_;
     for (uint64_t id : openTurnSegIds_) {
+        if (preserveCommitted &&
+            std::find(openTurnCommittedSegIds_.begin(), openTurnCommittedSegIds_.end(), id) !=
+                openTurnCommittedSegIds_.end()) {
+            continue;
+        }
         if (std::find(turnSegs.begin(), turnSegs.end(), id) == turnSegs.end()) turnSegs.push_back(id);
     }
     for (uint64_t id : turnSegs) {
@@ -883,7 +895,14 @@ bool CaptionReconciler::rollbackOpenTurn(bool /*keepFirstSlot*/,
         }
         changed = true;
     }
-    resetOpenTurnState();
+    if (!preserveCommitted) {
+        resetOpenTurnState();
+    } else {
+        openTurnSegIds_.clear();
+        openTurnSegFinalized_.clear();
+        openTurnHeldSplit_.clear();
+        openTurnHeldLiveTrans_.clear();
+    }
     return changed;
 }
 
@@ -912,7 +931,23 @@ std::string CaptionReconciler::sliceOpenTurnUncommitted(const std::string& fullW
     };
     if (cut > 0 && fullWithMerged.size() >= cut &&
         fullWithMerged.compare(0, cut, openTurnCommittedPrefix_) == 0 && cleanBoundary()) {
-        return (cut == fullWithMerged.size()) ? std::string{} : trimAscii(fullWithMerged.substr(cut));
+        size_t extCut = cut;
+        const bool splitDecimal = (fullWithMerged[cut - 1] >= '0' && fullWithMerged[cut - 1] <= '9') &&
+                                  cut + 1u < fullWithMerged.size() && fullWithMerged[cut] == '.' &&
+                                  (fullWithMerged[cut + 1u] >= '0' && fullWithMerged[cut + 1u] <= '9');
+        if (!splitDecimal) {
+            while (extCut < fullWithMerged.size()) {
+                size_t next = extCut;
+                const uint32_t cp = decodeUtf8Codepoint(fullWithMerged, next);
+                if (cp == '.' || cp == ',' || cp == '?' || cp == '!' || cp == ';' || cp == ':' ||
+                    cp == 0x3002u || cp == 0xFF0Cu || cp == 0xFF1Fu || cp == 0xFF01u || cp == 0x3001u || cp == 0xFF1Bu) {
+                    extCut = next;
+                } else {
+                    break;
+                }
+            }
+        }
+        return (extCut == fullWithMerged.size()) ? std::string{} : trimAscii(fullWithMerged.substr(extCut));
     }
     std::string hint = (openTurnSegIds_.size() == 1u) ? segmentOriginal(openTurnSegIds_[0]) : std::string{};
     if (hint.empty() && !openTurnCommittedSpans_.empty()) hint = openTurnCommittedSpans_.back().nextHeadHint;
@@ -938,6 +973,14 @@ size_t CaptionReconciler::appendCommittedRowSpans(const std::string& fullWithMer
         CommittedRowSpan sp;
         sp.segId = rowIds[k];
         sp.asrSlice = !slice.empty() ? slice : rows[k].orig;
+        if (!slice.empty()) {
+            if (CaptionSegment* cSeg = findById(sp.segId);
+                cSeg && slice.size() > cSeg->original.size() &&
+                slice.compare(0, cSeg->original.size(), cSeg->original) == 0 &&
+                norm == normalizeCaptionCompareKey(cSeg->original)) {
+                cSeg->original = slice;
+            }
+        }
         sp.asrNormKey = !norm.empty() ? norm : normalizeCaptionCompareKey(rows[k].orig);
         sp.normCps = countUtf8Codepoints(sp.asrNormKey);
         sp.tailAnchor = buildCommittedTurnAnchor({ { sp.asrSlice, {} } });

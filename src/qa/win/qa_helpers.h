@@ -77,6 +77,8 @@ private:
 void pumpMessages(DWORD ms);
 bool saveHwndToPng(HWND hwnd, const std::wstring& path);
 ResourceSnapshot captureProcessResources();
+bool qaSectionEnabled(const QaAppContext& ctx, const char* sectionTag, bool inSmokeByDefault);
+void runLiveInteractionSmokeQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outDir);
 
 // Runs HoverDict's real capture -> OCR -> hover lookup pipeline (offline dict, Vision gating,
 // Smart Cloud Pipeline vs Unified AI, CJK glyph matcher, typo/word replacement, dict gap-fill,

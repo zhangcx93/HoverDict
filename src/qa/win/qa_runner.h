@@ -30,6 +30,8 @@ struct QaAppContext {
     HWND ctrlHwnd = nullptr;
     const AppConfig& cfg;
     double initElapsedMs = 0.0;
+    bool isSmoke = false;
+    std::string qaFilter;
 
     ScreenCapture& capture;
     WinrtOcrEngine& ocr;
@@ -50,6 +52,7 @@ struct QaAppContext {
     CaptionWindow& captionWnd;
 
     std::function<size_t()> totalLoadedEntries;
+    std::function<void(const AppConfig&)> applyConfig;
     std::function<void()> shutdown;
 };
 

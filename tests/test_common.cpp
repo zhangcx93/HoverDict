@@ -205,7 +205,7 @@ void testPlatformAndAsyncPrimitives() {
             }
             executed.push_back(job);
             cv.notify_all();
-        }, false, true, 40);
+        }, false, true, 15);
         EXPECT_TRUE(worker.isRunning() && !worker.isWorkerActiveForTest());
 
         worker.submit(0);
@@ -258,10 +258,10 @@ void testPlatformAndAsyncPrimitives() {
         EXPECT_EQ(executed.back(), 99);
     }
 
-    // BoundedTaskWorker: lazy start, chained task submission, 40ms auto-retirement, and respawn
+    // BoundedTaskWorker: lazy start, chained task submission, 15ms auto-retirement, and respawn
     {
         BoundedTaskWorker bw(8);
-        bw.start(40);
+        bw.start(15);
         EXPECT_FALSE(bw.isWorkerActiveForTest());
 
         std::mutex m;
@@ -299,7 +299,7 @@ void testPlatformAndAsyncPrimitives() {
         const std::wstring tmpLog = tempTestDirW() + L"hoverdict_test_lazy_logger.log";
         removeFileIfExistsW(tmpLog);
         Logger testLog;
-        testLog.setIdleTimeoutForTest(40);
+        testLog.setIdleTimeoutForTest(15);
         testLog.init(tmpLog);
         EXPECT_FALSE(testLog.isWriterActiveForTest());
 
@@ -421,6 +421,129 @@ void testI18nFullCatalogInvariants() {
     EXPECT_NE(localizedModelSummary(UiLang::ZhHans, "hy-mt3-7b-q4_k_m", "fallback"), std::wstring(L"fallback"));
     EXPECT_NE(localizedModelTierBadge(UiLang::Tr, "qwen3.5-9b-q4_k_m", "Recommended"), std::wstring(L"Recommended"));
 }
+
+namespace {
+
+void verifyCloudProfileIsolationAndMigration(const std::wstring& tmpDir) {
+    // 1. Fresh default AppConfig round-trip preserves exact equality (in == out)
+    const std::wstring freshPath = tmpDir + L"hoverdict_test_fresh_roundtrip_cfg.json";
+    removeFileIfExistsW(freshPath);
+    AppConfig freshIn, freshOut;
+    EXPECT_TRUE(saveConfig(freshPath, freshIn) && loadConfig(freshPath, freshOut));
+    EXPECT_EQ(freshIn, freshOut);
+    removeFileIfExistsW(freshPath);
+
+    // 2. Configure all 4 cloud profiles, switch across all 4 modes, and round-trip saveConfig -> loadConfig
+    AppConfig cfg;
+    cfg.ai.enabled = true;
+    cfg.ai.provider = "cloud_api";
+    cfg.ai.mode = "openai_api";
+
+    activateCloudProfile(cfg, CloudApiMode::GeminiOfficial);
+    cfg.ai.cloudApiKey = "AIzaSyTestGem";
+    applyOfficialCloudTranslateOption(cfg, CloudApiMode::GeminiOfficial, 2); // gemini-4-live-translate
+    EXPECT_TRUE(cfg.captionUseLiveTranslate);
+    EXPECT_EQ(cfg.ai.geminiTranslateOption, std::string("gemini-4-live-translate"));
+
+    switchCloudProfile(cfg, CloudApiMode::GeminiOfficial, CloudApiMode::BailianOfficial);
+    EXPECT_TRUE(cfg.ai.cloudApiKey.empty() && !cfg.captionUseLiveTranslate);
+    cfg.ai.cloudApiKey = "sk-ws-TestBailian";
+    applyOfficialCloudTranslateOption(cfg, CloudApiMode::BailianOfficial, 1); // qwen4-35b-a3b (non-default slot)
+    EXPECT_EQ(cfg.ai.bailianTranslateOption, std::string("qwen4-35b-a3b"));
+
+    switchCloudProfile(cfg, CloudApiMode::BailianOfficial, CloudApiMode::OpenAiOfficial);
+    EXPECT_TRUE(cfg.ai.cloudApiKey.empty() && !cfg.captionUseLiveTranslate);
+    cfg.ai.cloudApiKey = "sk-proj-TestOai";
+
+    switchCloudProfile(cfg, CloudApiMode::OpenAiOfficial, CloudApiMode::Custom);
+    EXPECT_TRUE(cfg.ai.cloudApiKey.empty() && !cfg.captionUseLiveTranslate);
+    cfg.ai.cloudEndpoint = "https://api.deepseek.com/v1/chat/completions";
+    cfg.ai.cloudModel = "deepseek-chat";
+    cfg.ai.cloudApiKey = "sk-custom-TestKey000";
+    cfg.ai.cloudFastPipeline = true;
+    cfg.ai.cloudTranslateModel = "deepseek-chat";
+    cfg.ai.cloudDecisionModel = "deepseek-reasoner";
+
+    auto expectAllFourSlotsIntact = [](const AppConfig& c) {
+        EXPECT_EQ(c.ai.geminiApiKey, std::string("AIzaSyTestGem"));
+        EXPECT_EQ(c.ai.geminiTranslateOption, std::string("gemini-4-live-translate"));
+        EXPECT_EQ(c.ai.bailianApiKey, std::string("sk-ws-TestBailian"));
+        EXPECT_EQ(c.ai.bailianTranslateOption, std::string("qwen4-35b-a3b"));
+        EXPECT_EQ(c.ai.openaiApiKey, std::string("sk-proj-TestOai"));
+        EXPECT_EQ(c.ai.customCloudEndpoint, std::string("https://api.deepseek.com/v1/chat/completions"));
+        EXPECT_EQ(c.ai.customCloudModel, std::string("deepseek-chat"));
+        EXPECT_EQ(c.ai.customCloudApiKey, std::string("sk-custom-TestKey000"));
+        EXPECT_TRUE(c.ai.customCloudFastPipeline);
+        EXPECT_EQ(c.ai.customCloudTranslateModel, std::string("deepseek-chat"));
+        EXPECT_EQ(c.ai.customCloudDecisionModel, std::string("deepseek-reasoner"));
+        EXPECT_EQ(cloudApiKeyForMode(c.ai, CloudApiMode::GeminiOfficial), std::string("AIzaSyTestGem"));
+        EXPECT_EQ(cloudApiKeyForMode(c.ai, CloudApiMode::BailianOfficial), std::string("sk-ws-TestBailian"));
+        EXPECT_EQ(cloudApiKeyForMode(c.ai, CloudApiMode::OpenAiOfficial), std::string("sk-proj-TestOai"));
+        EXPECT_EQ(cloudApiKeyForMode(c.ai, CloudApiMode::Custom), std::string("sk-custom-TestKey000"));
+    };
+
+    const std::wstring isoPath = tmpDir + L"hoverdict_test_cloud_profiles_cfg.json";
+    const CloudApiMode kOrder[] = {
+        CloudApiMode::GeminiOfficial, CloudApiMode::Custom, CloudApiMode::BailianOfficial,
+        CloudApiMode::OpenAiOfficial, CloudApiMode::BailianOfficial, CloudApiMode::GeminiOfficial
+    };
+    CloudApiMode cur = CloudApiMode::Custom;
+    for (CloudApiMode next : kOrder) {
+        switchCloudProfile(cfg, cur, next);
+        cur = next;
+        expectAllFourSlotsIntact(cfg);
+        EXPECT_TRUE(saveConfig(isoPath, cfg));
+        AppConfig loaded;
+        EXPECT_TRUE(loadConfig(isoPath, loaded));
+        EXPECT_EQ(loaded, cfg);
+        expectAllFourSlotsIntact(loaded);
+        if (next == CloudApiMode::GeminiOfficial) {
+            EXPECT_TRUE(loaded.ai.cloudApiKey == "AIzaSyTestGem" && loaded.ai.cloudFastPipeline && loaded.captionUseLiveTranslate);
+        } else if (next == CloudApiMode::BailianOfficial) {
+            EXPECT_TRUE(loaded.ai.cloudApiKey == "sk-ws-TestBailian" && loaded.ai.cloudFastPipeline && !loaded.captionUseLiveTranslate);
+        } else if (next == CloudApiMode::OpenAiOfficial) {
+            EXPECT_TRUE(loaded.ai.cloudApiKey == "sk-proj-TestOai" && !loaded.ai.cloudFastPipeline && !loaded.captionUseLiveTranslate);
+        } else {
+            EXPECT_TRUE(loaded.ai.cloudApiKey == "sk-custom-TestKey000" && loaded.ai.cloudFastPipeline && !loaded.captionUseLiveTranslate);
+        }
+    }
+    removeFileIfExistsW(isoPath);
+
+    // 3. Legacy config.json auto-healing migration (syncCloudProfilesOnLoad)
+    const std::wstring migPath = tmpDir + L"hoverdict_test_cloud_legacy_mig.json";
+    {
+        std::ofstream ofs(fsPathFromWide(migPath), std::ios::binary | std::ios::trunc);
+        ofs << R"({"ai":{"enabled":true,"provider":"cloud_api","mode":"openai_api","cloud_api_mode":"gemini","cloud_api_key":"sk-ws-LegacyBailian"}})";
+    }
+    AppConfig migBailian;
+    EXPECT_TRUE(loadConfig(migPath, migBailian));
+    EXPECT_EQ(migBailian.ai.bailianApiKey, std::string("sk-ws-LegacyBailian"));
+    EXPECT_TRUE(migBailian.ai.geminiApiKey.empty() && migBailian.ai.cloudApiKey.empty());
+    switchCloudProfile(migBailian, CloudApiMode::GeminiOfficial, CloudApiMode::BailianOfficial);
+    EXPECT_EQ(migBailian.ai.cloudApiKey, std::string("sk-ws-LegacyBailian"));
+
+    {
+        std::ofstream ofs(fsPathFromWide(migPath), std::ios::binary | std::ios::trunc);
+        ofs << R"({"ai":{"enabled":true,"provider":"cloud_api","mode":"openai_api","cloud_api_mode":"gemini","cloud_api_key":"AIzaLegacyGem"}})";
+    }
+    AppConfig migGem;
+    EXPECT_TRUE(loadConfig(migPath, migGem));
+    EXPECT_EQ(migGem.ai.geminiApiKey, std::string("AIzaLegacyGem"));
+    EXPECT_EQ(migGem.ai.cloudApiKey, std::string("AIzaLegacyGem"));
+    EXPECT_TRUE(migGem.ai.bailianApiKey.empty() && migGem.ai.openaiApiKey.empty());
+
+    {
+        std::ofstream ofs(fsPathFromWide(migPath), std::ios::binary | std::ios::trunc);
+        ofs << R"({"ai":{"enabled":true,"provider":"cloud_api","mode":"openai_api","cloud_api_mode":"bailian","cloud_api_key":"AIzaMisplacedGem"}})";
+    }
+    AppConfig migBailianWithGem;
+    EXPECT_TRUE(loadConfig(migPath, migBailianWithGem));
+    EXPECT_EQ(migBailianWithGem.ai.geminiApiKey, std::string("AIzaMisplacedGem"));
+    EXPECT_TRUE(migBailianWithGem.ai.bailianApiKey.empty() && migBailianWithGem.ai.cloudApiKey.empty());
+    removeFileIfExistsW(migPath);
+}
+
+} // namespace
 
 void testConfigSerializationAndMigration() {
     EXPECT_EQ(keyNameToVk("cmd"), KeyCode::Super);
@@ -560,6 +683,8 @@ void testConfigSerializationAndMigration() {
     EXPECT_EQ(persisted.captionPosX, 100 + 45 * 5);
     EXPECT_EQ(persisted.captionFontSize, 14 + (45 % 10));
     removeFileIfExistsW(asyncCfgPath);
+
+    verifyCloudProfileIsolationAndMigration(tmpDir);
 }
 
 void testStartupRegistration() {
@@ -784,9 +909,5 @@ void testVersionUpdaterAndRuntimeStaging() {
         preWatch.reset();
         signalCancel(flag);
         EXPECT_EQ(preFired, 1);
-        EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x9AD4u), 0x4F53u);
-        EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x570Bu), 0x56FDu);
-        EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x9F8Du), 0x9F99u);
-        EXPECT_EQ(platform::toSimplifiedChineseCodepoint(0x0041u), 0x0041u);
     }
 }

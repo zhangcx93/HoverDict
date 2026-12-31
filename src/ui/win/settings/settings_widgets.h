@@ -5,6 +5,7 @@
 #include "common/types.h"
 #include "dict/dict_downloader.h"
 #include "ui/win/d2d_widgets.h"
+#include "ui/win/settings/dropdown_overlay.h"
 
 #include <windows.h>
 
@@ -183,6 +184,7 @@ public:
         std::function<void(HWND)> onEnter;
         std::function<void()> onEscape;
         std::function<void()> onFocusChanged;
+        std::function<void()> onInteraction;
     };
 
     ~NativeEditHost() { resetResources(); }
@@ -205,8 +207,7 @@ public:
                float rightReserve = 10.0f,
                float scrollY = 0.0f,
                float clipTop = -1e9f,
-               float clipBot = 1e9f,
-               const RectF* occluder = nullptr) const;
+               float clipBot = 1e9f) const;
 
     bool focusAt(std::initializer_list<std::pair<RectF, HWND>> fields, float x, float yDoc) const;
     void destroyEdits();
@@ -239,53 +240,6 @@ private:
     int editHeightPx_ = 20;
     HBRUSH bgBrush_ = nullptr;
     HBRUSH disabledBgBrush_ = nullptr;
-};
-
-struct DropdownItem {
-    std::string id;
-    std::wstring title;
-    std::wstring subtitle;
-    bool selected = false;
-};
-
-// Reusable scrollable Direct2D dropdown overlay menu (used by SettingsWindow & DictCatalogDialog).
-class DropdownOverlay {
-public:
-    void open(int tag,
-              std::vector<DropdownItem> items,
-              const RectF& anchorWinRect,
-              float minLeft,
-              float maxRight,
-              float minTop,
-              float maxBottom,
-              float itemH,
-              bool twoLine,
-              float maxH = 280.0f,
-              float minW = 220.0f);
-    bool close();
-
-    bool isOpen() const { return open_; }
-    int tag() const { return tag_; }
-    const RectF& rect() const { return rect_; }
-    int hoverIdx() const { return hoverIdx_; }
-    const std::vector<DropdownItem>& items() const { return items_; }
-
-    bool clearHover();
-    bool handleMouseMove(float x, float y);
-    int hitTest(float x, float y) const;
-    bool handleWheel(int delta);
-    void render(const ui::UiPainter& p) const;
-
-private:
-    bool open_ = false;
-    int tag_ = 0;
-    bool twoLine_ = false;
-    float itemH_ = 32.0f;
-    std::vector<DropdownItem> items_;
-    RectF rect_{};
-    int hoverIdx_ = -1;
-    float scrollY_ = 0.0f;
-    float maxScrollY_ = 0.0f;
 };
 
 // Shared notice color mapping (0/1=accent, 2=success, 3=warning) and download progress helper.

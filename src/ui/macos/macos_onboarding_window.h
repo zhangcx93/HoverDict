@@ -29,6 +29,7 @@ public:
               std::function<void()> onPermissionsGranted = nullptr,
               ProgressCallback onSaveProgress = nullptr);
     void close();
+    void syncRuntimeState(const AppConfig& liveCfg);
     void setClosedCallback(std::function<void()> cb);
     bool isOpen() const;
     bool isVisible() const;

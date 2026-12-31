@@ -204,4 +204,201 @@ std::wstring localizedDictLanguageName(UiLang lang, const std::string& isoCode) 
     return utf8ToWide(c);
 }
 
+namespace {
+
+// Order matches UiLang enum: En, ZhHans, ZhHant, Tr, Ja, Ko, Es, Fr, De, Ru, Ar, Pt, It
+struct DemoLangRow {
+    const char* code;
+    const char* names[kUiLangCount];
+};
+
+constexpr DemoLangRow kDemoLangRows[] = {
+    { "en-us", { "English (US)", "美式英语", "美式英語", "İngilizce (ABD)", "英語 (米)", "영어 (미국)", "Inglés (EE. UU.)", "Anglais (É.-U.)", "Englisch (US)", "Английский (США)", "الإنجليزية (أمريكي)", "Inglês (EUA)", "Inglese (USA)" } },
+    { "en-gb", { "English (UK)", "英式英语", "英式英語", "İngilizce (BK)", "英語 (英)", "영어 (영국)", "Inglés (R. U.)", "Anglais (R.-U.)", "Englisch (UK)", "Английский (Брит.)", "الإنجليزية (بريطاني)", "Inglês (R. U.)", "Inglese (UK)" } },
+    { "zh-cn", { "Chinese", "简体中文", "簡體中文", "Çince", "中国語 (簡)", "중국어 (간체)", "Chino", "Chinois", "Chinesisch", "Китайский", "الصينية", "Chinês", "Cinese" } },
+    { "zh-tw", { "Trad. Chinese", "繁体中文", "繁體中文", "Çince (Gel.)", "中国語 (繁)", "중국어 (번체)", "Chino (trad.)", "Chinois (trad.)", "Chinesisch (Trad.)", "Китайский (трад.)", "الصينية (تقليدية)", "Chinês (trad.)", "Cinese (trad.)" } },
+    { "ja",    { "Japanese", "日语", "日語", "Japonca", "日本語", "일본어", "Japonés", "Japonais", "Japanisch", "Японский", "اليابانية", "Japonês", "Giapponese" } },
+    { "ko",    { "Korean", "韩语", "韓語", "Korece", "韓国語", "한국어", "Coreano", "Coréen", "Koreanisch", "Корейский", "الكورية", "Coreano", "Coreano" } },
+    { "es",    { "Spanish", "西班牙语", "西班牙語", "İspanyolca", "スペイン語", "스페인어", "Español", "Espagnol", "Spanisch", "Испанский", "الإسبانية", "Espanhol", "Spagnolo" } },
+    { "fr",    { "French", "法语", "法語", "Fransızca", "フランス語", "프랑스어", "Francés", "Français", "Französisch", "Французский", "الفرنسية", "Francês", "Francese" } },
+    { "de",    { "German", "德语", "德語", "Almanca", "ドイツ語", "독일어", "Alemán", "Allemand", "Deutsch", "Немецкий", "الألمانية", "Alemão", "Tedesco" } },
+    { "ru",    { "Russian", "俄语", "俄語", "Rusça", "ロシア語", "러시아어", "Ruso", "Russe", "Russisch", "Русский", "الروسية", "Russo", "Russo" } },
+    { "tr",    { "Turkish", "土耳其语", "土耳其語", "Türkçe", "トルコ語", "터키어", "Turco", "Turc", "Türkisch", "Турецкий", "التركية", "Turco", "Turco" } },
+    { "ar",    { "Arabic", "阿拉伯语", "阿拉伯語", "Arapça", "アラビア語", "아랍어", "Árabe", "Arabe", "Arabisch", "Арабский", "العربية", "Árabe", "Arabo" } },
+    { "pt",    { "Portuguese", "葡萄牙语", "葡萄牙語", "Portekizce", "ポルトガル語", "포르투갈어", "Portugués", "Portugais", "Portugiesisch", "Португальский", "البرتغالية", "Português", "Portoghese" } },
+    { "it",    { "Italian", "意大利语", "義大利語", "İtalyanca", "イタリア語", "이탈리아어", "Italiano", "Italien", "Italienisch", "Итальянский", "الإيطالية", "Italiano", "Italiano" } },
+};
+
+const char* pickAll13(UiLang lang, const char* const (&vals)[kUiLangCount]) {
+    const size_t idx = static_cast<size_t>(lang);
+    return (idx < kUiLangCount && vals[idx] && vals[idx][0] != '\0') ? vals[idx] : vals[0];
+}
+
+std::string normalizeBcp47ToDemoCode(const std::string& raw) {
+    std::string lo = toLowerAscii(trimAscii(raw));
+    for (char& ch : lo) if (ch == '_') ch = '-';
+    if (lo == "en-us" || lo == "en") return "en-us";
+    if (lo == "en-gb" || lo == "en-uk") return "en-gb";
+    if (lo == "zh-tw" || lo == "zh-hk" || lo == "zh-mo" || lo == "zh-hant") return "zh-tw";
+    if (lo.rfind("zh", 0) == 0) return "zh-cn";
+    const size_t dash = lo.find('-');
+    const std::string prefix = (dash == std::string::npos) ? lo : lo.substr(0, dash);
+    for (const auto& r : kDemoLangRows) {
+        if (lo == r.code || prefix == r.code) return r.code;
+    }
+    return {};
+}
+
+std::string localizeVoiceTrait(UiLang lang, const std::string& raw) {
+    if (raw.empty()) return {};
+    const bool zhS = (lang == UiLang::ZhHans);
+    const bool zhT = (lang == UiLang::ZhHant);
+    const bool zh = zhS || zhT;
+    if (!zh && lang != UiLang::Ja && lang != UiLang::Ko && lang != UiLang::Tr) return raw;
+
+    struct TraitMap { const char* en; const char* zhS; const char* zhT; const char* ja; const char* ko; const char* tr; };
+    static constexpr TraitMap kTraits[] = {
+        { "Firm", "沉稳", "沉穩", "落ち着いた", "단호함", "Kararlı" },
+        { "Bright", "清亮", "清亮", "明るい", "밝음", "Parlak" },
+        { "Upbeat", "轻快", "輕快", "軽快", "경쾌함", "Neşeli" },
+        { "Informative", "清晰干练", "清晰幹練", "明瞭", "명확함", "Bilgilendirici" },
+        { "Excitable", "活力充沛", "活力充沛", "活発", "활기참", "Heyecanlı" },
+        { "Youthful", "青春", "青春", "若々しい", "젊은 톤", "Genç" },
+        { "Breezy", "轻松自然", "輕鬆自然", "爽やか", "산뜻함", "Ferah" },
+        { "Easy-going", "随和自然", "隨和自然", "気さく", "편안함", "Rahat" },
+        { "Breathy", "柔和气声", "柔和氣聲", "柔らか", "부드러움", "Yumuşak" },
+        { "Clear", "清澈", "清澈", "クリア", "또렷함", "Net" },
+        { "Smooth", "顺滑圆润", "順滑圓潤", "滑らか", "매끄러움", "Akıcı" },
+        { "Gravelly", "低沉磁性", "低沉磁性", "低音", "중저음", "Tok" },
+        { "Soft", "轻柔", "輕柔", "ソフト", "부드러움", "Yumuşak" },
+        { "Even", "平稳均衡", "平穩均衡", "安定", "안정적", "Dengeli" },
+        { "Mature", "成熟稳重", "成熟穩重", "大人びた", "성숙함", "Olgun" },
+        { "Forward", "明朗大方", "明朗大方", "はっきり", "선명함", "Doğrudan" },
+        { "Friendly", "亲切友好", "親切友好", "親しみやすい", "친근함", "Samimi" },
+        { "Casual", "日常自然", "日常自然", "カジュアル", "자연스러움", "Günlük" },
+        { "Gentle", "温柔", "溫柔", "穏やか", "온화함", "Nazik" },
+        { "Lively", "生动活泼", "生動活潑", "生き生き", "생동감", "Canlı" },
+        { "Knowledgeable", "知性专业", "知性專業", "知的", "지적임", "Bilgili" },
+        { "Warm", "温暖", "溫暖", "温かみ", "따뜻함", "Sıcak" },
+        { "Warm & friendly", "温暖亲切", "溫暖親切", "温かく親しみやすい", "따뜻하고 친근함", "Sıcak ve samimi" },
+        { "Natural & clear (HD)", "自然清澈 (高清)", "自然清澈 (高畫質)", "自然でクリア (HD)", "자연스럽고 선명함 (HD)", "Doğal ve net (HD)" },
+        { "Warm & clear (HD)", "温暖清晰 (高清)", "溫暖清晰 (高畫質)", "温かくクリア (HD)", "따뜻하고 선명함 (HD)", "Sıcak ve net (HD)" },
+        { "Balanced & clear", "均衡清晰", "均衡清晰", "バランス良好", "균형 잡히고 선명함", "Dengeli ve net" },
+        { "Crisp & conversational", "清脆对话感", "清脆對話感", "会話的", "자연스러운 대화체", "Canlı ve doğal" },
+        { "Expressive & lyrical", "富有表现力", "富有表現力", "表現豊か", "표현력 풍부함", "Etkileyici" },
+        { "Smooth & resonant", "圆润浑厚", "圓潤渾厚", "響きのある", "부드럽고 울림 있음", "Akıcı ve güçlü" },
+        { "Expressive & British", "英伦表现力", "英倫表現力", "イギリス風", "영국식 억양", "İngiliz aksanlı" },
+        { "Bright & energetic", "明亮活力", "明亮活力", "明るく元気", "밝고 활기참", "Parlak ve enerjik" },
+        { "Deep & authoritative", "低沉稳重", "低沉穩重", "深く落ち着いた", "깊고 중후함", "Derin ve güçlü" },
+        { "Calm & thoughtful", "沉静温和", "沉靜溫和", "落ち着いて穏やか", "차분하고 사려 깊음", "Sakin ve dengeli" },
+        { "Soft & gentle", "轻柔舒缓", "輕柔舒緩", "柔らかく優しい", "부드럽고 온화함", "Yumuşak ve nazik" },
+        { "Versatile & rhythmic", "自然流畅", "自然流暢", "万能で自然", "유연하고 리듬감 있음", "Çok yönlü ve akıcı" },
+        { "Flagship · Multilingual & Dialects", "旗舰 · 多语种与方言", "旗艦 · 多語種與方言", "フラッグシップ・多言語", "플래그십 · 다국어", "Amiral · Çok dilli" },
+        { "Warm · Multilingual & Dialects", "温暖 · 多语种与方言", "溫暖 · 多語種與方言", "温かみ・多言語", "따뜻함 · 다국어", "Sıcak · Çok dilli" },
+        { "Expressive · Multilingual & Dialects", "表现力 · 多语种与方言", "表現力 · 多語種與方言", "表現豊か・多言語", "표현력 · 다국어", "Etkileyici · Çok dilli" },
+        { "Warm flagship", "温暖旗舰", "溫暖旗艦", "温かみフラッグシップ", "따뜻한 대표 음색", "Sıcak amiral" },
+        { "Clear & natural", "清晰自然", "清晰自然", "自然でクリア", "선명하고 자연스러움", "Net ve doğal" },
+        { "Calm narrator", "沉稳旁白", "沉穩旁白", "落ち着いた語り", "차분한 내레이션", "Sakin anlatıcı" },
+        { "Soft & smooth", "柔和顺滑", "柔和順滑", "滑らかで柔らか", "부드럽고 매끄러움", "Yumuşak ve akıcı" },
+        { "Crisp", "清脆", "清脆", "歯切れよい", "또렷함", "Canlı" },
+        { "Balanced", "均衡", "均衡", "バランス良好", "균형 잡힘", "Dengeli" },
+        { "Expressive", "富有表现力", "富有表現力", "表現豊か", "표현력 풍부함", "Etkileyici" },
+        { "Conversational", "日常对话", "日常對話", "会話的", "대화체", "Sohbet tarzı" },
+        { "Calm", "沉稳", "沉穩", "落ち着いた", "차분함", "Sakin" },
+        { "Warm & steady", "温暖稳重", "溫暖穩重", "温かく安定", "따뜻하고 안정적", "Sıcak ve dengeli" },
+        { "Resonant", "浑厚", "渾厚", "響きのある", "울림 있음", "Güçlü" },
+        { "Energetic", "活力", "活力", "エネルギッシュ", "활기참", "Enerjik" },
+        { "Natural", "自然", "自然", "自然", "자연스러움", "Doğal" },
+        { "Deep", "低沉", "低沉", "低音", "저음", "Derin" },
+        { "British flagship", "英式旗舰", "英式旗艦", "イギリス英語フラッグシップ", "영국식 대표 음색", "İngiliz amiral" },
+        { "British clear", "清晰", "清晰", "クリア", "선명함", "Net" },
+        { "British warm", "温暖", "溫暖", "温かみ", "따뜻함", "Sıcak" },
+        { "British bright", "清亮", "清亮", "明るい", "밝음", "Parlak" },
+        { "British narrator", "旁白", "旁白", "語り", "내레이션", "Anlatıcı" },
+        { "British crisp", "清脆", "清脆", "歯切れよい", "또렷함", "Canlı" },
+        { "British expressive", "表现力", "表現力", "表現豊か", "표현력", "Etkileyici" },
+        { "British deep", "低沉", "低沉", "低音", "저음", "Derin" },
+        { "19 Languages · Default", "19 语种 · 默认", "19 語種 · 預設", "19言語・既定", "19개 언어 · 기본", "19 Dil · Varsayılan" },
+        { "19 Languages", "19 语种", "19 語種", "19言語", "19개 언어", "19 Dil" },
+        { "Ultra-light CPU English", "超轻纯 CPU 英语", "超輕純 CPU 英語", "超軽量 CPU 英語", "초경량 CPU 영어", "Ultra hafif CPU İngilizce" },
+        { "Premium", "高音质", "高音質", "プレミアム", "프리미엄", "Premium" },
+        { "Enhanced", "增强音质", "增強音質", "高品質", "향상됨", "Gelişmiş" },
+        { "Automatically matches utterance language", "自动按朗读语种匹配系统音色", "自動依朗讀語種匹配系統音色", "発話言語に合わせて自動選択", "언어에 맞춰 자동 선택", "Dile göre otomatik eşleştirir" },
+        { "Follows English Accent setting", "跟随美/英式口音设置自动切换", "跟隨美/英式口音設定自動切換", "英語アクセント設定に連動", "영어 억양 설정에 따라 자동 선택", "İngilizce aksan ayarını izler" },
+        { "Abby/Emily for EN · Longan Lingxin for ZH/JA/KO+", "英语用 Abby/Emily · 中日韩等多语用龙安灵心", "英語用 Abby/Emily · 中日韓等多語用龍安靈心", "英語は Abby/Emily・多言語は龍安霊心", "영어 Abby/Emily · 다국어 룽안링신", "İngilizce Abby/Emily · Çok dilli Longan Lingxin" },
+        { "Uses the GGUF model's built-in voice", "使用当前 GGUF 模型内置默认音色", "使用目前 GGUF 模型內建預設音色", "GGUF モデルの既定音声を使用", "GGUF 모델 기본 음성 사용", "GGUF modelinin varsayılan sesini kullanır" },
+    };
+    for (const auto& t : kTraits) {
+        if (raw == t.en) {
+            if (zhS) return t.zhS;
+            if (zhT) return t.zhT;
+            if (lang == UiLang::Ja) return t.ja;
+            if (lang == UiLang::Ko) return t.ko;
+            if (lang == UiLang::Tr) return t.tr;
+        }
+    }
+    return raw;
+}
+
+} // namespace
+
+std::wstring localizedDemoLanguageName(UiLang lang, const std::string& demoLangCode) {
+    const std::string key = normalizeBcp47ToDemoCode(demoLangCode);
+    for (const auto& r : kDemoLangRows) {
+        if (key == r.code) return utf8ToWide(pickAll13(lang, r.names));
+    }
+    std::string prefix = toLowerAscii(trimAscii(demoLangCode));
+    const size_t dash = prefix.find_first_of("-_");
+    if (dash != std::string::npos) prefix = prefix.substr(0, dash);
+    return localizedDictLanguageName(lang, prefix);
+}
+
+std::wstring localizedTtsVoiceSubtitle(UiLang lang,
+                                       const std::string& gender,
+                                       const std::string& styleTag,
+                                       const std::string& languageTag,
+                                       bool isAuto) {
+    static constexpr const char* kFemale[kUiLangCount] = {
+        "Female", "女声", "女聲", "Kadın", "女性", "여성", "Femenina", "Féminine", "Weiblich", "Женский", "أنثى", "Feminina", "Femminile"
+    };
+    static constexpr const char* kMale[kUiLangCount] = {
+        "Male", "男声", "男聲", "Erkek", "男性", "남성", "Masculina", "Masculine", "Männlich", "Мужской", "ذكر", "Masculina", "Maschile"
+    };
+    static constexpr const char* kNeutral[kUiLangCount] = {
+        "Neutral", "中性", "中性", "Nötr", "ニュートラル", "중성", "Neutra", "Neutre", "Neutral", "Нейтральный", "محايد", "Neutra", "Neutra"
+    };
+    static constexpr const char* kMultilingual[kUiLangCount] = {
+        "Multilingual", "多语种", "多語種", "Çok dilli", "多言語", "다국어", "Multilingüe", "Multilingue", "Mehrsprachig", "Мультиязычный", "متعدد اللغات", "Multilíngue", "Multilingua"
+    };
+
+    std::wstring out;
+    auto appendW = [&](const std::wstring& s) {
+        if (s.empty()) return;
+        if (!out.empty()) out += L" \x00B7 ";
+        out += s;
+    };
+
+    const std::string gLow = toLowerAscii(trimAscii(gender));
+    if (gLow == "female")       appendW(utf8ToWide(pickAll13(lang, kFemale)));
+    else if (gLow == "male")    appendW(utf8ToWide(pickAll13(lang, kMale)));
+    else if (gLow == "neutral") appendW(utf8ToWide(pickAll13(lang, kNeutral)));
+
+    const bool redundantLangStyle = !languageTag.empty() &&
+        (styleTag == "American English" || styleTag == "Native American English" ||
+         styleTag == "British English" || styleTag == "Native British English");
+    if (!styleTag.empty() && !redundantLangStyle) {
+        appendW(utf8ToWide(localizeVoiceTrait(lang, styleTag)));
+    }
+
+    if (!languageTag.empty()) {
+        appendW(localizedDemoLanguageName(lang, languageTag));
+    } else if (!isAuto &&
+               styleTag.find("Multilingual") == std::string::npos &&
+               styleTag.find("Languages") == std::string::npos &&
+               styleTag.find("English") == std::string::npos) {
+        appendW(utf8ToWide(pickAll13(lang, kMultilingual)));
+    }
+    return out;
+}
+
 } // namespace hoverdict

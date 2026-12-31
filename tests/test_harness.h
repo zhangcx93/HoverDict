@@ -146,7 +146,9 @@ void testTouchpadGestureRecognizer();
 void testSpeakerControllerBehavior();
 void testAudioMixerAndResamplerInvariants();
 void testTtsConfigRoutingAndPayloads();
+void testTtsVoiceCatalogAndDemos();
 void testCloudAndLocalTtsStreamingContracts();
+void testCloudTtsTransientRetryAndCancel();
 
 // UI Core & App Lookup Orchestrator (test_ui_core.cpp, test_lookup_orchestrator.cpp)
 void testPopupPlacementAndTransitions();
@@ -179,6 +181,7 @@ void testLocalEndpointProbeAndIdlePredicates();
 
 // Live Caption Protocol, Reconciler, Format/VAD, Context, UI & Realtime WS (test_caption_*.cpp)
 void testRealtimeWireProtocolsAndUpsampler();
+void testRealtimeInterimStabilizerInvariants();
 void testCaptionDeltaParsersAndLanguageRouting();
 void testCaptionStage2AdapterAndPostParseParity();
 void testCaptionReconcilerTurnLifecycleInvariants();
@@ -205,3 +208,5 @@ void testCaptionTranslationPoolConcurrencyAndInvariants();
 void testCaptionWorkerLifecycleAndZeroIdleThreads();
 void testLocalSpeechStreamAndFallbackPipeline();
 void testEventDrivenPrimitivesAndScaleDown();
+void testCaptionDecoupledProtocolAndStabilizer();
+void testCaptionDecoupledStreamIndependenceAndReconciler();

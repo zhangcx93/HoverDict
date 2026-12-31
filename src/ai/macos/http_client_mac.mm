@@ -127,7 +127,7 @@ NSMutableURLRequest* buildRequest(const std::string& method,
 
     NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:u];
     req.HTTPMethod = [NSString stringWithUTF8String:method.c_str()];
-    req.timeoutInterval = std::max(0.5, static_cast<double>(timeoutMs) / 1000.0);
+    req.timeoutInterval = std::max(0.015, static_cast<double>(timeoutMs) / 1000.0);
     req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
 
     [req setValue:(streamMode ? @"text/event-stream, application/json" : @"application/json")
@@ -550,7 +550,8 @@ HttpResponse executeRequest(const std::string& method,
         bool isLocal = false;
         int resolvedPort = 0;
         std::string url = normalizeMacRequestUrl(rawUrl, isLocal, &resolvedPort);
-        const int effTimeout = std::max(streamMode ? 1000 : 300, timeoutMs);
+        const int defaultTimeout = streamMode ? 15000 : 5000;
+        const int effTimeout = (timeoutMs > 0) ? std::max(15, timeoutMs) : defaultTimeout;
         NSMutableURLRequest* req = buildRequest(method, url, bearerToken, effTimeout, extraHeadersUtf8, jsonBody, streamMode);
         if (!req) {
             resp.error = "Invalid URL: " + rawUrl;

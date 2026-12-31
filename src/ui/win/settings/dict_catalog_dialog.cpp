@@ -168,9 +168,18 @@ void DictCatalogDialog::rebuildFilteredList() {
 void DictCatalogDialog::onCreateControls() {
     std::wstring cue = trW(uiLang_, StrId::DlgDictSearchCue);
     edSearch_ = makeEdit(4601, 0, cue.c_str());
+    dropdown_.attach(hwnd_, hInst_, {
+        [this](int, const settings_ui::DropdownHit& hit) {
+            if (hit.kind == settings_ui::DropdownHit::Kind::SelectItem && hit.index >= 0) {
+                pickDropItem(hit.index);
+            }
+        }
+    });
+    dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
 }
 
 void DictCatalogDialog::onDestroyControls() {
+    dropdown_.destroy();
     if (downloader_ && dictObsToken_ != 0) {
         downloader_->removeProgressObserver(dictObsToken_);
         dictObsToken_ = 0;
@@ -258,8 +267,7 @@ void DictCatalogDialog::onComputeLayout() {
 
 void DictCatalogDialog::onPositionEdits() {
     ensureEditFont();
-    bool occluded = dropdown_.isOpen() && ui::rectsOverlap(rEdSearch_, dropdown_.rect());
-    placeEdit(edSearch_, rEdSearch_, !occluded, true);
+    placeEdit(edSearch_, rEdSearch_, true, true);
 }
 
 void DictCatalogDialog::onRender(const ui::UiPainter& p) {
@@ -382,7 +390,7 @@ void DictCatalogDialog::onRender(const ui::UiPainter& p) {
             p.drawPrimaryBtn(t.rect, trW(uiLang_, StrId::Done), isTargetHovered(DACT_DONE));
         }
     }
-    dropdown_.render(p);
+    dropdown_.renderShadowOnParent(p);
 }
 
 void DictCatalogDialog::openDrop(DropKind kind, const RectF& anchor) {
@@ -395,15 +403,14 @@ void DictCatalogDialog::openDrop(DropKind kind, const RectF& anchor) {
     for (const auto& code : collectDictCatalogLanguages(fullCatalog_, kind == DropKind::Source)) {
         items.push_back({ code, localizedDictLanguageName(uiLang_, code), L"", code == curVal });
     }
+    dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
     dropdown_.open(tag, std::move(items), anchor, 14.0f, clientW_ - 14.0f, 0.0f, clientH_ - 12.0f,
                    kDropItemH, false, 290.0f, 220.0f);
-    onPositionEdits();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void DictCatalogDialog::closeDrop() {
     if (!dropdown_.close()) return;
-    onPositionEdits();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -490,7 +497,7 @@ void DictCatalogDialog::onEditChanged(HWND editHwnd) {
 
 void DictCatalogDialog::onMouseWheel(int delta) {
     if (dropdown_.isOpen()) {
-        if (dropdown_.handleWheel(delta)) InvalidateRect(hwnd_, nullptr, FALSE);
+        dropdown_.handleWheel(delta);
         return;
     }
     if (applyScrollWheel(scrollY_, maxScrollY_, delta)) {
@@ -499,17 +506,13 @@ void DictCatalogDialog::onMouseWheel(int delta) {
     }
 }
 
-bool DictCatalogDialog::onOverlayMouseMove(float x, float y) {
-    if (!dropdown_.isOpen()) return false;
-    if (dropdown_.handleMouseMove(x, y)) InvalidateRect(hwnd_, nullptr, FALSE);
-    return true;
+bool DictCatalogDialog::onOverlayMouseMove(float, float) {
+    return dropdown_.isOpen();
 }
 
-bool DictCatalogDialog::onOverlayClick(float x, float y) {
+bool DictCatalogDialog::onOverlayClick(float, float) {
     if (!dropdown_.isOpen()) return false;
-    int idx = dropdown_.hitTest(x, y);
-    if (idx >= 0) pickDropItem(idx);
-    else closeDrop();
+    closeDrop();
     return true;
 }
 

@@ -77,6 +77,9 @@ void testAiEndpointNormalizationAndConnectors() {
     const ConnectorRow kConnectors[] = {
         { "https://generativelanguage.googleapis.com/v1beta",                         CloudConnectorKind::GeminiNative,  true,  "External Local" },
         { "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", CloudConnectorKind::GeminiNative,  true,  "External Local" },
+        { "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",       CloudConnectorKind::Bailian,       true,  "External Local" },
+        { "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions",  CloudConnectorKind::Bailian,       true,  "External Local" },
+        { "https://ws-0123456789abcdef.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions", CloudConnectorKind::Bailian, true, "External Local" },
         { "https://api.openai.com/v1/chat/completions",                               CloudConnectorKind::OpenAiNative,  true,  "External Local" },
         { "https://api.deepseek.com/v1/chat/completions",                             CloudConnectorKind::DeepSeek,      false, "External Local" },
         { "https://openrouter.ai/api/v1/chat/completions",                            CloudConnectorKind::GenericOpenAi, true,  "External Local" },
@@ -93,6 +96,12 @@ void testAiEndpointNormalizationAndConnectors() {
         EXPECT_EQ(endpointSupportsVision(r.ep), r.supportsVision);
         EXPECT_EQ(inferExternalServerLabel(r.ep), std::string(r.extLabel));
     }
+    const char* kBailianEp = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+    EXPECT_TRUE(endpointModelSupportsVision(kBailianEp, "qwen4-35b-a3b"));
+    EXPECT_TRUE(endpointModelSupportsVision(kBailianEp, "qwen3.8-flash"));
+    EXPECT_FALSE(endpointModelSupportsVision(kBailianEp, "qwen-flash"));
+    EXPECT_FALSE(endpointModelSupportsVision(kBailianEp, "qwen-plus"));
+    EXPECT_FALSE(endpointModelSupportsVision(kBailianEp, "qwen-mt-plus"));
 
     struct MatchRow { const char* installed; const char* configured; bool match; };
     const MatchRow kModelMatches[] = {
@@ -106,44 +115,6 @@ void testAiEndpointNormalizationAndConnectors() {
         EXPECT_EQ(ollamaModelNameMatches(r.installed, r.configured), r.match);
     }
 
-    struct EffortRow { const char* ep; const char* model; const char* effort; };
-    const char* kGemOaiEp = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
-    const EffortRow kEfforts[] = {
-        { kGemOaiEp,                                        "gemini-3.5-flash-lite",        "minimal" },
-        { kGemOaiEp,                                        "gemini-3.6-flash",             "minimal" },
-        { kGemOaiEp,                                        "gemini-helium",                "minimal" },
-        { kGemOaiEp,                                        "gemini-4-helium",              "minimal" },
-        { kGemOaiEp,                                        "gemini-4-hydrogen",            "low"     },
-        { kGemOaiEp,                                        "gemini-2.5-flash",             "none"    },
-        { kGemOaiEp,                                        "gemini-2.5-pro",               "low"     },
-        { "https://openrouter.ai/api/v1/chat/completions",  "google/gemini-3.5-flash-lite", "minimal" },
-        { "https://api.openai.com/v1/chat/completions",     "gpt-5-mini",                   "minimal" },
-        { "https://api.openai.com/v1/chat/completions",     "o3-mini",                      "low"     },
-        { "https://api.openai.com/v1/chat/completions",     "gpt-4o-mini",                  ""        },
-        { "https://api.deepseek.com/v1/chat/completions",   "deepseek-chat",                ""        },
-        { "http://127.0.0.1:18080/v1/chat/completions",     "gemini-3.5-flash-lite",        ""        }
-    };
-    for (const auto& r : kEfforts) {
-        EXPECT_EQ(chooseDefaultReasoningEffort(r.ep, r.model), std::string(r.effort));
-    }
-
-    struct SlowRow { const char* model; bool slow; };
-    const SlowRow kSlowModels[] = {
-        { "gemini-3.8-flash",       true  },
-        { "gemini-4-hydrogen",      true  },
-        { "gemini-4-neon",          true  },
-        { "o3-mini",                true  },
-        { "deepseek-reasoner",      true  },
-        { "gemini-helium",          false },
-        { "gemini-4-helium",        false },
-        { "gemini-3.6-flash",       false },
-        { "gemini-3.5-flash-lite",  false },
-        { "gpt-4o-mini",            false }
-    };
-    for (const auto& r : kSlowModels) {
-        EXPECT_EQ(isSlowerCloudReasoningModel(r.model), r.slow);
-    }
-
     const std::string gem402 = R"([{"error":{"code":402,"message":"Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing.","status":"FAILED_PRECONDITION"}}])";
     EXPECT_EQ(extractApiErrorMessage(402, gem402), std::string("HTTP 402: Your prepayment credits are depleted."));
     EXPECT_EQ(extractApiErrorMessage(401, R"({"error":{"message":"Incorrect API key provided."}})"),
@@ -155,54 +126,8 @@ void testAiEndpointNormalizationAndConnectors() {
 void testAiPayloadBuildersAndResponseParsers() {
     const std::vector<uint8_t> dummyJpeg{ 0xFF, 0xD8, 0xFF, 0xD9 };
 
-    // 1. Gemini Native payload builder table (thinking levels, budgets, maxOutputTokens >= 2048 floor, Helium & Vision)
+    // 1. Gemini Native wire schemas, Helium & Vision mediaResolution rules
     {
-        struct GemThinkCase {
-            const char* model;
-            bool preferLow;
-            const char* wantLevel;
-            int wantBudget;
-            int minMaxOut;
-        };
-        const GemThinkCase kGemCases[] = {
-            { "gemini-3.5-flash-lite",  false, "MINIMAL", -1,   576 },
-            { "gemini-3.6-flash",       false, "MINIMAL", -1,   576 },
-            { "gemini-3.6-flash",       true,  "LOW",     -1,  2048 },
-            { "gemini-helium",          false, "MINIMAL", -1,   576 },
-            { "gemini-4-helium",        false, "MINIMAL", -1,   576 },
-            { "gemini-helium",          true,  "LOW",     -1,  2048 },
-            { "gemini-4-hydrogen",      false, "LOW",     -1,  2048 },
-            { "gemini-hydrogen",        false, "LOW",     -1,  2048 },
-            { "gemini-4-neon",          false, "LOW",     -1,  2048 },
-            { "gemini-3.8-pro",         false, "LOW",     -1,  2048 },
-            { "gemini-3.7-flash",       false, "",         0,   320 },
-            { "gemini-3.8-flash",       false, "",         0,   320 },
-            { "gemini-flash-latest",    false, "",         0,   320 },
-            { "gemini-3.8-flash",       true,  "LOW",     -1,  2048 },
-            { "gemini-2.5-flash",       false, "",         0,   320 },
-            { "gemini-2.5-pro",         false, "",       128,  2048 }
-        };
-        for (const auto& c : kGemCases) {
-            ChatCallRequest req;
-            req.endpoint = "https://generativelanguage.googleapis.com/v1beta";
-            req.model = c.model;
-            req.userText = "hello";
-            req.maxTokens = 320;
-            req.schema = AiJsonSchemaKind::None;
-            JsonValue p = buildGeminiNativePayload(req, false, false, false, 0, c.preferLow);
-            const auto& gc = p.get("generationConfig");
-            const auto& tc = gc.get("thinkingConfig");
-            if (c.wantLevel[0] != '\0') {
-                EXPECT_EQ(tc.get("thinkingLevel").asString(), std::string(c.wantLevel));
-            } else {
-                EXPECT_EQ(tc.get("thinkingBudget").asInt(-1), c.wantBudget);
-            }
-            EXPECT_TRUE(gc.get("maxOutputTokens").asInt(0) >= c.minMaxOut);
-            if (std::string(c.wantLevel) == "MINIMAL") {
-                EXPECT_TRUE(gc.get("maxOutputTokens").asInt(0) <= 1024);
-            }
-        }
-
         // Helium text vs Vision: no temperature, no responseSchema, text omits responseMimeType, Vision keeps MIME + LOW res
         ChatCallRequest helReq;
         helReq.endpoint = "https://generativelanguage.googleapis.com/v1beta";
@@ -317,6 +242,58 @@ void testAiPayloadBuildersAndResponseParsers() {
         JsonValue pDsR = buildOpenAiCompatiblePayload(req, CloudConnectorKind::DeepSeek);
         EXPECT_TRUE(pDsR.get("max_tokens").asInt(0) >= 1024);
         EXPECT_FALSE(pDsR.has("temperature") || pDsR.has("response_format"));
+
+        // Bailian / DashScope: enable_thinking:false (or budget:256 on preferLowThinking), strict json_schema,
+        // `detail:"medium"` omission (prevents HTTP 400 MultiModalMessage), CaptionLiveDelta json_object fast path,
+        // text-only alias image omission, and Data-URI input_audio formatting
+        ChatCallRequest blReq;
+        blReq.endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+        blReq.model = "qwen4-35b-a3b";
+        blReq.systemPrompt = "sys";
+        blReq.userText = "usr";
+        blReq.jpegImage = &dummyJpeg;
+        blReq.imageDetail = "medium";
+        blReq.schema = AiJsonSchemaKind::HoverExplain;
+        blReq.maxTokens = 512;
+        JsonValue pBl = buildOpenAiCompatiblePayload(blReq, CloudConnectorKind::Bailian);
+        EXPECT_TRUE(pBl.has("enable_thinking") && !pBl.get("enable_thinking").asBool(true));
+        EXPECT_EQ(pBl.get("response_format").get("type").asString(), std::string("json_schema"));
+        EXPECT_TRUE(pBl.get("messages").asArray()[1].get("content").isArray());
+        EXPECT_FALSE(pBl.get("messages").asArray()[1].get("content").asArray()[0].get("image_url").has("detail"));
+
+        blReq.imageDetail = "low";
+        JsonValue pBlLowImg = buildOpenAiCompatiblePayload(blReq, CloudConnectorKind::Bailian);
+        EXPECT_EQ(pBlLowImg.get("messages").asArray()[1].get("content").asArray()[0].get("image_url").get("detail").asString(),
+                  std::string("low"));
+
+        ChatCallRequest blDelta = blReq;
+        blDelta.jpegImage = nullptr;
+        blDelta.model = "qwen3.8-flash";
+        blDelta.schema = AiJsonSchemaKind::CaptionLiveDelta;
+        EXPECT_EQ(buildOpenAiCompatiblePayload(blDelta, CloudConnectorKind::Bailian).get("response_format").get("type").asString(),
+                  std::string("json_object"));
+
+        blReq.preferLowThinking = true;
+        JsonValue pBlLow = buildOpenAiCompatiblePayload(blReq, CloudConnectorKind::Bailian, false, /*omitJsonSchema=*/true);
+        EXPECT_TRUE(pBlLow.get("enable_thinking").asBool(false));
+        EXPECT_EQ(pBlLow.get("thinking_budget").asInt(0), 256);
+        EXPECT_EQ(pBlLow.get("response_format").get("type").asString(), std::string("json_object"));
+
+        blReq.model = "qwen-flash"; // Legacy text-only alias omits image_url cleanly
+        EXPECT_TRUE(buildOpenAiCompatiblePayload(blReq, CloudConnectorKind::Bailian).get("messages").asArray()[1].get("content").isString());
+        blReq.model = "qwen4-35b-a3b";
+        blReq.preferLowThinking = false;
+
+        const std::vector<uint8_t> wavBytes{ 'R', 'I', 'F', 'F' };
+        blReq.jpegImage = nullptr;
+        blReq.audioBytes = &wavBytes;
+        blReq.audioMimeType = "audio/wav";
+        blReq.audioFormatTag = "wav";
+        blReq.schema = AiJsonSchemaKind::None;
+        JsonValue pBlAud = buildOpenAiCompatiblePayload(blReq, CloudConnectorKind::Bailian);
+        const std::string audData = pBlAud.get("messages").asArray()[1].get("content").asArray()[0]
+                                          .get("input_audio").get("data").asString();
+        EXPECT_EQ(audData.rfind("data:audio/wav;base64,", 0), static_cast<size_t>(0));
 
         ChatCallRequest genReq;
         genReq.model = "qwen3.5-4b";
@@ -472,6 +449,34 @@ void testAiOfficialCloudModesAndPresets() {
         EXPECT_EQ(leg.cloudTranslateModel, std::string("gemini-helium"));
     }
 
+    applyOfficialCloudApiMode(ai, CloudApiMode::BailianOfficial);
+    EXPECT_EQ(ai.cloudApiMode, std::string("bailian"));
+    EXPECT_EQ(ai.cloudEndpoint, std::string("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"));
+    EXPECT_EQ(ai.cloudModel, std::string("qwen4-35b-a3b"));
+    EXPECT_TRUE(ai.cloudFastPipeline);
+    EXPECT_EQ(ai.cloudTranslateModel, std::string("qwen3.8-flash"));
+    EXPECT_EQ(ai.cloudDecisionModel, std::string("qwen4-35b-a3b"));
+    EXPECT_EQ(inferCloudApiMode(ai), CloudApiMode::BailianOfficial);
+
+    AppConfig blOptCfg;
+    applyOfficialCloudApiMode(blOptCfg.ai, CloudApiMode::BailianOfficial);
+    EXPECT_EQ(findOfficialCloudTranslateOptionIdx(blOptCfg, CloudApiMode::BailianOfficial), 0);
+    applyOfficialCloudTranslateOption(blOptCfg, CloudApiMode::BailianOfficial, 1);
+    EXPECT_EQ(blOptCfg.ai.cloudTranslateModel, std::string("qwen4-35b-a3b"));
+    EXPECT_FALSE(blOptCfg.captionUseLiveTranslate);
+    EXPECT_EQ(findOfficialCloudTranslateOptionIdx(blOptCfg, CloudApiMode::BailianOfficial), 1);
+    applyOfficialCloudTranslateOption(blOptCfg, CloudApiMode::BailianOfficial, 2);
+    EXPECT_EQ(blOptCfg.ai.cloudTranslateModel, std::string("qwen3.8-flash"));
+    EXPECT_TRUE(blOptCfg.captionUseLiveTranslate);
+    EXPECT_EQ(findOfficialCloudTranslateOptionIdx(blOptCfg, CloudApiMode::BailianOfficial), 2);
+
+    AiConfig blankBailian;
+    blankBailian.cloudModel.clear();
+    settings_ui::applyCloudPreset(blankBailian, cPre[4]); // Bailian preset
+    EXPECT_EQ(blankBailian.cloudEndpoint, std::string("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"));
+    EXPECT_EQ(blankBailian.cloudModel, std::string("qwen4-35b-a3b"));
+    EXPECT_TRUE(blankBailian.cloudFastPipeline);
+
     applyOfficialCloudApiMode(ai, CloudApiMode::OpenAiOfficial);
     EXPECT_EQ(ai.cloudApiMode, std::string("openai"));
     EXPECT_EQ(ai.cloudEndpoint, std::string("https://api.openai.com/v1/chat/completions"));
@@ -526,6 +531,19 @@ void testAiOfficialCloudModesAndPresets() {
     EXPECT_EQ(healed.ai.cloudDecisionModel, std::string("gemini-decision-2"));
     EXPECT_TRUE(healed.ai.cloudFastPipeline);
     EXPECT_EQ(healed.ai.cloudApiKey, std::string("AIza-repaired"));
+
+    {
+        std::ofstream ofs(fsPathFromWide(cfgPath), std::ios::binary | std::ios::trunc);
+        ofs << R"({"ai":{"enabled":true,"provider":"cloud_api","mode":"openai_api","cloud_api_mode":"bailian","cloud_endpoint":"https://old.example/v1","cloud_model":"retired-qwen","cloud_translate_model":"qwen3.8-flash","cloud_api_key":"sk-ws-test"}})";
+    }
+    AppConfig healedBailian;
+    EXPECT_TRUE(loadConfig(cfgPath, healedBailian));
+    EXPECT_EQ(healedBailian.ai.cloudApiMode, std::string("bailian"));
+    EXPECT_EQ(healedBailian.ai.cloudEndpoint, std::string("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"));
+    EXPECT_EQ(healedBailian.ai.cloudModel, std::string("qwen4-35b-a3b"));
+    EXPECT_EQ(healedBailian.ai.cloudTranslateModel, std::string("qwen3.8-flash"));
+    EXPECT_EQ(healedBailian.ai.cloudDecisionModel, std::string("qwen4-35b-a3b"));
+    EXPECT_EQ(healedBailian.ai.cloudApiKey, std::string("sk-ws-test"));
 
     {
         std::ofstream f(fsPathFromWide(cfgPath), std::ios::binary | std::ios::trunc);

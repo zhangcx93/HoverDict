@@ -1,4 +1,5 @@
 #include "ui/win/onboarding_window.h"
+#include "ui/settings_presets.h"
 #include "ai/ai_client.h"
 #include "ai/ai_decision.h"
 #include "platform/platform.h"
@@ -43,6 +44,7 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
                             DictDownloader* dictDownloader, ModelManager* modelManager,
                             CompleteCallback onComplete) {
     if (hwnd_ && IsWindow(hwnd_)) {
+        syncRuntimeState(currentCfg);
         ShowWindow(hwnd_, SW_RESTORE);
         SetForegroundWindow(hwnd_);
         return true;
@@ -50,6 +52,7 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
 
     hInst_ = hInst;
     workingCfg_ = currentCfg;
+    syncCloudProfilesOnLoad(workingCfg_);
     if (workingCfg_.sourceLanguages.empty()) workingCfg_.sourceLanguages = defaultSourceLanguagesForUiLang(detectSystemUiLanguage());
     if (workingCfg_.targetLanguage.empty()) workingCfg_.targetLanguage = defaultTargetLanguageForUiLang(detectSystemUiLanguage());
     uiLang_ = resolveUiLanguage(workingCfg_.uiLanguage);
@@ -68,7 +71,8 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
     {
         CloudApiMode inferred = inferCloudApiMode(workingCfg_.ai);
         cloudOfficialMode_ = (inferred == CloudApiMode::OpenAiOfficial)
-            ? CloudApiMode::OpenAiOfficial : CloudApiMode::GeminiOfficial;
+            ? CloudApiMode::OpenAiOfficial
+            : (inferred == CloudApiMode::BailianOfficial ? CloudApiMode::BailianOfficial : CloudApiMode::GeminiOfficial);
     }
     installedModels_.clear();
     installedDictIds_.clear();
@@ -127,6 +131,10 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
     SetForegroundWindow(hwnd_);
     UpdateWindow(hwnd_);
     return true;
+}
+
+void OnboardingWindow::syncRuntimeState(const AppConfig& liveCfg) {
+    syncRuntimeOverlayState(workingCfg_, liveCfg);
 }
 
 void OnboardingWindow::close() {
@@ -214,20 +222,17 @@ void OnboardingWindow::setStep(int step) {
 void OnboardingWindow::createCloudKeyEdit() {
     edCloudKey_ = editHost_.createEdit(kOnbCloudKeyEditId, ES_PASSWORD, L"");
     updateCloudKeyCue();
-    if (edCloudKey_ && workingCfg_.ai.effectiveProvider() == AiProvider::CloudApi &&
-        inferCloudApiMode(workingCfg_.ai) == cloudOfficialMode_ &&
-        !workingCfg_.ai.cloudApiKey.empty()) {
+    const std::string initKey = cloudApiKeyForMode(workingCfg_.ai, cloudOfficialMode_);
+    if (edCloudKey_ && !initKey.empty()) {
         suppressKeyChange_ = true;
-        ui::setEditTextUtf8(edCloudKey_, workingCfg_.ai.cloudApiKey);
+        ui::setEditTextUtf8(edCloudKey_, initKey);
         suppressKeyChange_ = false;
     }
 }
 
 void OnboardingWindow::updateCloudKeyCue() {
     if (!edCloudKey_) return;
-    editHost_.setCue(edCloudKey_, trW(uiLang_, cloudOfficialMode_ == CloudApiMode::GeminiOfficial
-                                                   ? StrId::OnbCloudKeyCueGemini
-                                                   : StrId::OnbCloudKeyCueOpenAi));
+    editHost_.setCue(edCloudKey_, trW(uiLang_, settings_ui::onboardingCloudKeyCueId(cloudOfficialMode_)));
 }
 
 void OnboardingWindow::positionNativeEdits() {
@@ -252,23 +257,36 @@ void OnboardingWindow::applyOfficialCloudKeyFromEdit() {
     const std::string key = trimAscii(ui::getEditTextUtf8(edCloudKey_));
     cloudTestStatus_.clear();
     cloudTestStatusKind_ = 0;
+    setCloudApiKeyForMode(workingCfg_.ai, cloudOfficialMode_, key);
     if (!key.empty()) {
         workingCfg_.ai.enabled = true;
         workingCfg_.ai.provider = aiProviderToString(AiProvider::CloudApi);
         workingCfg_.ai.mode = "openai_api";
-        workingCfg_.ai.cloudApiKey = key;
         workingCfg_.ai.cloudVisionEnabled = true;
         workingCfg_.ai.managedLlama.autoStart = false;
         workingCfg_.ai.managedLlama.translateAutoStart = false;
-        applyOfficialCloudApiMode(workingCfg_.ai, cloudOfficialMode_);
+        activateCloudProfile(workingCfg_, cloudOfficialMode_);
         openSettingsAfter_ = false;
-        statusNotice_ = trW(uiLang_, cloudOfficialMode_ == CloudApiMode::GeminiOfficial
-                                         ? StrId::OnbCloudGeminiReady
-                                         : StrId::OnbCloudOpenAiReady);
+        statusNotice_ = trW(uiLang_, settings_ui::onboardingCloudReadyId(cloudOfficialMode_));
     } else {
-        workingCfg_.ai.cloudApiKey.clear();
-        if (workingCfg_.ai.effectiveProvider() == AiProvider::CloudApi &&
+        const CloudApiMode kModes[3] = {
+            CloudApiMode::GeminiOfficial, CloudApiMode::BailianOfficial, CloudApiMode::OpenAiOfficial
+        };
+        bool fallbackActivated = false;
+        for (CloudApiMode alt : kModes) {
+            if (alt != cloudOfficialMode_ && !trimAscii(cloudApiKeyForMode(workingCfg_.ai, alt)).empty()) {
+                workingCfg_.ai.enabled = true;
+                workingCfg_.ai.provider = aiProviderToString(AiProvider::CloudApi);
+                workingCfg_.ai.mode = "openai_api";
+                activateCloudProfile(workingCfg_, alt);
+                fallbackActivated = true;
+                break;
+            }
+        }
+        if (!fallbackActivated &&
+            workingCfg_.ai.effectiveProvider() == AiProvider::CloudApi &&
             workingCfg_.ai.isExplicitOfficialCloudMode()) {
+            workingCfg_.ai.cloudApiKey.clear();
             workingCfg_.ai.provider = aiProviderToString(AiProvider::BuiltinLocal);
             workingCfg_.ai.mode = "local_vlm";
         }
@@ -309,7 +327,10 @@ void OnboardingWindow::triggerOfficialCloudTest() {
                 msgStr += " \xC2\xB7 Translate OK";
             }
         }
-        if (ok && !decMd.empty() && !mb->isCancelled()) {
+        const bool distinctDec = !decMd.empty() &&
+            (isGeminiDecisionsTarget(ep, decMd) || isBailianDecisionsTarget(ep, decMd) ||
+             (decMd != md && decMd != trMd));
+        if (ok && distinctDec && !mb->isCancelled()) {
             std::string decMsg;
             if (!testDecisionConnection(ep, decMd, key, decMsg, mb->cancelFlag(), 10000)) {
                 ok = false;
@@ -554,13 +575,35 @@ void OnboardingWindow::handleClick(const HitRegion& hit) {
             break;
         }
         case HitKind::CloudModeGemini:
-        case HitKind::CloudModeOpenAi:
-            cloudOfficialMode_ = (hit.kind == HitKind::CloudModeGemini)
-                ? CloudApiMode::GeminiOfficial : CloudApiMode::OpenAiOfficial;
-            updateCloudKeyCue();
-            applyOfficialCloudKeyFromEdit();
+        case HitKind::CloudModeBailian:
+        case HitKind::CloudModeOpenAi: {
+            const CloudApiMode nextMode = (hit.kind == HitKind::CloudModeGemini)
+                ? CloudApiMode::GeminiOfficial
+                : (hit.kind == HitKind::CloudModeBailian ? CloudApiMode::BailianOfficial
+                                                         : CloudApiMode::OpenAiOfficial);
+            if (nextMode != cloudOfficialMode_) {
+                if (edCloudKey_) {
+                    setCloudApiKeyForMode(workingCfg_.ai, cloudOfficialMode_, trimAscii(ui::getEditTextUtf8(edCloudKey_)));
+                }
+                cloudOfficialMode_ = nextMode;
+                cloudTestStatus_.clear();
+                cloudTestStatusKind_ = 0;
+                updateCloudKeyCue();
+                const std::string nextKey = cloudApiKeyForMode(workingCfg_.ai, cloudOfficialMode_);
+                if (edCloudKey_) {
+                    suppressKeyChange_ = true;
+                    ui::setEditTextUtf8(edCloudKey_, nextKey);
+                    suppressKeyChange_ = false;
+                }
+                if (!trimAscii(nextKey).empty()) {
+                    applyOfficialCloudKeyFromEdit();
+                } else {
+                    statusNotice_.clear();
+                }
+            }
             if (edCloudKey_ && IsWindowVisible(edCloudKey_)) SetFocus(edCloudKey_);
             break;
+        }
         case HitKind::CloudTestBtn:
             triggerOfficialCloudTest();
             break;

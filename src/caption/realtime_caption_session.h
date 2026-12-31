@@ -2,6 +2,7 @@
 
 #include "audio/audio_codec.h"
 #include "caption/caption_types.h"
+#include "caption/realtime_interim_stabilizer.h"
 #include "platform/websocket.h"
 
 #include <atomic>
@@ -22,7 +23,9 @@ enum class RealtimeStreamKind : uint8_t {
     None = 0,
     GeminiLiveTranscribe,
     GeminiLiveTranslate,
-    OpenAiRealtimeTranscribe
+    OpenAiRealtimeTranscribe,
+    BailianRealtimeTranscribe,
+    BailianLiveTranslate
 };
 
 enum class GeminiLiveWireMode : uint8_t {
@@ -35,6 +38,11 @@ inline bool isGeminiRealtimeKind(RealtimeStreamKind k) {
            k == RealtimeStreamKind::GeminiLiveTranslate;
 }
 
+inline bool isBailianRealtimeKind(RealtimeStreamKind k) {
+    return k == RealtimeStreamKind::BailianRealtimeTranscribe ||
+           k == RealtimeStreamKind::BailianLiveTranslate;
+}
+
 struct RealtimeSessionConfig {
     RealtimeStreamKind kind = RealtimeStreamKind::None;
     std::string endpoint;
@@ -45,8 +53,8 @@ struct RealtimeSessionConfig {
     std::string targetLanguageCode;
     std::string initialGlossaryHint;
     // Optional session-hygiene overrides (0 = production defaults; overridden in deterministic unit tests).
-    uint64_t freshRolloverSoftTokens = 0;  // Default 2,300 cumulative session tokens (~85s) before pre-warming fresh socket
-    uint64_t freshRolloverHardTokens = 0;  // Default 3,100 cumulative session tokens (~115s; safely below ~4k/140s interim cliff)
+    uint64_t freshRolloverSoftTokens = 0;  // Default 2,400 cumulative session tokens (~88s) before clean turn-boundary swap
+    uint64_t freshRolloverHardTokens = 0;  // Default 4,000 cumulative session tokens (~145s safety ceiling)
     uint64_t stallWatchdogMs = 0;          // Default mid-turn server hang watchdog (0 = never interrupt quiet Auto-VAD)
     uint64_t vocabRefreshMinAgeMs = 0;     // Default 45,000 ms cooldown between Gemini customVocabulary pre-warm refreshes
 };
@@ -92,15 +100,24 @@ struct OpenAiRealtimeServerEvent {
     std::string type;
     std::string itemId;
     std::string delta;
+    std::string stablePrefix;
     std::string transcript;
+    std::string languageCode;
     std::string errorMessage;
     std::string errorCode;
+    uint32_t usageTotalTokens = 0;
+    bool isFullInterimReplace = false;
+    bool hasTranscriptField = false;
 };
 
 std::vector<std::string> sanitizeGeminiLanguageCodes(const std::vector<std::string>& rawCodes);
 std::string buildGeminiLiveWsUrl(const std::string& endpoint, const std::string& apiKey);
 std::string buildOpenAiRealtimeWsUrl(const std::string& endpoint);
+bool isBailianInferenceWsAsrModel(const std::string& modelName);
+std::string makeBailianInferenceTaskId();
+std::string buildBailianRealtimeWsUrl(const std::string& endpoint, const std::string& modelName);
 std::string mapTargetLanguageToBcp47(const std::string& targetLang);
+std::string mapTargetLanguageToBailianLiveTranslateCode(const std::string& targetLang);
 bool bcp47MatchesTargetLanguage(const std::string& inLang, const std::string& targetCode);
 
 std::string buildGeminiLiveSetupJson(const std::string& modelName,
@@ -132,6 +149,23 @@ bool isSignificantRealtimeVocabUpdate(const std::string& prev, const std::string
 std::string buildOpenAiRealtimeSetupJson(const std::string& modelName,
                                          bool useServerVad,
                                          const std::string& promptHint = {});
+std::string buildBailianAsrRealtimeSetupJson(const std::string& modelName,
+                                             bool useServerVad,
+                                             bool minimalSetup,
+                                             const std::string& promptHint = {},
+                                             const std::vector<std::string>& languageCodes = {});
+std::string buildBailianInferenceRunTaskJson(const std::string& modelName,
+                                             const std::string& taskId,
+                                             bool minimalSetup,
+                                             const std::string& promptHint = {},
+                                             const std::vector<std::string>& languageCodes = {});
+std::string buildBailianInferenceContinueTaskJson(const std::string& taskId,
+                                                  const std::string& promptHint);
+std::string buildBailianInferenceFinishTaskJson(const std::string& taskId);
+std::string buildBailianLiveTranslateSetupJson(const std::string& modelName,
+                                               const std::string& targetLanguageCode,
+                                               bool minimalSetup,
+                                               const std::string& glossaryHint = {});
 std::string buildOpenAiRealtimeAudioAppendJson(const int16_t* pcm16Mono24k, size_t sampleCount);
 std::string buildOpenAiRealtimeAudioCommitJson();
 bool parseOpenAiRealtimeServerMessage(const std::string& jsonText, OpenAiRealtimeServerEvent& out);
@@ -197,6 +231,10 @@ private:
         std::string peerCloseReason;
         std::string peerError;
         bool goAwayReceived = false;
+        bool bailianInferenceTask = false;
+        std::string bailianTaskId;
+        size_t bailianTrailingQuietSamples16k = 0;
+        size_t bailianUnflushedAudibleSamples16k = 0;
         std::string resumptionHandle;
         bool resumptionCleared = false;
         std::atomic<bool> wakeLoop{ false };
@@ -217,8 +255,38 @@ private:
     void handleIncomingJson(const std::shared_ptr<WsConnState>& connState,
                             const std::string& jsonText,
                             GeminiLiveWireMode wireMode);
+    void handleGeminiIncomingJson(const std::shared_ptr<WsConnState>& connState,
+                                  const std::string& jsonText,
+                                  GeminiLiveWireMode wireMode);
     void handleOpenAiIncomingJson(const std::shared_ptr<WsConnState>& connState,
                                   const std::string& jsonText);
+    void handleBailianLiveTranslateIncomingJson(const std::shared_ptr<WsConnState>& connState,
+                                                const std::string& jsonText);
+    void handleBailianInferenceIncomingJson(const std::shared_ptr<WsConnState>& connState,
+                                            const std::string& jsonText);
+    bool sendBailianOutboundItem(platform::WebSocketClient& ws,
+                                 const std::shared_ptr<WsConnState>& connState,
+                                 const OutboundItem& item,
+                                 GeminiLiveWireMode wireMode,
+                                 const std::string& modelName,
+                                 bool useManualCommit,
+                                 size_t& ioUncommittedSamples16k);
+    void drainBailianInferenceBeforeClose(platform::WebSocketClient& ws,
+                                          const std::shared_ptr<WsConnState>& connState,
+                                          GeminiLiveWireMode wireMode,
+                                          uint64_t maxWaitMs);
+    bool evaluateContextRefreshNeed(bool isLiveTrans,
+                                    bool nearFreshRollover,
+                                    uint64_t sessionStartMs,
+                                    uint64_t vocabRefreshMinAgeMs,
+                                    uint64_t nowMs,
+                                    uint64_t& ioActivePromptSeq,
+                                    std::string& ioActivePromptHint,
+                                    std::string& ioActiveGlossaryHint,
+                                    const std::vector<std::string>& activeLanguageCodes,
+                                    uint64_t& outLatestPromptSeq,
+                                    std::string& outLatestHintSnap,
+                                    std::vector<std::string>& outLatestLangsSnap);
     void flushLiveTranslateAccumIfNeeded(bool force);
     void flushPendingActivityEndIfNeeded(bool force);
     void flushPendingActivityEndLocked(bool force);
@@ -234,6 +302,7 @@ private:
         serverRxSeq_.fetch_add(1, std::memory_order_acq_rel);
     }
 
+    static constexpr size_t kChunkSamples40Ms  = (kCaptionSampleRate * 40) / 1000;  // 640 samples = 40 ms (Bailian low-latency framing)
     static constexpr size_t kChunkSamples100Ms = (kCaptionSampleRate * 100) / 1000; // 1600 samples = 100 ms
     static constexpr size_t kPreRollChunks = 5;                                     // 500 ms pre-roll protects soft onsets
     static constexpr size_t kMaxQueuedChunks = 80;                                  // 8.0 s buffer covers rollover & cold-start replay
@@ -247,6 +316,8 @@ private:
     std::atomic<bool> connectCancel_{ false }; // Set on BOTH stop & pause so standby handshakes abort immediately
     std::atomic<bool> connected_{ false };
     std::atomic<bool> hearingSpeech_{ false };
+    std::atomic<bool> hasLiveTransAccum_{ false };
+    std::atomic<bool> hasOpenAiPendingFlush_{ false };
     std::atomic<uint32_t> silentAudioChunks_{ 99 };
     std::atomic<bool> useManualCommit_{ false };
     std::atomic<bool> manualVadActive_{ false };
@@ -257,6 +328,8 @@ private:
     std::atomic<uint64_t> serverTranscriptRxSeq_{ 0 };
     std::atomic<uint64_t> serverRxSeq_{ 0 };
     std::atomic<uint32_t> manualEmptyTurnStreak_{ 0 };
+    std::atomic<uint32_t> spokenAeWithoutFinalStreak_{ 0 };
+    std::atomic<bool> everGotTrueFinalOnSocket_{ false };
     std::atomic<uint64_t> lastServerRxMs_{ 0 };
     std::atomic<uint64_t> openTurnLastTextChangeMs_{ 0 };
     std::atomic<uint64_t> promptHintSeq_{ 0 };
@@ -264,8 +337,10 @@ private:
     std::atomic<bool> sawServerVadEvent_{ false };
     std::atomic<bool> serverInActivity_{ false };
     std::atomic<bool> hasVadEndAudioOffset_{ false };
+    std::atomic<bool> hasVadEndSnapshot_{ false };
     std::atomic<bool> awaitingCommitVadEndOffset_{ false };
     std::atomic<uint64_t> lastVadEndAudioOffsetMs_{ 0 };
+    std::atomic<uint64_t> lastVadEndSnapshotMs_{ 0 };
     std::atomic<uint64_t> sessionCumTokens_{ 0 }; // Cumulative per-turn tokens from server `usageMetadata`
     std::atomic<uint64_t> totalAudioSentMs_{ 0 };
     std::atomic<uint64_t> audioSentAtLastUsageMs_{ 0 };
@@ -315,10 +390,15 @@ private:
     bool vadSpanClosed_ = false;
     std::string lastEmittedInterim_;
     std::string lastInterimLangCode_;
+    std::string lastRawGeminiInterim_;
+    bool geminiPendingAeWithoutFinal_ = false;
+    RealtimeInterimStabilizer geminiStabilizer_;
+    RealtimeTailBleedFilter geminiBleedFilter_;
     bool manualTurnAccounted_ = false;
     bool oaiHadOpenInterim_ = false;
 
     std::unordered_map<std::string, std::string> openaiItemDeltas_;
+    std::unordered_map<std::string, RealtimeInterimStabilizer> itemStabilizers_;
     std::unordered_map<std::string, uint64_t> openaiItemTurnIds_;
     std::unordered_map<std::string, std::string> openaiCompleted_;
     std::deque<std::string> openaiItemOrder_;
@@ -333,6 +413,7 @@ private:
     uint64_t liveTransLastUpdateMs_ = 0;
     uint64_t liveTransLastInMs_ = 0;
     bool liveTransInputFinished_ = false;
+    bool liveTransOutputFinished_ = false;
 
     std::thread worker_;
 };

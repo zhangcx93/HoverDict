@@ -41,6 +41,8 @@ struct CaptionSegment {
     bool sameLanguage = false; // True only when confirmed already in target language (no translation needed)
     uint64_t createdAtMs = 0;  // Creation timestamp for measuring inter-turn pause gaps independent of turn duration
     uint64_t transRevision = 0; // Monotonic translation revision (guards against out-of-order async callbacks)
+    uint64_t sourceUpdatedAtMs = 0; // Stage-1 ASR timestamp (never mutated by Stage-2 async translation callbacks)
+    bool sourceFinalized = false;   // True once Stage-1 ASR has sealed `original`
     bool mergedFromPrev = false; // True once a subsequent pause-split turn has been folded into this row
     bool splitTail = false;      // True when spawned as the live tail of an intra-turn semantic split
 

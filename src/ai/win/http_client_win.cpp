@@ -712,7 +712,8 @@ HttpResponse executeRequest(const wchar_t* verb, const std::string& url, const s
     }
 
     const bool isLocal = isLoopbackHost(u.host);
-    const int effTimeout = std::max(streamMode ? 1000 : 300, timeoutMs);
+    const int defaultTimeout = streamMode ? 15000 : 5000;
+    const int effTimeout = (timeoutMs > 0) ? std::max(15, timeoutMs) : defaultTimeout;
     const size_t bodyBytes = body ? body->size() : 0;
     // Pure transport (DNS + TCP + TLS + request upload) budget: decoupled from server inference time.
     const int transportBudgetMs = std::min(effTimeout, (bodyBytes > 16384u) ? 8000 : 5000);

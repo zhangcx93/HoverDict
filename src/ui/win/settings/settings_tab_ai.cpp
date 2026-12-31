@@ -59,6 +59,9 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
             addTarget(ACT_OPEN_SPEECH_DROP, aiLay_.fSpeechPicker.control, false);
             addTarget(ACT_OPEN_TTS_DROP, aiLay_.fTtsPicker.control, false);
 
+            // Platform-aware TTS Voice selector + Demo Language + Trial Play
+            layoutVoiceSelectorRow(body, aiLay_.voiceBar, false, nullptr, 6.0f);
+
             // Model Library inset launcher row
             aiLay_.modelLibBox = body.take(62.0f);
             ui::HStack libH(ui::insetRect(aiLay_.modelLibBox, 14.0f, 0.0f), 12.0f);
@@ -119,14 +122,17 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
                 auto seg = ui::layoutSegmented(segR, 3);
                 for (int i = 0; i < 3; ++i) addTarget(ACT_EXT_TTS_MODE_SEG, seg.items[i], false, i);
             }
-            if (extTtsModeIdx_ == 1) {
+            if (extTtsModeIdx_ == 0) {
+                layoutVoiceSelectorRow(body, aiLay_.voiceBar, false, nullptr, 6.0f);
+            } else if (extTtsModeIdx_ == 1) {
                 aiLay_.fTtsPicker = ui::makeLabeledField(body.take(pickerFieldH, 6.0f), ui::kPickerTallH);
                 addTarget(ACT_OPEN_TTS_DROP, aiLay_.fTtsPicker.control, false);
+                layoutVoiceSelectorRow(body, aiLay_.voiceBar, false, nullptr, 6.0f);
             } else if (extTtsModeIdx_ == 2) {
-                aiLay_.fExtTtsEp = ui::makeLabeledField(body.take(extFieldH, 6.0f), extInH);
                 auto rt = ui::splitWeighted(body.take(extFieldH, 6.0f), { 0.56f, 0.44f }, 14.0f);
-                aiLay_.fExtTtsModel = ui::makeLabeledField(rt[0], extInH);
-                aiLay_.fExtTtsVoice = ui::makeLabeledField(rt[1], extInH);
+                aiLay_.fExtTtsEp    = ui::makeLabeledField(rt[0], extInH);
+                aiLay_.fExtTtsModel = ui::makeLabeledField(rt[1], extInH);
+                layoutVoiceSelectorRow(body, aiLay_.voiceBar, true, &aiLay_.fExtTtsVoice, 6.0f);
             }
 
             // Model Library launcher whenever Local Neural ASR or Local Neural TTS is active
@@ -143,12 +149,12 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
             addTarget(ACT_EXT_TEST, actRow.takeLeft(measureBtnW(StrId::SetBtnTestConn, 118.0f, 16.0f), ui::kControlH), false);
         } else if (activeProvider_ == AiProvider::CloudApi) {
             aiLay_.cloudServiceLbl = body.take(16.0f);
-            auto modeSeg = ui::layoutSegmented(body.take(ui::kButtonLgH, 5.0f), 3);
-            for (int i = 0; i < 3; ++i) addTarget(ACT_CLOUD_MODE_SEG, modeSeg.items[i], false, i);
+            auto modeSeg = ui::layoutSegmented(body.take(ui::kButtonLgH, 5.0f), 4);
+            for (int i = 0; i < 4; ++i) addTarget(ACT_CLOUD_MODE_SEG, modeSeg.items[i], false, i);
 
             if (cloudApiMode_ != CloudApiMode::Custom) {
                 aiLay_.fCloudApiKey = ui::makeLabeledField(body.take(fieldH), kInputH);
-                if (cloudApiMode_ == CloudApiMode::GeminiOfficial) {
+                if (officialCloudModeHasTranslateOptions(cloudApiMode_)) {
                     const float pickerFieldH = ui::labeledFieldHeight(ui::kPickerTallH);
                     aiLay_.fGeminiTransPicker = ui::makeLabeledField(body.take(pickerFieldH, 6.0f), ui::kPickerTallH);
                     addTarget(ACT_OPEN_GEMINI_TRANS_DROP, aiLay_.fGeminiTransPicker.control, false);
@@ -156,10 +162,17 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
                 aiLay_.cloudOfficialCard = body.take(62.0f, ui::kSpaceSM);
                 addTarget(ACT_TOGGLE_CLOUD_VISION, body.take(28.0f, ui::kSpaceSM), false);
             } else {
-                ui::HStack presetRow(body.take(30.0f), ui::kSpaceSM);
                 const auto& cp = cloudPresets();
+                ui::HStack presetRow(body.take(30.0f), ui::kSpaceSM);
+                float remW = body.width();
                 for (int i = 0; i < static_cast<int>(cp.size()); ++i) {
-                    addTarget(ACT_CLOUD_PRESET, presetRow.takeLeft(measureBtnW(cp[i].label, 84.0f, 14.0f), 30.0f), false, i);
+                    const float bw = measureBtnW(cp[i].label, 72.0f, 12.0f);
+                    if (i > 0 && bw > remW) {
+                        presetRow = ui::HStack(body.take(30.0f, 6.0f), ui::kSpaceSM);
+                        remW = body.width();
+                    }
+                    addTarget(ACT_CLOUD_PRESET, presetRow.takeLeft(bw, 30.0f), false, i);
+                    remW = std::max(0.0f, remW - bw - ui::kSpaceSM);
                 }
                 aiLay_.fCloudEndpoint = ui::makeLabeledField(body.take(fieldH), kInputH);
                 auto r2 = ui::splitWeighted(body.take(fieldH), { 0.48f, 0.52f }, 14.0f);
@@ -181,13 +194,14 @@ float SettingsWindow::layoutAiSetupTab(const LayoutMetrics& m, float y) {
                 auto seg = ui::layoutSegmented(segR, 2);
                 for (int i = 0; i < 2; ++i) addTarget(ACT_TTS_PROVIDER_SEG, seg.items[i], false, i);
             }
-            if (ttsProviderIdx_ == 1) {
+            if (ttsProviderIdx_ == 0) {
+                layoutVoiceSelectorRow(body, aiLay_.voiceBar, false, nullptr, 6.0f);
+            } else if (ttsProviderIdx_ == 1) {
                 if (isOfficialCloudTtsAuto()) {
-                    aiLay_.fTtsCloudVoice = ui::makeLabeledField(body.take(fieldH, 6.0f), kInputH);
+                    layoutVoiceSelectorRow(body, aiLay_.voiceBar, false, nullptr, 6.0f);
                 } else {
-                    auto cols = ui::splitWeighted(body.take(fieldH, 6.0f), { 0.62f, 0.38f }, 14.0f);
-                    aiLay_.fTtsCloudModel = ui::makeLabeledField(cols[0], kInputH);
-                    aiLay_.fTtsCloudVoice = ui::makeLabeledField(cols[1], kInputH);
+                    aiLay_.fTtsCloudModel = ui::makeLabeledField(body.take(fieldH, 6.0f), kInputH);
+                    layoutVoiceSelectorRow(body, aiLay_.voiceBar, true, &aiLay_.fTtsCloudVoice, 6.0f);
                 }
                 float hintH = (body.width() >= 540.0f) ? 18.0f : 32.0f;
                 aiLay_.ttsCloudHint = body.take(hintH, 4.0f);
@@ -327,6 +341,7 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                             isDropdownOpen(DropdownKind::TranslateModel), isTargetHovered(ACT_OPEN_TRANS_DROP));
         drawSpeechPickerField();
         drawTtsPickerField();
+        renderVoiceSelectorRow(p, aiLay_.voiceBar, false, nullptr, nullptr);
         drawModelLibLauncherRow();
 
         // Automatic hardware & runtime summary
@@ -382,12 +397,15 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                         { trW(uiLang_, StrId::SetTtsEngineSystem),
                           trW(uiLang_, StrId::SetExtEngineBuiltin),
                           trW(uiLang_, StrId::SetExtEngineApi) });
-        if (extTtsModeIdx_ == 1) {
+        if (extTtsModeIdx_ == 0) {
+            renderVoiceSelectorRow(p, aiLay_.voiceBar, false, nullptr, nullptr);
+        } else if (extTtsModeIdx_ == 1) {
             drawTtsPickerField();
+            renderVoiceSelectorRow(p, aiLay_.voiceBar, false, nullptr, nullptr);
         } else if (extTtsModeIdx_ == 2) {
             p.drawLabeledInput(aiLay_.fExtTtsEp, edExtTtsEp_, trW(uiLang_, StrId::SetLblExtTtsEp));
             p.drawLabeledInput(aiLay_.fExtTtsModel, edExtTtsModel_, trW(uiLang_, StrId::SetLblTtsCloudModel));
-            p.drawLabeledInput(aiLay_.fExtTtsVoice, edExtTtsVoice_, trW(uiLang_, StrId::SetLblTtsCloudVoice));
+            renderVoiceSelectorRow(p, aiLay_.voiceBar, true, &aiLay_.fExtTtsVoice, edExtTtsVoice_);
         }
 
         if (extAsrModeIdx_ == 0 || extTtsModeIdx_ == 1) {
@@ -396,8 +414,9 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
     } else if (activeProvider_ == AiProvider::CloudApi) {
         p.drawSectionLabel(aiLay_.cfgSecHdr, trW(uiLang_, StrId::SetSecCloudCfg));
         p.drawVCentered(trW(uiLang_, StrId::SetLblCloudService), ui::text::fieldLabel(), aiLay_.cloudServiceLbl, p.br.sec.Get());
-        p.drawSegmented(collectSegments(ACT_CLOUD_MODE_SEG, 3), static_cast<int>(cloudApiMode_), {
+        p.drawSegmented(collectSegments(ACT_CLOUD_MODE_SEG, 4), static_cast<int>(cloudApiMode_), {
             trW(uiLang_, StrId::SetCloudModeGemini),
+            trW(uiLang_, StrId::SetCloudModeBailian),
             trW(uiLang_, StrId::SetCloudModeOpenAi),
             trW(uiLang_, StrId::SetCloudModeCustom)
         });
@@ -421,16 +440,15 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         }
 
         if (cloudApiMode_ != CloudApiMode::Custom) {
-            const bool isGem = (cloudApiMode_ == CloudApiMode::GeminiOfficial);
             p.drawLabeledInput(aiLay_.fCloudApiKey, edCloudApiKey_,
-                               trW(uiLang_, isGem ? StrId::SetLblGeminiApiKey : StrId::SetLblOpenAiApiKey));
-            if (isGem) {
-                const auto& gOpts = officialGeminiTranslateOptions();
+                               trW(uiLang_, officialCloudKeyLabelId(cloudApiMode_)));
+            if (officialCloudModeHasTranslateOptions(cloudApiMode_)) {
+                const auto& gOpts = officialCloudTranslateOptions(cloudApiMode_);
                 const int gi = (geminiTransIdx_ >= 0 && geminiTransIdx_ < static_cast<int>(gOpts.size()))
                     ? geminiTransIdx_ : 0;
                 p.drawLabeledPicker(aiLay_.fGeminiTransPicker, trW(uiLang_, StrId::SetLblGeminiTransModel),
                                     utf8ToWide(gOpts[static_cast<size_t>(gi)].displayName),
-                                    trW(uiLang_, geminiTranslateOptionSubId(gi)),
+                                    trW(uiLang_, cloudTranslateOptionSubId(cloudApiMode_, gi)),
                                     isDropdownOpen(DropdownKind::GeminiTransModel),
                                     isTargetHovered(ACT_OPEN_GEMINI_TRANS_DROP));
             }
@@ -440,9 +458,9 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
                               p.br.success.Get());
             RectF titleR{ inner.left + 14.0f, inner.top, inner.right, inner.top + 18.0f };
             RectF descR{ inner.left + 14.0f, inner.top + 20.0f, inner.right, inner.bottom };
-            p.drawVCentered(trW(uiLang_, isGem ? StrId::SetCloudOfficialGeminiTitle : StrId::SetCloudOfficialOpenAiTitle),
+            p.drawVCentered(trW(uiLang_, officialCloudTitleId(cloudApiMode_)),
                             ui::text::caption(true), titleR, p.br.primary.Get());
-            p.drawText(trW(uiLang_, isGem ? StrId::SetCloudOfficialGeminiDesc : StrId::SetCloudOfficialOpenAiDesc),
+            p.drawText(trW(uiLang_, officialCloudDescId(cloudApiMode_)),
                        ui::text::captionWrap(), descR, p.br.muted.Get());
         } else {
             p.drawLabeledInput(aiLay_.fCloudEndpoint, edCloudEndpoint_, trW(uiLang_, StrId::SetLblCloudEp));
@@ -456,11 +474,15 @@ void SettingsWindow::renderAiSetupTab(const ui::UiPainter& p, const LayoutMetric
         p.drawVCentered(trW(uiLang_, StrId::SetLblTtsEngine), ui::text::body(), aiLay_.ttsEngineRow, p.br.primary.Get());
         p.drawSegmented(collectSegments(ACT_TTS_PROVIDER_SEG, 2), ttsProviderIdx_,
                         { trW(uiLang_, StrId::SetTtsEngineSystem), trW(uiLang_, StrId::SetTtsEngineCloud) });
-        if (ttsProviderIdx_ == 1) {
+        if (ttsProviderIdx_ == 0) {
+            renderVoiceSelectorRow(p, aiLay_.voiceBar, false, nullptr, nullptr);
+        } else if (ttsProviderIdx_ == 1) {
             if (!isOfficialCloudTtsAuto()) {
                 p.drawLabeledInput(aiLay_.fTtsCloudModel, edTtsCloudModel_, trW(uiLang_, StrId::SetLblTtsCloudModel));
+                renderVoiceSelectorRow(p, aiLay_.voiceBar, true, &aiLay_.fTtsCloudVoice, edTtsCloudVoice_);
+            } else {
+                renderVoiceSelectorRow(p, aiLay_.voiceBar, false, nullptr, nullptr);
             }
-            p.drawLabeledInput(aiLay_.fTtsCloudVoice, edTtsCloudVoice_, trW(uiLang_, StrId::SetLblTtsCloudVoice));
             p.drawText(trW(uiLang_, StrId::SetTtsCloudHint), ui::text::captionWrap(), aiLay_.ttsCloudHint, p.br.muted.Get());
         }
     } else {
@@ -475,8 +497,8 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
             if (ct.index >= 0 && ct.index <= 3) {
                 AiProvider next = static_cast<AiProvider>(ct.index);
                 if (next != activeProvider_) {
-                    if (activeProvider_ == AiProvider::ExternalLocal) saveExternalEditsToConfig();
-                    else if (activeProvider_ == AiProvider::CloudApi) saveCloudEditsToConfig();
+                    stopVoicePreview();
+                    if (activeProvider_ == AiProvider::CloudApi) stashCloudProfile(workingCfg_, cloudApiMode_);
                     activeProvider_ = next;
                     if (activeProvider_ == AiProvider::ExternalLocal) syncExternalEditsFromConfig();
                     else if (activeProvider_ == AiProvider::CloudApi) syncCloudEditsFromConfig();
@@ -495,8 +517,32 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
             openDropdown(DropdownKind::GeminiTransModel, aiLay_.fGeminiTransPicker.control);
             return true;
 
+        case ACT_OPEN_VOICE_DROP: {
+            const VoiceBarLayout& vb = (activeTab_ == Tab::Languages) ? langLay_.voiceBar : aiLay_.voiceBar;
+            openVoiceDropdown(!vb.presetsBtn.empty() ? vb.presetsBtn : vb.picker.control);
+            return true;
+        }
+        case ACT_VOICE_PREVIEW_TOGGLE:
+            toggleVoicePreview();
+            return true;
+        case ACT_OPEN_TTS_SPEED_DROP: {
+            const VoiceBarLayout& vb = (activeTab_ == Tab::Languages) ? langLay_.voiceBar : aiLay_.voiceBar;
+            openTtsSpeedDropdown(vb.fSpeedPicker.control);
+            return true;
+        }
+        case ACT_OPEN_TTS_STYLE_DROP: {
+            const VoiceBarLayout& vb = (activeTab_ == Tab::Languages) ? langLay_.voiceBar : aiLay_.voiceBar;
+            openTtsStyleDropdown(vb.fStylePicker.control);
+            return true;
+        }
+        case ACT_TTS_PITCH_SEG:
+            handleTtsPitchSelect(ct.index);
+            return true;
+
         case ACT_TTS_PROVIDER_SEG:
             if ((ct.index == 0 || ct.index == 1) && ct.index != ttsProviderIdx_) {
+                stopVoicePreview();
+                dropdown_.close();
                 ttsProviderIdx_ = ct.index;
                 footerNotice_.clear();
                 invalidateDirtyCache();
@@ -506,7 +552,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
 
         case ACT_EXT_ASR_MODE_SEG:
             if ((ct.index == 0 || ct.index == 1) && ct.index != extAsrModeIdx_) {
-                saveExternalEditsToConfig();
+                dropdown_.close();
                 extAsrModeIdx_ = ct.index;
                 workingCfg_.ai.externalAsrMode = (extAsrModeIdx_ == 1) ? "external" : "builtin";
                 externalStatusText_.clear();
@@ -519,7 +565,8 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
 
         case ACT_EXT_TTS_MODE_SEG:
             if (ct.index >= 0 && ct.index <= 2 && ct.index != extTtsModeIdx_) {
-                saveExternalEditsToConfig();
+                stopVoicePreview();
+                dropdown_.close();
                 extTtsModeIdx_ = ct.index;
                 workingCfg_.ai.externalTtsMode = (extTtsModeIdx_ == 2) ? "external" : (extTtsModeIdx_ == 1 ? "builtin" : "system");
                 externalStatusText_.clear();
@@ -532,6 +579,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
 
         case ACT_TOGGLE_EXT_VISION:
         case ACT_TOGGLE_CLOUD_VISION:
+            dropdown_.close();
             (ct.kind == ACT_TOGGLE_EXT_VISION ? extVisionOn_ : cloudVisionOn_) =
                 !(ct.kind == ACT_TOGGLE_EXT_VISION ? extVisionOn_ : cloudVisionOn_);
             footerNotice_.clear();
@@ -539,40 +587,36 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
             return true;
 
         case ACT_CLOUD_MODE_SEG:
-            if (ct.index >= 0 && ct.index <= 2) {
+            if (ct.index >= 0 && ct.index <= 3) {
                 CloudApiMode nextMode = static_cast<CloudApiMode>(ct.index);
                 if (nextMode != cloudApiMode_) {
-                    saveCloudEditsToConfig();
+                    stopVoicePreview();
+                    dropdown_.close();
+                    switchCloudProfile(workingCfg_, cloudApiMode_, nextMode);
                     cloudApiMode_ = nextMode;
-                    if (cloudApiMode_ != CloudApiMode::Custom) {
-                        applyOfficialCloudApiMode(workingCfg_.ai, cloudApiMode_);
-                    } else {
-                        workingCfg_.ai.cloudApiMode = "custom";
-                        if (hasSavedCustomCloudDraft_) {
-                            workingCfg_.ai.cloudEndpoint = customCloudEp_;
-                            workingCfg_.ai.cloudModel = customCloudModel_;
-                            workingCfg_.ai.cloudFastPipeline = customCloudFast_;
-                            workingCfg_.ai.cloudTranslateModel = customCloudTransModel_;
-                            workingCfg_.ai.cloudDecisionModel = customCloudDecisionModel_;
-                        }
-                    }
+                    geminiTransIdx_ = officialCloudModeHasTranslateOptions(cloudApiMode_)
+                        ? findOfficialCloudTranslateOptionIdx(workingCfg_, cloudApiMode_)
+                        : 0;
                     cloudFastPipeline_ = workingCfg_.ai.cloudFastPipeline;
                     syncCloudEditsFromConfig();
                     cloudStatusText_.clear();
                     cloudStatusKind_ = 0;
                     footerNotice_.clear();
+                    invalidateDirtyCache();
                     relayoutAndRepaint();
                 }
             }
             return true;
 
         case ACT_TOGGLE_CLOUD_FAST:
-            saveCloudEditsToConfig();
+            dropdown_.close();
             cloudFastPipeline_ = !cloudFastPipeline_;
             workingCfg_.ai.cloudFastPipeline = cloudFastPipeline_;
+            if (cloudApiMode_ == CloudApiMode::Custom) workingCfg_.ai.customCloudFastPipeline = cloudFastPipeline_;
             cloudStatusText_.clear();
             cloudStatusKind_ = 0;
             footerNotice_.clear();
+            invalidateDirtyCache();
             relayoutAndRepaint();
             return true;
 
@@ -588,7 +632,6 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
             const auto& presets = isExt ? externalPresets() : cloudPresets();
             if (ct.index >= 0 && ct.index < static_cast<int>(presets.size())) {
                 if (isExt) {
-                    saveExternalEditsToConfig();
                     applyExternalPreset(workingCfg_.ai, presets[ct.index]);
                     syncExternalEditsFromConfig();
                     externalStatusText_.clear();
@@ -596,13 +639,14 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
                     footerNotice_.clear();
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 } else {
-                    saveCloudEditsToConfig();
                     applyCloudPreset(workingCfg_.ai, presets[ct.index]);
+                    stashCloudProfile(workingCfg_, CloudApiMode::Custom);
                     cloudFastPipeline_ = workingCfg_.ai.cloudFastPipeline;
                     syncCloudEditsFromConfig();
                     cloudStatusText_.clear();
                     cloudStatusKind_ = 0;
                     footerNotice_.clear();
+                    invalidateDirtyCache();
                     relayoutAndRepaint();
                 }
             }

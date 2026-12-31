@@ -111,6 +111,50 @@ def run_windows_vcvars(commands: list[str], cwd: Path = ROOT) -> int:
     return proc.returncode
 
 
+def pick_windows_generator(vcvars: Path | None) -> str:
+    if shutil.which("ninja"):
+        return "Ninja"
+    if vcvars is not None:
+        vs_root = vcvars.parent.parent.parent.parent
+        vs_ninja = vs_root / "Common7" / "IDE" / "CommonExtensions" / "Microsoft" / "CMake" / "Ninja" / "ninja.exe"
+        if vs_ninja.exists():
+            return "Ninja"
+    return "NMake Makefiles"
+
+
+def reset_cmake_metadata_if_generator_changed(build_dir: Path, generator: str) -> bool:
+    """Return True if configure is required; wipe stale CMake cache metadata on generator switch."""
+    cache_path = build_dir / "CMakeCache.txt"
+    if not cache_path.exists():
+        return True
+    cache_text = cache_path.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.+)$", cache_text, flags=re.MULTILINE)
+    cached_gen = m.group(1).strip() if m else ""
+    if cached_gen and cached_gen != generator:
+        print(f"Switching CMake generator ({cached_gen} -> {generator})...")
+        for name in ("CMakeCache.txt", "CMakeFiles", "Makefile", "cmake_install.cmake", "build.ninja", ".ninja_deps", ".ninja_log", "CTestTestfile.cmake"):
+            p = build_dir / name
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+            elif p.exists():
+                p.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def is_cmake_already_configured(build_dir: Path, generator: str, config: str, app_flag: str) -> bool:
+    cache_path = build_dir / "CMakeCache.txt"
+    manifest = build_dir / ("build.ninja" if generator == "Ninja" else "Makefile")
+    if not cache_path.exists() or not manifest.exists():
+        return False
+    cache_text = cache_path.read_text(encoding="utf-8", errors="replace")
+    return (
+        re.search(rf"^CMAKE_GENERATOR:INTERNAL={re.escape(generator)}\r?$", cache_text, re.MULTILINE) is not None
+        and re.search(rf"^CMAKE_BUILD_TYPE:STRING={re.escape(config)}\r?$", cache_text, re.MULTILINE) is not None
+        and re.search(rf"^HOVERDICT_BUILD_APP:BOOL={re.escape(app_flag)}\r?$", cache_text, re.MULTILINE) is not None
+    )
+
+
 def pick_unix_generator() -> str:
     return "Ninja" if shutil.which("ninja") else "Unix Makefiles"
 
@@ -225,7 +269,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         if not vcvars:
             ok = False
         else:
-            run_windows_vcvars(["cmake --version", "where cl", "where nmake"])
+            run_windows_vcvars(["cmake --version", "where cl", "where ninja"])
         rel_dir = ROOT / "release"
         print(f"release/:     {'present' if rel_dir.exists() else 'not created'}")
         print(f"  ecdict:     {'OK' if (rel_dir / 'dicts' / 'ecdict.hdict').exists() else 'missing'}")
@@ -252,7 +296,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
-def do_build(config: str, build_dir: Path, clean: bool, core_only: bool, stage: bool) -> int:
+def do_build(config: str, build_dir: Path, clean: bool, core_only: bool, stage: bool, include_tests: bool = False) -> int:
     stop_running_hoverdict()
 
     if clean and build_dir.exists():
@@ -262,14 +306,21 @@ def do_build(config: str, build_dir: Path, clean: bool, core_only: bool, stage: 
     app_flag = "OFF" if core_only else "ON"
 
     if SYSTEM == "Windows":
-        clean_stale_msvc_objects(build_dir)
-        configure = (
-            f'cmake -S "{ROOT}" -B "{build_dir}" -G "NMake Makefiles" '
-            f'-DCMAKE_BUILD_TYPE={config} -DHOVERDICT_BUILD_APP={app_flag}'
-        )
-        build_cmd = f'cmake --build "{build_dir}"'
-        print_banner(f"Configuring & Building ({config}, core_only={core_only})")
-        rc = run_windows_vcvars([configure, build_cmd])
+        vcvars = find_vs_vcvars()
+        gen = pick_windows_generator(vcvars)
+        reset_cmake_metadata_if_generator_changed(build_dir, gen)
+        if gen == "NMake Makefiles":
+            clean_stale_msvc_objects(build_dir)
+        targets = "hoverdict_tests" if core_only else ("HoverDict hoverdict_tests" if include_tests else "HoverDict")
+        cmds: list[str] = []
+        if not is_cmake_already_configured(build_dir, gen, config, app_flag):
+            cmds.append(
+                f'cmake -S "{ROOT}" -B "{build_dir}" -G "{gen}" '
+                f'-DCMAKE_BUILD_TYPE={config} -DHOVERDICT_BUILD_APP={app_flag}'
+            )
+        cmds.append(f'cmake --build "{build_dir}" --target {targets}')
+        print_banner(f"Building ({config}, {gen}, core_only={core_only})")
+        rc = run_windows_vcvars(cmds)
         if rc != 0:
             return rc
         if stage and not core_only:
@@ -278,19 +329,22 @@ def do_build(config: str, build_dir: Path, clean: bool, core_only: bool, stage: 
 
     if SYSTEM == "Darwin":
         gen = pick_unix_generator()
-        print_banner(f"Configuring & Building macOS ({config}, {gen}, core_only={core_only})")
-        cfg_cmd = [
-            "cmake",
-            "-S", str(ROOT),
-            "-B", str(build_dir),
-            "-G", gen,
-            f"-DCMAKE_BUILD_TYPE={config}",
-            f"-DHOVERDICT_BUILD_APP={app_flag}",
-        ]
-        if subprocess.run(cfg_cmd, cwd=str(ROOT)).returncode != 0:
-            return 1
+        reset_cmake_metadata_if_generator_changed(build_dir, gen)
+        print_banner(f"Building macOS ({config}, {gen}, core_only={core_only})")
+        if not is_cmake_already_configured(build_dir, gen, config, app_flag):
+            cfg_cmd = [
+                "cmake",
+                "-S", str(ROOT),
+                "-B", str(build_dir),
+                "-G", gen,
+                f"-DCMAKE_BUILD_TYPE={config}",
+                f"-DHOVERDICT_BUILD_APP={app_flag}",
+            ]
+            if subprocess.run(cfg_cmd, cwd=str(ROOT)).returncode != 0:
+                return 1
         jobs = str(max(2, os.cpu_count() or 4))
-        bld_cmd = ["cmake", "--build", str(build_dir), "--parallel", jobs]
+        targets = ["hoverdict_tests"] if core_only else (["HoverDict", "hoverdict_tests"] if include_tests else ["HoverDict"])
+        bld_cmd = ["cmake", "--build", str(build_dir), "--parallel", jobs, "--target"] + targets
         if subprocess.run(bld_cmd, cwd=str(ROOT)).returncode != 0:
             return 1
         app_bundle = build_dir / "HoverDict.app"
@@ -305,7 +359,12 @@ def do_build(config: str, build_dir: Path, clean: bool, core_only: bool, stage: 
     return 1
 
 
-def do_test(build_dir: Path) -> int:
+def do_test(build_dir: Path, test_filter: str = "") -> int:
+    if test_filter:
+        print_banner(f"Running Filtered HoverDict Tests (--filter={test_filter})")
+        exe_name = "hoverdict_tests.exe" if SYSTEM == "Windows" else "hoverdict_tests"
+        proc = subprocess.run([str(build_dir / exe_name), f"--filter={test_filter}"], cwd=str(ROOT))
+        return proc.returncode
     print_banner("Running HoverDict Unit Tests (CTest)")
     if SYSTEM == "Windows":
         rc = run_windows_vcvars([f'ctest --test-dir "{build_dir}" --output-on-failure -V'])
@@ -314,7 +373,7 @@ def do_test(build_dir: Path) -> int:
     return proc.returncode
 
 
-def do_qa(build_dir: Path) -> int:
+def do_qa(build_dir: Path, smoke: bool = False, qa_filter: str = "") -> int:
     if SYSTEM != "Windows":
         print("Live GUI QA runner is currently implemented for Windows only; run `test` for cross-platform core tests.")
         return 0
@@ -326,8 +385,13 @@ def do_qa(build_dir: Path) -> int:
         return 1
     qa_dir = build_dir / "qa_out"
     qa_dir.mkdir(parents=True, exist_ok=True)
-    print_banner("Running Live QA & Anti-Freeze Suite")
-    proc = subprocess.run([str(rel_exe), "--qa-test", str(qa_dir)], cwd=str(rel_dir))
+    cmd = [str(rel_exe), "--qa-test", str(qa_dir)]
+    if smoke:
+        cmd.append("--qa-smoke")
+    if qa_filter:
+        cmd.append(f"--qa-filter={qa_filter}")
+    print_banner("Running Fast Smoke QA" if smoke else "Running Live QA & Anti-Freeze Suite")
+    proc = subprocess.run(cmd, cwd=str(rel_dir))
     report = qa_dir / "qa_report.txt"
     if report.exists():
         print(report.read_text(encoding="utf-8", errors="replace"))
@@ -354,6 +418,12 @@ def main() -> int:
         p.add_argument("--clean", action="store_true", help="Remove build directory before configuring")
         if name == "test":
             p.add_argument("--no-build", action="store_true", help="Skip build step before running tests")
+            p.add_argument("--filter", default="", help="Substring filter passed to hoverdict_tests --filter=")
+        if name == "all":
+            p.add_argument("--filter", default="", help="Substring filter passed to hoverdict_tests --filter=")
+        if name == "qa":
+            p.add_argument("--smoke", action="store_true", help="Run fast isolated hidden-desktop smoke QA (~2-3s)")
+            p.add_argument("--filter", default="", help="Comma-separated QA section filter")
         if name in ("build", "all"):
             p.add_argument("--no-stage", action="store_true", help="Do not copy HoverDict.exe into release/")
 
@@ -373,23 +443,23 @@ def main() -> int:
         return 0
 
     if args.command == "build":
-        return do_build(args.config, build_dir, args.clean, args.core_only, not args.no_stage)
+        return do_build(args.config, build_dir, args.clean, args.core_only, not args.no_stage, include_tests=False)
 
     if args.command == "test":
         if not args.no_build:
-            rc = do_build(args.config, build_dir, args.clean, args.core_only, stage=False)
+            rc = do_build(args.config, build_dir, args.clean, args.core_only, stage=False, include_tests=True)
             if rc != 0:
                 return rc
-        return do_test(build_dir)
+        return do_test(build_dir, args.filter)
 
     if args.command == "all":
-        rc = do_build(args.config, build_dir, args.clean, args.core_only, not args.no_stage)
+        rc = do_build(args.config, build_dir, args.clean, args.core_only, not args.no_stage, include_tests=True)
         if rc != 0:
             return rc
-        return do_test(build_dir)
+        return do_test(build_dir, args.filter)
 
     if args.command == "qa":
-        return do_qa(build_dir)
+        return do_qa(build_dir, args.smoke, args.filter)
 
     return 1
 

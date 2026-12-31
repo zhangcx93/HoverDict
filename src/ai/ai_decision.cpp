@@ -131,6 +131,27 @@ std::string buildGeminiDecisionsUrl(const std::string& endpoint) {
     return origin + "/v1beta/decisions";
 }
 
+bool isBailianDecisionsTarget(const std::string& endpoint, const std::string& model) {
+    if (detectCloudConnector(endpoint) != CloudConnectorKind::Bailian) return false;
+    const ParsedEndpointUrl p = parseEndpointUrl(normalizeEndpointUrl(endpoint));
+    // `/compatible-mode/v1/systemone` is served on workspace MaaS hosts (`*.maas.aliyuncs.com`) or explicit `/systemone`.
+    const bool workspaceOrExplicit =
+        p.pathLower.find("/systemone") != std::string::npos ||
+        (p.hostLower.size() >= 18 && p.hostLower.find(".maas.aliyuncs.com") != std::string::npos) ||
+        isLocalEndpointUrl(endpoint);
+    if (!workspaceOrExplicit) return false;
+    std::string low = toLowerAscii(cleanModelId(model));
+    return low.find("decision") != std::string::npos;
+}
+
+std::string buildBailianDecisionsUrl(const std::string& endpoint) {
+    std::string ep = normalizeEndpointUrl(endpoint);
+    if (ep.find("/compatible-mode/v1/systemone") != std::string::npos) return ep;
+    std::string origin = parseEndpointUrl(ep).origin;
+    if (origin.empty()) origin = "https://dashscope.aliyuncs.com";
+    return origin + "/compatible-mode/v1/systemone";
+}
+
 std::vector<SenseCandidate> extractSenseCandidatesFromDict(const DictEntry& entry,
                                                            const std::string& targetLanguage,
                                                            size_t maxCount) {
@@ -366,7 +387,154 @@ bool parseGeminiHoverDecisionResponse(const std::string& body,
     return true;
 }
 
+std::string buildBailianHoverDecisionPayloadJson(const std::string& model,
+                                                 const HoverDecisionInput& in) {
+    // Bailian's `/compatible-mode/v1/systemone` (`decision-model`) uses the exact same `questions`
+    // (`choice` / `noul`) & `answers` probability contract as Gemini Decisions, taking `"state"` instead of `"input"`.
+    HoverDecisionInput textOnlyIn = in;
+    textOnlyIn.jpegImage = nullptr;
+    JsonValue gem;
+    if (!JsonValue::parse(buildGeminiHoverDecisionPayloadJson(model, textOnlyIn), gem) || !gem.isObject()) {
+        return "{}";
+    }
+    JsonValue payload = JsonValue::object();
+    payload["model"] = cleanModelId(model);
+    payload["state"] = buildDecisionContextText(in);
+    payload["questions"] = gem.get("questions");
+    return payload.dump();
+}
+
+bool parseBailianLogprobsDecisionResponse(const std::string& body,
+                                          size_t senseCount,
+                                          bool expectOcrToken,
+                                          HoverDecisionResult& out) {
+    JsonValue root;
+    if (!JsonValue::parse(body, root) || !root.isObject()) return false;
+    if (root.get("usage").isObject()) {
+        const auto& u = root.get("usage");
+        out.inputTokens = u.get("prompt_tokens").asInt(u.get("total_tokens").asInt(0));
+    }
+    const auto& choices = root.get("choices");
+    if (!choices.isArray() || choices.asArray().empty() || !choices.asArray()[0].isObject()) return false;
+    const auto& ch0 = choices.asArray()[0];
+    const std::string content = trimAscii(stripThinkBlocks(ch0.get("message").get("content").asString()));
+    if (content.empty()) return false;
+
+    struct TokProb { std::string tok; double prob = 0.90; };
+    std::vector<TokProb> toks;
+    const auto& lpContent = ch0.get("logprobs").get("content");
+    if (lpContent.isArray()) {
+        for (const auto& item : lpContent.asArray()) {
+            if (!item.isObject()) continue;
+            std::string t = trimAscii(item.get("token").asString());
+            if (t.empty()) continue;
+            double lp = item.get("logprob").asDouble(-0.10536);
+            double p = (lp <= -50.0) ? 0.0 : std::clamp(std::exp(lp), 0.0, 1.0);
+            toks.push_back({ std::move(t), p });
+        }
+    }
+    if (toks.empty()) {
+        size_t pos = 0;
+        while (pos < content.size()) {
+            while (pos < content.size() && content[pos] <= ' ') ++pos;
+            size_t end = pos;
+            while (end < content.size() && content[end] > ' ') ++end;
+            if (end > pos) toks.push_back({ content.substr(pos, end - pos), 0.90 });
+            pos = end;
+        }
+    }
+    if (toks.size() < 3) return false;
+
+    // Token 0: 0-based sense index ("0".."9") or "N" when no sense fits
+    if (senseCount > 0 && toks[0].tok != "N" && toks[0].tok != "n" && toks[0].tok != "-1") {
+        char* endp = nullptr;
+        long idx = std::strtol(toks[0].tok.c_str(), &endp, 10);
+        if (endp && *endp == '\0' && idx >= 0 && static_cast<size_t>(idx) < senseCount) {
+            out.chosenSenseIndex = static_cast<int>(idx);
+            out.senseConfidence = std::clamp(toks[0].prob, 0.5, 1.0);
+        }
+    }
+
+    auto readYN = [](const TokProb& tp, bool& outHas, bool& outVal, double& outProb) {
+        if (tp.tok.empty()) return false;
+        const char c = tp.tok[0];
+        if (c != 'Y' && c != 'y' && c != 'N' && c != 'n') return false;
+        outVal = (c == 'Y' || c == 'y');
+        const double p = std::clamp(tp.prob, 0.5, 1.0);
+        outProb = outVal ? p : (1.0 - p);
+        outHas = true;
+        return true;
+    };
+
+    if (!readYN(toks[1], out.hasInSentence, out.inSentence, out.inSentenceProb)) return false;
+    if (!readYN(toks[2], out.hasAlreadyTargetLang, out.alreadyTargetLang, out.alreadyTargetProb)) return false;
+    if (expectOcrToken && toks.size() >= 4) {
+        readYN(toks[3], out.hasOcrMatchesPixels, out.ocrMatchesPixels, out.ocrMatchesProb);
+    }
+    out.ok = true;
+    return true;
+}
+
 namespace {
+
+HoverDecisionResult runBailianLogprobsDecision(const std::string& endpoint,
+                                               const std::string& model,
+                                               const std::string& apiKey,
+                                               const HoverDecisionInput& in,
+                                               int timeoutMs,
+                                               const std::atomic<bool>* cancelFlag) {
+    HoverDecisionResult res;
+    const uint64_t t0 = platform::monotonicMs();
+    const bool attachImg = (in.jpegImage && !in.jpegImage->empty() &&
+                            endpointModelSupportsVision(endpoint, model));
+
+    std::string sys =
+        "Fast hover-dictionary classifier. Output ONLY 4 space-separated tokens: "
+        "<SENSE> <IN_SENT> <SAME_LANG> <OCR_OK>\n"
+        "- <SENSE>: 0-based matching sense index (0, 1, ...), or N if none fit.\n"
+        "- <IN_SENT>: Y if target word sits in a grammatical sentence/clause, N if standalone UI label/button.\n"
+        "- <SAME_LANG>: Y if context is already primarily in Target language, else N.\n"
+        "- <OCR_OK>: Y if target word matches the red-framed screenshot characters, else N.";
+
+    std::string usr = buildDecisionContextText(in);
+    usr += "\nTarget language: " + in.targetLanguage;
+    if (!in.senses.empty()) {
+        usr += "\nCandidate senses:";
+        for (size_t i = 0; i < in.senses.size(); ++i) {
+            usr += "\n" + std::to_string(i) + ": " + formatChosenSenseMeaning(in.senses[i]);
+        }
+    }
+
+    ChatCallRequest req;
+    req.endpoint = endpoint;
+    req.model = model;
+    req.apiKey = apiKey;
+    req.systemPrompt = std::move(sys);
+    req.userText = std::move(usr);
+    req.jpegImage = attachImg ? in.jpegImage : nullptr;
+    req.maxTokens = 8;
+    req.schema = AiJsonSchemaKind::None;
+    req.imageDetail = attachImg ? "low" : nullptr;
+
+    JsonValue payload = buildOpenAiCompatiblePayload(req, CloudConnectorKind::Bailian);
+    payload["temperature"] = 0.0;
+    payload["logprobs"] = true;
+    payload["top_logprobs"] = 5;
+
+    const std::string url = normalizeOpenAiChatUrl(endpoint);
+    const int effTimeout = std::min(std::max(2500, timeoutMs), 8000);
+    HttpResponse resp = httpPostJson(url, payload.dump(), apiKey, effTimeout, cancelFlag);
+    res.elapsedMs = static_cast<double>(platform::monotonicMs() - t0);
+    if (!resp.ok()) {
+        res.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
+        return res;
+    }
+    if (parseBailianLogprobsDecisionResponse(resp.body, in.senses.size(), attachImg, res)) {
+        return res;
+    }
+    res.error = "Invalid Bailian logprobs classifier output";
+    return res;
+}
 
 HoverDecisionResult runGenericClassifierDecision(const std::string& endpoint,
                                                  const std::string& model,
@@ -426,12 +594,12 @@ HoverDecisionResult runGenericClassifierDecision(const std::string& endpoint,
     if (obj.has("in_sentence") && obj.get("in_sentence").isBool()) {
         res.hasInSentence = true;
         res.inSentence = obj.get("in_sentence").asBool(false);
-        res.inSentenceProb = res.inSentence ? 0.90 : 0.10;
+        res.inSentenceProb = res.inSentence ? 0.95 : 0.04;
     }
     if (obj.has("already_target_lang") && obj.get("already_target_lang").isBool()) {
         res.hasAlreadyTargetLang = true;
         res.alreadyTargetLang = obj.get("already_target_lang").asBool(false);
-        res.alreadyTargetProb = res.alreadyTargetLang ? 0.90 : 0.10;
+        res.alreadyTargetProb = res.alreadyTargetLang ? 0.95 : 0.04;
     }
     if (in.jpegImage && !in.jpegImage->empty() &&
         obj.has("ocr_matches_pixels") && obj.get("ocr_matches_pixels").isBool()) {
@@ -461,6 +629,30 @@ HoverDecisionResult runHoverDecision(const std::string& endpoint,
         return res;
     }
 
+    if (isBailianDecisionsTarget(endpoint, model)) {
+        const uint64_t t0 = platform::monotonicMs();
+        const std::string url = buildBailianDecisionsUrl(endpoint);
+        const std::string bodyJson = buildBailianHoverDecisionPayloadJson(model, in);
+        const int effTimeout = std::min(std::max(2500, timeoutMs), 8000);
+        HttpResponse resp = httpPostJson(url, bodyJson, apiKey, effTimeout, cancelFlag);
+        res.elapsedMs = static_cast<double>(platform::monotonicMs() - t0);
+        if (!resp.ok()) {
+            res.error = !resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body);
+            return res;
+        }
+        parseGeminiHoverDecisionResponse(resp.body, in.senses.size(), res);
+        return res;
+    }
+
+    if (detectCloudConnector(endpoint) == CloudConnectorKind::Bailian) {
+        HoverDecisionResult lpRes = runBailianLogprobsDecision(endpoint, model, apiKey, in, timeoutMs, cancelFlag);
+        if (lpRes.ok || isFatalSameEndpointError(lpRes.error) ||
+            (cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
+            return lpRes;
+        }
+        return runGenericClassifierDecision(endpoint, model, apiKey, in, timeoutMs, cancelFlag);
+    }
+
     if (!isGeminiDecisionsTarget(endpoint, model)) {
         return runGenericClassifierDecision(endpoint, model, apiKey, in, timeoutMs, cancelFlag);
     }
@@ -488,6 +680,27 @@ bool testDecisionConnection(const std::string& endpoint,
                             std::string& outMessage,
                             const std::atomic<bool>* cancelFlag,
                             int timeoutMs) {
+    if (isBailianDecisionsTarget(endpoint, model)) {
+        const uint64_t t0 = platform::monotonicMs();
+        JsonValue q = JsonValue::object();
+        q["type"] = "noul";
+        q["instructions"] = "Is this a ping?";
+        JsonValue qs = JsonValue::object();
+        qs["ping"] = std::move(q);
+        JsonValue payload = JsonValue::object();
+        payload["model"] = cleanModelId(model);
+        payload["state"] = "ping";
+        payload["questions"] = std::move(qs);
+        HttpResponse resp = httpPostJson(buildBailianDecisionsUrl(endpoint), payload.dump(),
+                                         apiKey, std::max(3000, timeoutMs), cancelFlag);
+        int ms = static_cast<int>(platform::monotonicMs() - t0);
+        if (resp.ok()) {
+            outMessage = "Connected (" + std::to_string(ms) + " ms)";
+            return true;
+        }
+        outMessage = "Failed: " + (!resp.error.empty() ? resp.error : extractApiErrorMessage(resp.statusCode, resp.body));
+        return false;
+    }
     if (!isGeminiDecisionsTarget(endpoint, model)) {
         return AiClient::testConnection(endpoint, model, apiKey, outMessage, cancelFlag, timeoutMs);
     }

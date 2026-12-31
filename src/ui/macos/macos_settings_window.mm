@@ -4,6 +4,7 @@
 #include "ai/ai_decision.h"
 #include "ai/local_runtime.h"
 #include "audio/tts_cloud.h"
+#include "audio/tts_voices.h"
 #include "caption/caption_client.h"
 #include "capture/macos/screen_capture_mac.h"
 #include "common/config.h"
@@ -97,6 +98,14 @@
 - (void)onSourceLangToggle:(id)sender;
 - (void)onAccentChanged:(id)sender;
 - (void)onTtsProviderChanged:(id)sender;
+- (void)onOpenVoicePopover:(id)sender;
+- (void)onVoiceDemoLangChanged:(id)sender;
+- (void)onVoicePreviewCurrent:(id)sender;
+- (void)onVoicePopoverSelectRow:(id)sender;
+- (void)onVoicePopoverPlayRow:(id)sender;
+- (void)onTtsSpeedChanged:(id)sender;
+- (void)onTtsPitchChanged:(id)sender;
+- (void)onTtsStyleChanged:(id)sender;
 - (void)onOpenSetupGuide:(id)sender;
 - (void)onDictMatchModeChanged:(id)sender;
 - (void)onAddDictFile:(id)sender;
@@ -285,6 +294,16 @@ struct MacSettingsWindow::Impl {
     // Tab 1: Languages
     NSSwitch* autoReadSw = nil;
 
+    // Voice Selector Popover & Inline Preview Controls (shared across Languages & AI Setup tabs)
+    NSPopover* voicePopover = nil;
+    NSScrollView* voicePopoverScroll = nil;
+    NSLayoutConstraint* voicePopoverDocWidthConstraint = nil;
+    NSPopUpButton* voicePopoverDemoPop = nil;
+    NSTextField* voicePopoverErrorLbl = nil;
+    NSMutableArray<NSButton*>* voicePopoverPlayBtns = nil;
+    NSButton* voiceInlineTryBtn = nil;
+    NSPopover* voiceErrorPopover = nil;
+
     // Tab 2: AI Setup
     NSPopUpButton* visionModelPop = nil;
     NSPopUpButton* transModelPop = nil;
@@ -367,9 +386,6 @@ struct MacSettingsWindow::Impl {
 
     AppConfig draft{};
     AppConfig lastApplied{};
-    bool hasSavedCustomCloud = false;
-    std::string savedCustomEp, savedCustomModel, savedCustomTransModel, savedCustomDecisionModel;
-    bool savedCustomFast = false;
     ModelManager* modelMgr = nullptr;
     DictDownloader* dictDl = nullptr;
     UpdateManager* updateMgr = nullptr;
@@ -378,8 +394,24 @@ struct MacSettingsWindow::Impl {
     BeforeDeleteModelCallback onBeforeDelete;
     OpenOnboardingCallback onOpenOnboarding;
     ApplyUpdateRestartCallback onApplyUpdateAndRestart;
+    PreviewTtsCallback onPreviewTts;
+    CancelPreviewTtsCallback onCancelPreviewTts;
     std::function<void()> onClosed;
     bool open = false;
+
+    std::vector<SystemTtsVoiceInfo> cachedOsVoices;
+    bool osVoicesLoaded = false;
+    bool osVoicesScanning = false;
+    std::vector<TtsVoiceOption> geminiDiscoveredVoices;
+    std::string geminiVoicesCacheKey;
+    std::vector<TtsVoiceOption> voicePopoverOptions;
+    std::vector<TtsDemoSample> voicePopoverDemos;
+    std::string activeDemoLangCode;
+    uint64_t activePreviewGen = 0;
+    bool previewPlaying = false;
+    bool previewLoading = false;
+    std::string previewVoiceId;
+    std::string previewErrorText;
 
     int activeTab = 0;       // 0=General, 1=Languages, 2=AI Setup, 3=Offline Dictionaries, 4=About
     int libSubtab = 0;       // 0=Installed, 1=Official Catalog, 2=Hugging Face
@@ -447,6 +479,15 @@ struct MacSettingsWindow::Impl {
         }
         if (dictSearchField) dictSearchField.delegate = nil;
         if (sysDictSearchField) sysDictSearchField.delegate = nil;
+        if (voicePopover) {
+            [voicePopover close];
+            voicePopover = nil;
+        }
+        if (voiceErrorPopover) {
+            [voiceErrorPopover close];
+            voiceErrorPopover = nil;
+        }
+        if (onCancelPreviewTts) onCancelPreviewTts();
         if (sysDictWindow) {
             sysDictWindow.delegate = nil;
             [sysDictWindow orderOut:nil];
@@ -535,8 +576,10 @@ struct MacSettingsWindow::Impl {
             permSummaryLbl = nil;
         } else if (tab == 1) {
             autoReadSw = nil;
+            voiceInlineTryBtn = nil;
         } else if (tab == 2) {
             ttsCloudModelTf = ttsCloudVoiceTf = nil;
+            voiceInlineTryBtn = nil;
             visionModelPop = transModelPop = speechModelPop = ttsModelPop = geminiTransModelPop = nil;
             hwSummaryLbl = aiTestStatusLbl = nil;
             aiTestStatusRow = nil;
@@ -809,14 +852,17 @@ struct MacSettingsWindow::Impl {
             if (draft.ai.effectiveProvider() == AiProvider::CloudApi) {
                 if (cloudKeyTf) draft.ai.cloudApiKey = trimAscii(macui::utf8FromNs(cloudKeyTf.stringValue));
                 if (cloudVisionSw) draft.ai.cloudVisionEnabled = (cloudVisionSw.state == NSControlStateValueOn);
-                if (ttsCloudModelTf) draft.ttsCloudModel = trimAscii(macui::utf8FromNs(ttsCloudModelTf.stringValue));
-                if (ttsCloudVoiceTf) draft.ttsCloudVoice = trimAscii(macui::utf8FromNs(ttsCloudVoiceTf.stringValue));
                 const CloudApiMode cm = inferCloudApiMode(draft.ai);
                 if (cm != CloudApiMode::Custom) {
                     if (!draft.ai.cloudApiMode.empty() || !draft.ai.cloudApiKey.empty()) {
                         applyOfficialCloudApiMode(draft.ai, cm);
                     }
+                    if (!officialCloudModeHasTranslateOptions(cm)) {
+                        draft.captionUseLiveTranslate = false;
+                    }
                 } else {
+                    if (ttsCloudModelTf) draft.ttsCloudModel = trimAscii(macui::utf8FromNs(ttsCloudModelTf.stringValue));
+                    if (ttsCloudVoiceTf) draft.ttsCloudVoice = trimAscii(macui::utf8FromNs(ttsCloudVoiceTf.stringValue));
                     if (cloudEndpointTf) draft.ai.cloudEndpoint = trimAscii(macui::utf8FromNs(cloudEndpointTf.stringValue));
                     if (cloudModelTf) draft.ai.cloudModel = trimAscii(macui::utf8FromNs(cloudModelTf.stringValue));
                     if (cloudFastSw) draft.ai.cloudFastPipeline = (cloudFastSw.state == NSControlStateValueOn);
@@ -824,14 +870,10 @@ struct MacSettingsWindow::Impl {
                     if (cloudDecisionModelTf) draft.ai.cloudDecisionModel = trimAscii(macui::utf8FromNs(cloudDecisionModelTf.stringValue));
                     if (cloudEndpointTf || cloudModelTf) {
                         draft.ai.cloudApiMode = "custom";
-                        hasSavedCustomCloud = true;
-                        savedCustomEp = draft.ai.cloudEndpoint;
-                        savedCustomModel = draft.ai.cloudModel;
-                        savedCustomFast = draft.ai.cloudFastPipeline;
-                        savedCustomTransModel = draft.ai.cloudTranslateModel;
-                        savedCustomDecisionModel = draft.ai.cloudDecisionModel;
                     }
+                    draft.captionUseLiveTranslate = false;
                 }
+                stashCloudProfile(draft, cm);
             }
         } else if (activeTab == 4) {
             if (autoCheckUpdatesSw) draft.autoCheckUpdates = (autoCheckUpdatesSw.state == NSControlStateValueOn);
@@ -1591,6 +1633,621 @@ struct MacSettingsWindow::Impl {
     }
 
     // -----------------------------------------------------------------------
+    // Platform-specific TTS Voice Selector & Trial Demo Popover (Native macOS)
+    // -----------------------------------------------------------------------
+    TtsVoicePlatform activeVoicePlatform() const {
+        return resolveActiveTtsVoicePlatform(draft, installedModels);
+    }
+
+    std::string localizedVoicePlatformLabelUtf8(TtsVoicePlatform plat) const {
+        UiLang lang = currentLang();
+        switch (plat) {
+            case TtsVoicePlatform::SystemOs:        return trUtf8(lang, StrId::SetTtsEngineSystem);
+            case TtsVoicePlatform::GeminiOfficial:  return trUtf8(lang, StrId::SetCloudModeGemini);
+            case TtsVoicePlatform::BailianOfficial: return trUtf8(lang, StrId::SetCloudModeBailian);
+            case TtsVoicePlatform::OpenAiOfficial:  return trUtf8(lang, StrId::SetCloudModeOpenAi);
+            case TtsVoicePlatform::CloudCustom:     return trUtf8(lang, StrId::SetCloudModeCustom);
+            case TtsVoicePlatform::LocalKokoro:     return "Kokoro 82M";
+            case TtsVoicePlatform::LocalLfmAudio:   return "LFM3-Audio 2B";
+            case TtsVoicePlatform::LocalTinyVoca:   return "Tiny-Voca 4.5M";
+            case TtsVoicePlatform::LocalGeneric: {
+                for (const auto& tm : ttsModels) {
+                    if (tm.id == draft.ai.activeTtsModelId) return tm.displayName;
+                }
+                return trUtf8(lang, StrId::SetRoleTts);
+            }
+            case TtsVoicePlatform::ExternalApi:     return trUtf8(lang, StrId::SetExtEngineApi);
+        }
+        return trUtf8(lang, StrId::SetTtsEngineSystem);
+    }
+
+    std::string localizedVoiceDisplayTitleUtf8(TtsVoicePlatform plat, const TtsVoiceOption& opt) const {
+        UiLang lang = currentLang();
+        if (opt.isAuto || opt.id.empty()) {
+            if (plat == TtsVoicePlatform::SystemOs)        return trUtf8(lang, StrId::SetVoiceAutoSystem);
+            if (plat == TtsVoicePlatform::BailianOfficial) return trUtf8(lang, StrId::SetVoiceAutoBailian);
+            if (plat == TtsVoicePlatform::LocalKokoro)     return trUtf8(lang, StrId::SetVoiceAutoKokoro);
+            return trUtf8(lang, StrId::Auto);
+        }
+        return opt.displayName;
+    }
+
+    std::vector<TtsVoiceOption> currentPlatformVoiceOptions(TtsVoicePlatform plat) const {
+        switch (plat) {
+            case TtsVoicePlatform::SystemOs:
+                return buildSystemTtsVoiceOptions(cachedOsVoices);
+            case TtsVoicePlatform::GeminiOfficial:
+                return geminiDiscoveredVoices.empty() ? officialGeminiTtsVoices() : geminiDiscoveredVoices;
+            case TtsVoicePlatform::BailianOfficial:
+                return officialBailianTtsVoices();
+            case TtsVoicePlatform::OpenAiOfficial:
+                return officialOpenAiTtsVoices();
+            case TtsVoicePlatform::CloudCustom:
+                return presetVoicesForEndpointAndModel(draft.ai.cloudEndpoint, draft.ttsCloudModel);
+            case TtsVoicePlatform::LocalKokoro:
+                return localTtsVoicesForFamily(LocalTtsFamily::Kokoro);
+            case TtsVoicePlatform::LocalLfmAudio:
+                return localTtsVoicesForFamily(LocalTtsFamily::LfmAudio);
+            case TtsVoicePlatform::LocalTinyVoca:
+                return localTtsVoicesForFamily(LocalTtsFamily::TinyVoca);
+            case TtsVoicePlatform::LocalGeneric:
+                return localTtsVoicesForFamily(LocalTtsFamily::GenericLlamaTts);
+            case TtsVoicePlatform::ExternalApi:
+                return presetVoicesForEndpointAndModel(draft.ai.effectiveExternalTtsEndpoint(),
+                                                       draft.ai.externalTtsModel);
+        }
+        return {};
+    }
+
+    std::string resolvedDemoLangForVoice(TtsVoicePlatform plat, const std::string& voiceId) const {
+        const auto opts = currentPlatformVoiceOptions(plat);
+        const auto* vo = findTtsVoiceOption(opts, voiceId);
+        const auto samples = demoSamplesForContext(draft, plat, voiceId, vo ? vo->languageTag : "");
+        if (!activeDemoLangCode.empty()) {
+            for (const auto& s : samples) {
+                if (asciiCaseInsensitiveEquals(s.langCode, activeDemoLangCode)) return s.langCode;
+            }
+        }
+        return samples.empty() ? "en-US" : samples[0].langCode;
+    }
+
+    void refreshOsVoicesAsync() {
+        if (osVoicesLoaded || osVoicesScanning) return;
+        osVoicesScanning = true;
+        auto token = aliveToken;
+        Impl* self = this;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            std::vector<SystemTtsVoiceInfo> list = enumerateSystemTtsVoices();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!token->load(std::memory_order_acquire)) return;
+                self->cachedOsVoices = std::move(list);
+                self->osVoicesLoaded = true;
+                self->osVoicesScanning = false;
+                if (self->voicePopover && self->voicePopover.isShown &&
+                    self->activeVoicePlatform() == TtsVoicePlatform::SystemOs) {
+                    self->rebuildVoicePopoverList();
+                }
+                self->tabDirty[1] = true;
+                self->tabDirty[2] = true;
+            });
+        });
+    }
+
+    void refreshGeminiVoicesAsyncIfNeeded() {
+        if (draft.ai.effectiveProvider() != AiProvider::CloudApi ||
+            inferCloudApiMode(draft.ai) != CloudApiMode::GeminiOfficial) {
+            return;
+        }
+        const std::string ep = trimAscii(draft.ai.cloudEndpoint);
+        const std::string key = trimAscii(draft.ai.cloudApiKey);
+        if (key.empty()) return;
+        const std::string cacheKey = ep + "|" + key;
+        if (cacheKey == geminiVoicesCacheKey) return;
+        geminiVoicesCacheKey = cacheKey;
+        auto token = aliveToken;
+        Impl* self = this;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            std::vector<TtsVoiceOption> merged = fetchGeminiVoicesFromApi(ep, key, nullptr, 6000);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!token->load(std::memory_order_acquire) || self->geminiVoicesCacheKey != cacheKey) return;
+                if (!merged.empty()) {
+                    self->geminiDiscoveredVoices = std::move(merged);
+                    if (self->voicePopover && self->voicePopover.isShown &&
+                        self->activeVoicePlatform() == TtsVoicePlatform::GeminiOfficial) {
+                        self->rebuildVoicePopoverList();
+                    }
+                }
+            });
+        });
+    }
+
+    void showVoicePreviewErrorPopover(const std::string& err) {
+        if (err.empty()) return;
+        if (voicePopover && voicePopover.isShown && voicePopoverErrorLbl) {
+            voicePopoverErrorLbl.stringValue = macui::nsFromUtf8(err);
+            voicePopoverErrorLbl.hidden = NO;
+            return;
+        }
+        if (!voiceInlineTryBtn || !voiceInlineTryBtn.window) return;
+        if (voiceErrorPopover && voiceErrorPopover.isShown) [voiceErrorPopover close];
+        NSViewController* vc = [[NSViewController alloc] init];
+        NSView* box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 280, 44)];
+        NSTextField* lbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(err)];
+        lbl.font = macui::uiFont(11.5, NSFontWeightMedium);
+        lbl.textColor = [NSColor systemOrangeColor];
+        lbl.translatesAutoresizingMaskIntoConstraints = NO;
+        [box addSubview:lbl];
+        [NSLayoutConstraint activateConstraints:@[
+            [lbl.topAnchor constraintEqualToAnchor:box.topAnchor constant:8.0],
+            [lbl.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-8.0],
+            [lbl.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:12.0],
+            [lbl.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-12.0],
+            [lbl.widthAnchor constraintLessThanOrEqualToConstant:260.0],
+        ]];
+        vc.view = box;
+        voiceErrorPopover = [[NSPopover alloc] init];
+        voiceErrorPopover.behavior = NSPopoverBehaviorTransient;
+        voiceErrorPopover.contentViewController = vc;
+        [voiceErrorPopover showRelativeToRect:voiceInlineTryBtn.bounds
+                                       ofView:voiceInlineTryBtn
+                                preferredEdge:NSRectEdgeMaxY];
+    }
+
+    std::string localizedTtsStyleLabelUtf8(const std::string& styleKey) const {
+        UiLang lang = currentLang();
+        const std::string k = normalizeTtsStyleKey(styleKey);
+        if (k == "clear")    return trUtf8(lang, StrId::SetTtsStyleClear);
+        if (k == "warm")     return trUtf8(lang, StrId::SetTtsStyleWarm);
+        if (k == "calm")     return trUtf8(lang, StrId::SetTtsStyleCalm);
+        if (k == "cheerful") return trUtf8(lang, StrId::SetTtsStyleCheerful);
+        return trUtf8(lang, StrId::SetTtsStyleDefault);
+    }
+
+    void syncVoicePreviewUi() {
+        UiLang lang = currentLang();
+        const bool active = (previewPlaying || previewLoading);
+        if (voiceInlineTryBtn) {
+            voiceInlineTryBtn.title = macui::nsFromUtf8(trUtf8(lang, active ? StrId::SetBtnVoiceStop : StrId::SetBtnVoiceTry));
+            voiceInlineTryBtn.image = [NSImage imageWithSystemSymbolName:(active ? @"stop.fill" : @"play.fill")
+                                                accessibilityDescription:nil];
+        }
+        if (voicePopoverErrorLbl) {
+            voicePopoverErrorLbl.stringValue = macui::nsFromUtf8(previewErrorText);
+            voicePopoverErrorLbl.hidden = previewErrorText.empty() ? YES : NO;
+        }
+        if (voicePopoverPlayBtns) {
+            for (NSUInteger i = 0; i < voicePopoverPlayBtns.count && i < voicePopoverOptions.size(); ++i) {
+                NSButton* pb = voicePopoverPlayBtns[i];
+                const bool isThis = active && (voicePopoverOptions[i].id == previewVoiceId);
+                NSString* sym = (isThis && previewPlaying) ? @"stop.fill"
+                              : ((isThis && previewLoading) ? @"ellipsis" : @"play.fill");
+                pb.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:nil];
+                pb.contentTintColor = isThis ? [NSColor controlAccentColor] : [NSColor secondaryLabelColor];
+            }
+        }
+    }
+
+    void stopVoicePreview() {
+        ++activePreviewGen;
+        previewPlaying = false;
+        previewLoading = false;
+        previewVoiceId.clear();
+        previewErrorText.clear();
+        if (onCancelPreviewTts) onCancelPreviewTts();
+        syncVoicePreviewUi();
+    }
+
+    void closeVoicePopover() {
+        if (voicePopover && voicePopover.isShown) {
+            [voicePopover close];
+        }
+        if (voiceErrorPopover && voiceErrorPopover.isShown) {
+            [voiceErrorPopover close];
+        }
+    }
+
+    void toggleVoicePreview(const std::string& overrideVoiceId, bool useOverride) {
+        captureCurrentTabInputs();
+        const TtsVoicePlatform plat = activeVoicePlatform();
+        const std::string targetVoice = useOverride ? overrideVoiceId : getConfiguredTtsVoice(draft, plat);
+
+        if ((previewPlaying || previewLoading) && (!useOverride || previewVoiceId == targetVoice)) {
+            stopVoicePreview();
+            return;
+        }
+        if (!onPreviewTts) return;
+
+        const std::string demoLang = resolvedDemoLangForVoice(plat, targetVoice);
+        const TtsDemoSample& sample = findDemoSampleByLangCode(demoLang, draft.ttsAccent);
+
+        TtsPreviewRequest req;
+        req.text = sample.sampleText;
+        req.langHint = sample.langCode;
+        req.accent = (sample.langCode == "en-GB") ? "uk"
+                   : ((sample.langCode == "en-US") ? "us" : draft.ttsAccent);
+
+        AppConfig previewCfg = draft;
+        previewCfg.ttsAccent = req.accent;
+        setConfiguredTtsVoice(previewCfg, plat, targetVoice);
+
+        if (plat == TtsVoicePlatform::SystemOs) {
+            req.engine = TtsPreviewRequest::Engine::System;
+            req.systemVoiceId = targetVoice;
+            req.systemSpeed = getConfiguredTtsSpeed(previewCfg, TtsVoicePlatform::SystemOs);
+            req.systemPitch = getConfiguredTtsPitch(previewCfg, TtsVoicePlatform::SystemOs);
+        } else if (plat == TtsVoicePlatform::LocalKokoro ||
+                   plat == TtsVoicePlatform::LocalLfmAudio ||
+                   plat == TtsVoicePlatform::LocalTinyVoca ||
+                   plat == TtsVoicePlatform::LocalGeneric) {
+            req.engine = TtsPreviewRequest::Engine::Local;
+            req.localCfg = TtsLocalConfig::fromAppConfig(previewCfg, installedModels);
+            req.localCfg.voiceHint = targetVoice;
+        } else {
+            req.engine = TtsPreviewRequest::Engine::Cloud;
+            req.cloudCfg = TtsCloudConfig::fromAppConfig(previewCfg);
+            if (!targetVoice.empty()) req.cloudCfg.voice = targetVoice;
+        }
+
+        previewVoiceId = targetVoice;
+        previewLoading = (req.engine != TtsPreviewRequest::Engine::System);
+        previewPlaying = !previewLoading;
+        previewErrorText.clear();
+        syncVoicePreviewUi();
+
+        const uint64_t uiGen = ++activePreviewGen;
+        auto token = aliveToken;
+        Impl* self = this;
+        onPreviewTts(req, [token, self, uiGen](uint64_t, bool playing, bool loading, const std::string& err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!token->load(std::memory_order_acquire) || self->activePreviewGen != uiGen) return;
+                self->previewPlaying = playing;
+                self->previewLoading = loading;
+                if (!err.empty()) {
+                    self->previewVoiceId.clear();
+                    self->previewErrorText = err;
+                    self->syncVoicePreviewUi();
+                    self->showVoicePreviewErrorPopover(err);
+                    return;
+                }
+                if (!playing && !loading) {
+                    self->previewVoiceId.clear();
+                }
+                self->syncVoicePreviewUi();
+            });
+        });
+    }
+
+    void rebuildVoicePopoverList() {
+        if (!voicePopoverScroll) return;
+        UiLang lang = currentLang();
+        const TtsVoicePlatform plat = activeVoicePlatform();
+        const std::string curVoice = getConfiguredTtsVoice(draft, plat);
+        voicePopoverOptions = currentPlatformVoiceOptions(plat);
+        voicePopoverPlayBtns = [NSMutableArray array];
+
+        HoverDictFlippedView* doc = [[HoverDictFlippedView alloc] initWithFrame:NSMakeRect(0, 0, 360, 10)];
+        doc.translatesAutoresizingMaskIntoConstraints = NO;
+        NSStackView* stack = [[NSStackView alloc] init];
+        stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+        stack.alignment = NSLayoutAttributeLeading;
+        stack.spacing = 2.0;
+        stack.edgeInsets = NSEdgeInsetsMake(6, 8, 8, 8);
+        stack.translatesAutoresizingMaskIntoConstraints = NO;
+        [doc addSubview:stack];
+        [NSLayoutConstraint activateConstraints:@[
+            [stack.topAnchor constraintEqualToAnchor:doc.topAnchor],
+            [stack.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor],
+            [stack.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor],
+            [stack.trailingAnchor constraintEqualToAnchor:doc.trailingAnchor],
+        ]];
+
+        for (size_t i = 0; i < voicePopoverOptions.size(); ++i) {
+            const auto& opt = voicePopoverOptions[i];
+            const bool selected = asciiCaseInsensitiveEquals(trimAscii(opt.id), trimAscii(curVoice));
+
+            NSStackView* row = [[NSStackView alloc] init];
+            row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+            row.alignment = NSLayoutAttributeCenterY;
+            row.spacing = 8.0;
+            row.edgeInsets = NSEdgeInsetsMake(6, 8, 6, 8);
+            row.wantsLayer = YES;
+            row.layer.cornerRadius = 7.0;
+            if (selected) {
+                row.layer.backgroundColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.13].CGColor;
+            }
+
+            HoverDictRowClickView* clickArea = [[HoverDictRowClickView alloc] init];
+            clickArea.target = delegate;
+            clickArea.action = @selector(onVoicePopoverSelectRow:);
+            clickArea.rowTag = static_cast<NSInteger>(i);
+            clickArea.translatesAutoresizingMaskIntoConstraints = NO;
+            [clickArea setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+            NSStackView* leftCol = [[NSStackView alloc] init];
+            leftCol.orientation = NSUserInterfaceLayoutOrientationVertical;
+            leftCol.alignment = NSLayoutAttributeLeading;
+            leftCol.spacing = 1.5;
+            leftCol.translatesAutoresizingMaskIntoConstraints = NO;
+
+            std::string titleStr = localizedVoiceDisplayTitleUtf8(plat, opt);
+            if (selected) titleStr = "\xE2\x9C\x93 " + titleStr;
+            NSTextField* titleLbl = [NSTextField labelWithString:macui::nsFromUtf8(titleStr)];
+            titleLbl.font = macui::uiFont(12.5, selected ? NSFontWeightSemibold : NSFontWeightMedium);
+            titleLbl.textColor = selected ? [NSColor controlAccentColor] : [NSColor labelColor];
+            titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+            [leftCol addArrangedSubview:titleLbl];
+
+            std::string subStr = wideToUtf8(localizedTtsVoiceSubtitle(
+                lang, formatTtsVoiceGender(opt.gender), opt.styleTag, opt.languageTag, opt.isAuto));
+            if (!subStr.empty()) {
+                NSTextField* subLbl = [NSTextField labelWithString:macui::nsFromUtf8(subStr)];
+                subLbl.font = macui::uiFont(11.0, NSFontWeightRegular);
+                subLbl.textColor = [NSColor secondaryLabelColor];
+                subLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+                [leftCol addArrangedSubview:subLbl];
+            }
+
+            [clickArea addSubview:leftCol];
+            [NSLayoutConstraint activateConstraints:@[
+                [leftCol.topAnchor constraintEqualToAnchor:clickArea.topAnchor],
+                [leftCol.bottomAnchor constraintEqualToAnchor:clickArea.bottomAnchor],
+                [leftCol.leadingAnchor constraintEqualToAnchor:clickArea.leadingAnchor],
+                [leftCol.trailingAnchor constraintEqualToAnchor:clickArea.trailingAnchor],
+            ]];
+
+            NSButton* playBtn = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"play.fill" accessibilityDescription:nil]
+                                                   target:delegate
+                                                   action:@selector(onVoicePopoverPlayRow:)];
+            playBtn.tag = static_cast<NSInteger>(i);
+            playBtn.bezelStyle = NSBezelStyleInline;
+            playBtn.bordered = YES;
+            [playBtn.widthAnchor constraintEqualToConstant:30.0].active = YES;
+            [playBtn.heightAnchor constraintEqualToConstant:24.0].active = YES;
+            [voicePopoverPlayBtns addObject:playBtn];
+
+            [row addView:clickArea inGravity:NSStackViewGravityLeading];
+            [row addView:playBtn inGravity:NSStackViewGravityTrailing];
+            [stack addArrangedSubview:row];
+            [row.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-16.0].active = YES;
+        }
+
+        mountScrollDoc(voicePopoverScroll, doc, voicePopoverDocWidthConstraint, true);
+        syncVoicePreviewUi();
+    }
+
+    void openVoicePopoverAnchoredTo(NSView* anchor) {
+        if (!anchor) return;
+        if (voicePopover && voicePopover.isShown) {
+            [voicePopover close];
+            return;
+        }
+        captureCurrentTabInputs();
+        UiLang lang = currentLang();
+        const TtsVoicePlatform plat = activeVoicePlatform();
+        if (plat == TtsVoicePlatform::SystemOs && !osVoicesLoaded) refreshOsVoicesAsync();
+        if (plat == TtsVoicePlatform::GeminiOfficial) refreshGeminiVoicesAsyncIfNeeded();
+
+        const std::string curVoice = getConfiguredTtsVoice(draft, plat);
+        const auto opts = currentPlatformVoiceOptions(plat);
+        const auto* curVo = findTtsVoiceOption(opts, curVoice);
+        const std::string curDemoLang = resolvedDemoLangForVoice(plat, curVoice);
+        voicePopoverDemos = demoSamplesForContext(draft, plat, curVoice, curVo ? curVo->languageTag : "");
+
+        NSViewController* vc = [[NSViewController alloc] init];
+        NSView* root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 390, 400)];
+        vc.view = root;
+
+        NSStackView* hdr = [[NSStackView alloc] init];
+        hdr.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        hdr.alignment = NSLayoutAttributeCenterY;
+        hdr.spacing = 8.0;
+        hdr.edgeInsets = NSEdgeInsetsMake(10, 12, 8, 12);
+        hdr.translatesAutoresizingMaskIntoConstraints = NO;
+
+        NSTextField* titleLbl = [NSTextField labelWithString:macui::nsFromUtf8(
+            trFmtUtf8(lang, StrId::SetVoicePlatformFmt, localizedVoicePlatformLabelUtf8(plat)))];
+        titleLbl.font = macui::uiFont(12.5, NSFontWeightSemibold);
+        titleLbl.textColor = [NSColor labelColor];
+        [titleLbl setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+        NSTextField* demoLbl = [NSTextField labelWithString:macui::nsFromUtf8(
+            std::string(trUtf8(lang, StrId::SetVoiceDemoLabel)) + ":")];
+        demoLbl.font = macui::uiFont(11.5, NSFontWeightMedium);
+        demoLbl.textColor = [NSColor secondaryLabelColor];
+
+        voicePopoverDemoPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        voicePopoverDemoPop.controlSize = NSControlSizeSmall;
+        int selDemo = 0;
+        for (size_t i = 0; i < voicePopoverDemos.size(); ++i) {
+            std::string lbl = wideToUtf8(localizedDemoLanguageName(lang, voicePopoverDemos[i].langCode));
+            if (voicePopoverDemos[i].isTargetLang) lbl += " \xE2\x98\x85";
+            [voicePopoverDemoPop addItemWithTitle:macui::nsFromUtf8(lbl)];
+            if (asciiCaseInsensitiveEquals(voicePopoverDemos[i].langCode, curDemoLang)) {
+                selDemo = static_cast<int>(i);
+            }
+        }
+        [voicePopoverDemoPop selectItemAtIndex:selDemo];
+        voicePopoverDemoPop.target = delegate;
+        voicePopoverDemoPop.action = @selector(onVoiceDemoLangChanged:);
+
+        [hdr addView:titleLbl inGravity:NSStackViewGravityLeading];
+        [hdr addView:demoLbl inGravity:NSStackViewGravityTrailing];
+        [hdr addView:voicePopoverDemoPop inGravity:NSStackViewGravityTrailing];
+
+        NSBox* topDiv = [[NSBox alloc] init];
+        topDiv.boxType = NSBoxSeparator;
+        topDiv.translatesAutoresizingMaskIntoConstraints = NO;
+
+        voicePopoverScroll = [[NSScrollView alloc] init];
+        voicePopoverScroll.drawsBackground = NO;
+        voicePopoverScroll.hasVerticalScroller = YES;
+        voicePopoverScroll.autohidesScrollers = YES;
+        voicePopoverScroll.borderType = NSNoBorder;
+        voicePopoverScroll.translatesAutoresizingMaskIntoConstraints = NO;
+        voicePopoverDocWidthConstraint = nil;
+
+        voicePopoverErrorLbl = [NSTextField wrappingLabelWithString:@""];
+        voicePopoverErrorLbl.font = macui::uiFont(11.0, NSFontWeightMedium);
+        voicePopoverErrorLbl.textColor = [NSColor systemOrangeColor];
+        voicePopoverErrorLbl.hidden = YES;
+        voicePopoverErrorLbl.translatesAutoresizingMaskIntoConstraints = NO;
+
+        [root addSubview:hdr];
+        [root addSubview:topDiv];
+        [root addSubview:voicePopoverScroll];
+        [root addSubview:voicePopoverErrorLbl];
+        [NSLayoutConstraint activateConstraints:@[
+            [hdr.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [hdr.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [hdr.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [topDiv.topAnchor constraintEqualToAnchor:hdr.bottomAnchor],
+            [topDiv.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [topDiv.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [voicePopoverScroll.topAnchor constraintEqualToAnchor:topDiv.bottomAnchor],
+            [voicePopoverScroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [voicePopoverScroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [voicePopoverScroll.bottomAnchor constraintEqualToAnchor:voicePopoverErrorLbl.topAnchor constant:-4.0],
+            [voicePopoverErrorLbl.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:12.0],
+            [voicePopoverErrorLbl.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-12.0],
+            [voicePopoverErrorLbl.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-8.0],
+        ]];
+
+        rebuildVoicePopoverList();
+
+        voicePopover = [[NSPopover alloc] init];
+        voicePopover.behavior = NSPopoverBehaviorTransient;
+        voicePopover.contentSize = NSMakeSize(390, 400);
+        voicePopover.contentViewController = vc;
+        [voicePopover showRelativeToRect:anchor.bounds ofView:anchor preferredEdge:NSRectEdgeMaxY];
+    }
+
+    void appendVoiceSelectorRow(NSStackView* cardStack,
+                                bool isCustomEditable,
+                                NSTextField** outCustomTf,
+                                const std::string& customValue,
+                                const std::string& customPlaceholder,
+                                bool needDivider = true) {
+        UiLang lang = currentLang();
+        const TtsVoicePlatform plat = activeVoicePlatform();
+        const std::string title = trFmtUtf8(lang, StrId::SetVoicePlatformFmt, localizedVoicePlatformLabelUtf8(plat));
+        const bool active = (previewPlaying || previewLoading);
+
+        if (isCustomEditable) {
+            NSStackView* col = [[NSStackView alloc] init];
+            col.orientation = NSUserInterfaceLayoutOrientationVertical;
+            col.alignment = NSLayoutAttributeLeading;
+            col.spacing = 6.0;
+            col.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
+
+            NSTextField* lbl = [NSTextField labelWithString:macui::nsFromUtf8(title)];
+            lbl.font = macui::uiFont(12.5, NSFontWeightMedium);
+            lbl.textColor = [NSColor labelColor];
+            [col addArrangedSubview:lbl];
+
+            NSStackView* row = [[NSStackView alloc] init];
+            row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+            row.alignment = NSLayoutAttributeCenterY;
+            row.spacing = 8.0;
+            row.translatesAutoresizingMaskIntoConstraints = NO;
+
+            NSTextField* tf = [[NSTextField alloc] init];
+            tf.stringValue = macui::nsFromUtf8(customValue);
+            tf.placeholderString = macui::nsFromUtf8(customPlaceholder);
+            tf.font = macui::uiFont(12.5, NSFontWeightRegular);
+            tf.bezelStyle = NSTextFieldRoundedBezel;
+            tf.delegate = delegate;
+            [tf setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+            if (outCustomTf) *outCustomTf = tf;
+
+            NSButton* preBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(std::string(trUtf8(lang, StrId::SetBtnVoicePresets)) + " \xE2\x96\xBE")
+                                                  target:delegate action:@selector(onOpenVoicePopover:)];
+            macui::styleGlassButton(preBtn, true);
+
+            NSButton* tryBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, active ? StrId::SetBtnVoiceStop : StrId::SetBtnVoiceTry))
+                                                   image:[NSImage imageWithSystemSymbolName:(active ? @"stop.fill" : @"play.fill") accessibilityDescription:nil]
+                                                  target:delegate action:@selector(onVoicePreviewCurrent:)];
+            tryBtn.imagePosition = NSImageLeading;
+            macui::styleGlassButton(tryBtn, true);
+            voiceInlineTryBtn = tryBtn;
+
+            [row addArrangedSubview:tf];
+            [row addArrangedSubview:preBtn];
+            [row addArrangedSubview:tryBtn];
+            [col addArrangedSubview:row];
+            [row.widthAnchor constraintEqualToAnchor:col.widthAnchor constant:-28.0].active = YES;
+
+            appendCardRowView(cardStack, col, needDivider);
+        } else {
+            const std::string curVoice = getConfiguredTtsVoice(draft, plat);
+            const auto opts = currentPlatformVoiceOptions(plat);
+            const auto* vo = findTtsVoiceOption(opts, curVoice);
+            const std::string vDisp = vo
+                ? localizedVoiceDisplayTitleUtf8(plat, *vo)
+                : (curVoice.empty() ? std::string(trUtf8(lang, StrId::Auto)) : curVoice);
+            const std::string vSub = vo
+                ? wideToUtf8(localizedTtsVoiceSubtitle(
+                    lang, formatTtsVoiceGender(vo->gender), vo->styleTag, vo->languageTag, vo->isAuto))
+                : std::string(trUtf8(lang, StrId::SetLblTtsCloudVoice));
+
+            NSStackView* right = [[NSStackView alloc] init];
+            right.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+            right.alignment = NSLayoutAttributeCenterY;
+            right.spacing = 8.0;
+
+            NSButton* pickBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(vDisp + " \xE2\x96\xBE")
+                                                   target:delegate action:@selector(onOpenVoicePopover:)];
+            macui::styleGlassButton(pickBtn, true);
+            [pickBtn.widthAnchor constraintGreaterThanOrEqualToConstant:156.0].active = YES;
+
+            NSButton* tryBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, active ? StrId::SetBtnVoiceStop : StrId::SetBtnVoiceTry))
+                                                   image:[NSImage imageWithSystemSymbolName:(active ? @"stop.fill" : @"play.fill") accessibilityDescription:nil]
+                                                  target:delegate action:@selector(onVoicePreviewCurrent:)];
+            tryBtn.imagePosition = NSImageLeading;
+            macui::styleGlassButton(tryBtn, true);
+            voiceInlineTryBtn = tryBtn;
+
+            [right addArrangedSubview:pickBtn];
+            [right addArrangedSubview:tryBtn];
+            addControlRow(cardStack, title, vSub, right, needDivider);
+        }
+
+        // Platform-specific extra TTS API configuration rows (Speed + Pitch or Delivery Style)
+        const TtsPlatformExtraCaps caps = ttsPlatformExtraCaps(plat);
+        if (caps.supportsSpeed) {
+            NSPopUpButton* spdPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+            [spdPop.widthAnchor constraintEqualToConstant:124.0].active = YES;
+            const auto& presets = ttsSpeedPresets();
+            for (double s : presets) {
+                [spdPop addItemWithTitle:macui::nsFromUtf8(formatTtsSpeedLabel(s))];
+            }
+            [spdPop selectItemAtIndex:findTtsSpeedPresetIdx(getConfiguredTtsSpeed(draft, plat))];
+            spdPop.target = delegate;
+            spdPop.action = @selector(onTtsSpeedChanged:);
+            addControlRow(cardStack, trUtf8(lang, StrId::SetLblTtsSpeed), "", spdPop, true);
+        }
+        if (caps.supportsPitch) {
+            NSSegmentedControl* pitSeg = [NSSegmentedControl segmentedControlWithLabels:@[
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsPitchLow)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsPitchNormal)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetTtsPitchHigh))
+            ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onTtsPitchChanged:)];
+            pitSeg.selectedSegment = findTtsPitchPresetIdx(getConfiguredTtsPitch(draft, plat));
+            addControlRow(cardStack, trUtf8(lang, StrId::SetLblTtsPitch), "", pitSeg, true);
+        }
+        if (caps.supportsStyle) {
+            NSPopUpButton* styPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+            [styPop.widthAnchor constraintEqualToConstant:180.0].active = YES;
+            for (const auto& k : ttsStylePresets()) {
+                [styPop addItemWithTitle:macui::nsFromUtf8(localizedTtsStyleLabelUtf8(k))];
+            }
+            [styPop selectItemAtIndex:findTtsStylePresetIdx(getConfiguredTtsStyle(draft, plat))];
+            styPop.target = delegate;
+            styPop.action = @selector(onTtsStyleChanged:);
+            addControlRow(cardStack, trUtf8(lang, StrId::SetLblTtsStyle), "", styPop, true);
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Tab 1: Languages
     // -----------------------------------------------------------------------
     void buildTabLanguages(NSStackView* stack) {
@@ -1687,6 +2344,8 @@ struct MacSettingsWindow::Impl {
         ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onAccentChanged:)];
         accSeg.selectedSegment = (toLowerAscii(draft.ttsAccent) == "uk") ? 1 : 0;
         addControlRow(ttsCard, trUtf8(lang, StrId::SetLblVoiceAccent), "", accSeg, true);
+
+        appendVoiceSelectorRow(ttsCard, false, nullptr, "", "", true);
 
         const AiProvider activeProv = draft.ai.effectiveProvider();
         std::string activeTtsLabel = trUtf8(lang, StrId::SetTtsEngineSystem);
@@ -1858,6 +2517,8 @@ struct MacSettingsWindow::Impl {
             addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTtsPicker),
                           trUtf8(lang, StrId::SetPickerSystemTtsSub), ttsModelPop, true);
 
+            appendVoiceSelectorRow(cfgCard, false, nullptr, "", "", true);
+
             // Model Library popup launcher row (directly under Built-in Local)
             std::string libSub;
             if (installedModels.empty()) {
@@ -1972,7 +2633,9 @@ struct MacSettingsWindow::Impl {
             extTtsSeg.selectedSegment = extTtsIdx;
             addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTtsEngine), "", extTtsSeg, true);
 
-            if (extTtsIdx == 1) {
+            if (extTtsIdx == 0) {
+                appendVoiceSelectorRow(cfgCard, false, nullptr, "", "", true);
+            } else if (extTtsIdx == 1) {
                 ttsModelPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
                 [ttsModelPop.widthAnchor constraintEqualToConstant:280.0].active = YES;
                 [ttsModelPop addItemWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetPickerSystemTts))];
@@ -1987,13 +2650,14 @@ struct MacSettingsWindow::Impl {
                 ttsModelPop.action = @selector(onTtsModelChanged:);
                 addControlRow(cfgCard, trUtf8(lang, StrId::SetLblTtsPicker),
                               trUtf8(lang, StrId::SetPickerSystemTtsSub), ttsModelPop, true);
+                appendVoiceSelectorRow(cfgCard, false, nullptr, "", "", true);
             } else if (extTtsIdx == 2) {
                 extTtsEndpointTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblExtTtsEp),
                                                         draft.ai.externalTtsEndpoint, trUtf8(lang, StrId::CueExtTtsEp), false, true);
                 extTtsModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
                                                         draft.ai.externalTtsModel, trUtf8(lang, StrId::CueExtTtsModel), false, true);
-                extTtsVoiceTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblTtsCloudVoice),
-                                                        draft.ai.externalTtsVoice, trUtf8(lang, StrId::CueExtTtsVoice), false, true);
+                appendVoiceSelectorRow(cfgCard, true, &extTtsVoiceTf,
+                                       draft.ai.externalTtsVoice, trUtf8(lang, StrId::CueExtTtsVoice), true);
             }
 
             if (!extAsrApi || extTtsIdx == 1) {
@@ -2018,6 +2682,7 @@ struct MacSettingsWindow::Impl {
 
             NSSegmentedControl* modeSeg = [NSSegmentedControl segmentedControlWithLabels:@[
                 macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeGemini)),
+                macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeBailian)),
                 macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeOpenAi)),
                 macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudModeCustom))
             ] trackingMode:NSSegmentSwitchTrackingSelectOne target:delegate action:@selector(onCloudModeChanged:)];
@@ -2037,23 +2702,46 @@ struct MacSettingsWindow::Impl {
                     if (!officialAuto) {
                         ttsCloudModelTf = addFullWidthInputRow(targetCard, trUtf8(lang, StrId::SetLblTtsCloudModel),
                                                                draft.ttsCloudModel, trUtf8(lang, StrId::CueTtsCloudModel), false, true);
+                        appendVoiceSelectorRow(targetCard, true, &ttsCloudVoiceTf,
+                                               draft.ttsCloudVoice, "Kore", true);
+                    } else {
+                        appendVoiceSelectorRow(targetCard, false, nullptr, "", "", true);
                     }
-                    const char* voicePh = (officialAuto && cm == CloudApiMode::OpenAiOfficial) ? "coral" : "Kore";
-                    ttsCloudVoiceTf = addFullWidthInputRow(targetCard, trUtf8(lang, StrId::SetLblTtsCloudVoice),
-                                                           draft.ttsCloudVoice, voicePh, false, true);
+                } else {
+                    appendVoiceSelectorRow(targetCard, false, nullptr, "", "", true);
                 }
+            };
+
+            auto appendCloudTestRow = [&](NSStackView* targetCard) {
+                NSStackView* testRow = [[NSStackView alloc] init];
+                testRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+                testRow.alignment = NSLayoutAttributeCenterY;
+                testRow.spacing = 10.0;
+                testRow.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
+                NSTextField* stopLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudStopNote))];
+                stopLbl.font = macui::uiFont(11.5, NSFontWeightRegular);
+                stopLbl.textColor = [NSColor secondaryLabelColor];
+                [stopLbl setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                [stopLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                NSButton* testBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetBtnTestConn))
+                                                       target:delegate action:@selector(onTestConnection:)];
+                macui::styleGlassButton(testBtn, true);
+                [testRow addView:stopLbl inGravity:NSStackViewGravityLeading];
+                [testRow addView:testBtn inGravity:NSStackViewGravityTrailing];
+                appendCardRowView(targetCard, testRow, true);
+                appendAiTestStatusRow(targetCard, 0.0);
             };
 
             if (cm != CloudApiMode::Custom) {
                 const bool isGem = (cm == CloudApiMode::GeminiOfficial);
                 cloudKeyTf = (NSSecureTextField*)addFullWidthInputRow(
                     cfgCard,
-                    trUtf8(lang, isGem ? StrId::SetLblGeminiApiKey : StrId::SetLblOpenAiApiKey),
+                    trUtf8(lang, settings_ui::officialCloudKeyLabelId(cm)),
                     draft.ai.cloudApiKey, isGem ? "AIza..." : "sk-...", true, true);
 
-                if (isGem) {
-                    const auto& gOpts = officialGeminiTranslateOptions();
-                    const int gi = findOfficialGeminiTranslateOptionIdx(draft);
+                if (officialCloudModeHasTranslateOptions(cm)) {
+                    const auto& gOpts = officialCloudTranslateOptions(cm);
+                    const int gi = findOfficialCloudTranslateOptionIdx(draft, cm);
                     geminiTransModelPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
                     [geminiTransModelPop.widthAnchor constraintEqualToConstant:260.0].active = YES;
                     for (const auto& opt : gOpts) {
@@ -2063,7 +2751,7 @@ struct MacSettingsWindow::Impl {
                     geminiTransModelPop.target = delegate;
                     geminiTransModelPop.action = @selector(onGeminiTransModelChanged:);
                     addControlRow(cfgCard, trUtf8(lang, StrId::SetLblGeminiTransModel),
-                                  trUtf8(lang, settings_ui::geminiTranslateOptionSubId(gi)),
+                                  trUtf8(lang, settings_ui::cloudTranslateOptionSubId(cm, gi)),
                                   geminiTransModelPop, true);
                 }
 
@@ -2080,12 +2768,12 @@ struct MacSettingsWindow::Impl {
                 infoCol.spacing = 2.0;
                 [infoCol setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
                 NSTextField* itTitle = [NSTextField labelWithString:macui::nsFromUtf8(
-                    trUtf8(lang, isGem ? StrId::SetCloudOfficialGeminiTitle : StrId::SetCloudOfficialOpenAiTitle))];
+                    trUtf8(lang, settings_ui::officialCloudTitleId(cm)))];
                 itTitle.font = macui::uiFont(12.5, NSFontWeightSemibold);
                 itTitle.textColor = [NSColor labelColor];
                 [infoCol addArrangedSubview:itTitle];
                 NSTextField* itDesc = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(
-                    trUtf8(lang, isGem ? StrId::SetCloudOfficialGeminiDesc : StrId::SetCloudOfficialOpenAiDesc))];
+                    trUtf8(lang, settings_ui::officialCloudDescId(cm)))];
                 itDesc.font = macui::uiFont(11.5, NSFontWeightRegular);
                 itDesc.textColor = [NSColor secondaryLabelColor];
                 [itDesc setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -2095,29 +2783,12 @@ struct MacSettingsWindow::Impl {
 
                 cloudVisionSw = addSwitchRow(cfgCard, trUtf8(lang, StrId::DlgAdvToggleVision), "", draft.ai.cloudVisionEnabled, true);
                 appendCloudTtsRows(cfgCard, true);
-
-                NSStackView* testRow = [[NSStackView alloc] init];
-                testRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-                testRow.alignment = NSLayoutAttributeCenterY;
-                testRow.spacing = 10.0;
-                testRow.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
-                NSTextField* stopLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(trUtf8(lang, StrId::SetCloudStopNote))];
-                stopLbl.font = macui::uiFont(11.5, NSFontWeightRegular);
-                stopLbl.textColor = [NSColor secondaryLabelColor];
-                [stopLbl setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-                [stopLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-                NSButton* testBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetBtnTestConn))
-                                                       target:delegate action:@selector(onTestConnection:)];
-                macui::styleGlassButton(testBtn, true);
-                [testRow addView:stopLbl inGravity:NSStackViewGravityLeading];
-                [testRow addView:testBtn inGravity:NSStackViewGravityTrailing];
-                appendCardRowView(cfgCard, testRow, true);
-                appendAiTestStatusRow(cfgCard, 0.0);
+                appendCloudTestRow(cfgCard);
             } else {
                 NSStackView* bar = [[NSStackView alloc] init];
                 bar.orientation = NSUserInterfaceLayoutOrientationHorizontal;
                 bar.alignment = NSLayoutAttributeCenterY;
-                bar.spacing = 8.0;
+                bar.spacing = 6.0;
                 bar.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
                 const auto& presets = settings_ui::cloudPresets();
                 for (size_t i = 0; i < presets.size(); ++i) {
@@ -2127,12 +2798,7 @@ struct MacSettingsWindow::Impl {
                     macui::styleGlassButton(b, true);
                     [bar addView:b inGravity:NSStackViewGravityLeading];
                 }
-                NSButton* testBtn = [NSButton buttonWithTitle:macui::nsFromUtf8(trUtf8(lang, StrId::SetBtnTestConn))
-                                                       target:delegate action:@selector(onTestConnection:)];
-                macui::styleGlassButton(testBtn, true);
-                [bar addView:testBtn inGravity:NSStackViewGravityTrailing];
-                appendCardRowView(cfgCard, macui::makeGlassContainer(8.0, bar), true);
-                appendAiTestStatusRow(cfgCard, 4.0);
+                appendCardRowView(cfgCard, macui::makeGlassContainer(6.0, bar), true);
 
                 cloudEndpointTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudEp), draft.ai.cloudEndpoint, "https://api.openai.com/v1/chat/completions", false, true);
                 cloudModelTf    = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblModelName), draft.ai.cloudModel, "gpt-4o-mini", false, true);
@@ -2144,6 +2810,7 @@ struct MacSettingsWindow::Impl {
                     cloudDecisionModelTf = addFullWidthInputRow(cfgCard, trUtf8(lang, StrId::SetLblCloudDecisionModel), draft.ai.cloudDecisionModel, trUtf8(lang, StrId::CueCloudDecisionModel), false, true);
                 }
                 appendCloudTtsRows(cfgCard, false);
+                appendCloudTestRow(cfgCard);
             }
         } else {
             NSStackView* offCard = beginSection(stack, trUtf8(lang, StrId::SetSecOfflineMode));
@@ -3946,6 +4613,8 @@ struct MacSettingsWindow::Impl {
     if (seg < 0 || seg > 3) return;
     hoverdict::AiProvider p = static_cast<hoverdict::AiProvider>(seg);
     if (p == self.owner->draft.ai.effectiveProvider()) return;
+    self.owner->closeVoicePopover();
+    self.owner->stopVoicePreview();
     ++self.owner->aiTestGen;
     self.owner->captureCurrentTabInputs();
     self.owner->draft.ai.provider = hoverdict::aiProviderToString(p);
@@ -3959,7 +4628,7 @@ struct MacSettingsWindow::Impl {
         self.owner->draft.ai.managedLlama.autoStart = false;
         self.owner->draft.ai.managedLlama.translateAutoStart = false;
         if (self.owner->draft.ai.cloudApiMode.empty()) {
-            hoverdict::applyOfficialCloudApiMode(self.owner->draft.ai, hoverdict::inferCloudApiMode(self.owner->draft.ai));
+            hoverdict::activateCloudProfile(self.owner->draft, hoverdict::inferCloudApiMode(self.owner->draft.ai));
         }
     } else if (p == hoverdict::AiProvider::ExternalLocal) {
         self.owner->draft.ai.managedLlama.autoStart = false;
@@ -4087,7 +4756,11 @@ struct MacSettingsWindow::Impl {
                 msg += " · Translate OK";
             }
         }
-        if (ok && !cloudDecMd.empty() && token->load(std::memory_order_acquire)) {
+        const bool distinctDec = !cloudDecMd.empty() &&
+            (hoverdict::isGeminiDecisionsTarget(ep, cloudDecMd) ||
+             hoverdict::isBailianDecisionsTarget(ep, cloudDecMd) ||
+             (cloudDecMd != md && cloudDecMd != cloudTrMd));
+        if (ok && distinctDec && token->load(std::memory_order_acquire)) {
             std::string decMsg;
             if (!hoverdict::testDecisionConnection(ep, cloudDecMd, key, decMsg)) {
                 ok = false;
@@ -4174,9 +4847,12 @@ struct MacSettingsWindow::Impl {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
     if (seg < 0 || seg > 2) return;
+    self.owner->closeVoicePopover();
+    self.owner->stopVoicePreview();
     ++self.owner->aiTestGen;
     self.owner->captureCurrentTabInputs();
     self.owner->draft.ai.externalTtsMode = (seg == 2) ? "external" : (seg == 1 ? "builtin" : "system");
+    self.owner->tabDirty[1] = true;
     self.owner->applyDraftIfChanged();
     self.owner->rebuildActiveTab(false);
 }
@@ -4184,22 +4860,15 @@ struct MacSettingsWindow::Impl {
 - (void)onCloudModeChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
-    if (seg < 0 || seg > 2) return;
+    if (seg < 0 || seg > 3) return;
+    self.owner->closeVoicePopover();
+    self.owner->stopVoicePreview();
     ++self.owner->aiTestGen;
-    hoverdict::CloudApiMode nextMode = static_cast<hoverdict::CloudApiMode>(seg);
+    const hoverdict::CloudApiMode prevMode = hoverdict::inferCloudApiMode(self.owner->draft.ai);
+    const hoverdict::CloudApiMode nextMode = static_cast<hoverdict::CloudApiMode>(seg);
     self.owner->captureCurrentTabInputs();
-    if (nextMode != hoverdict::CloudApiMode::Custom) {
-        hoverdict::applyOfficialCloudApiMode(self.owner->draft.ai, nextMode);
-    } else {
-        self.owner->draft.ai.cloudApiMode = "custom";
-        if (self.owner->hasSavedCustomCloud) {
-            self.owner->draft.ai.cloudEndpoint = self.owner->savedCustomEp;
-            self.owner->draft.ai.cloudModel = self.owner->savedCustomModel;
-            self.owner->draft.ai.cloudFastPipeline = self.owner->savedCustomFast;
-            self.owner->draft.ai.cloudTranslateModel = self.owner->savedCustomTransModel;
-            self.owner->draft.ai.cloudDecisionModel = self.owner->savedCustomDecisionModel;
-        }
-    }
+    hoverdict::switchCloudProfile(self.owner->draft, prevMode, nextMode);
+    self.owner->tabDirty[1] = true;
     self.owner->applyDraftIfChanged();
     self.owner->rebuildActiveTab(false);
 }
@@ -4210,7 +4879,9 @@ struct MacSettingsWindow::Impl {
     if (idx < 0) return;
     ++self.owner->aiTestGen;
     self.owner->captureCurrentTabInputs();
-    hoverdict::applyOfficialGeminiTranslateOption(self.owner->draft, static_cast<int>(idx));
+    const hoverdict::CloudApiMode cm = hoverdict::inferCloudApiMode(self.owner->draft.ai);
+    hoverdict::applyOfficialCloudTranslateOption(self.owner->draft, cm, static_cast<int>(idx));
+    hoverdict::stashCloudProfile(self.owner->draft, cm);
     self.owner->applyDraftIfChanged();
     self.owner->rebuildActiveTab(false);
 }
@@ -4223,6 +4894,7 @@ struct MacSettingsWindow::Impl {
         ++self.owner->aiTestGen;
         self.owner->captureCurrentTabInputs();
         hoverdict::settings_ui::applyCloudPreset(self.owner->draft.ai, pre[idx]);
+        hoverdict::stashCloudProfile(self.owner->draft, hoverdict::CloudApiMode::Custom);
         self.owner->applyDraftIfChanged();
         self.owner->rebuildActiveTab(false);
     }
@@ -4604,6 +5276,8 @@ struct MacSettingsWindow::Impl {
 - (void)onTtsModelChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
     NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    self.owner->closeVoicePopover();
+    self.owner->stopVoicePreview();
     if (idx <= 0) {
         self.owner->draft.ai.activeTtsModelId.clear();
     } else if (static_cast<size_t>(idx - 1) < self.owner->ttsModels.size()) {
@@ -4611,6 +5285,7 @@ struct MacSettingsWindow::Impl {
     }
     self.owner->tabDirty[1] = true;
     self.owner->applyDraftIfChanged();
+    self.owner->rebuildActiveTab(false);
 }
 
 - (void)onThemeChanged:(id)sender {
@@ -4663,6 +5338,7 @@ struct MacSettingsWindow::Impl {
     const auto& pre = hoverdict::targetLanguagePresets();
     if (idx >= 0 && static_cast<size_t>(idx) < pre.size()) {
         self.owner->draft.targetLanguage = pre[static_cast<size_t>(idx)].value;
+        self.owner->activeDemoLangCode.clear();
         self.owner->applyDraftIfChanged();
     }
 }
@@ -4696,10 +5372,98 @@ struct MacSettingsWindow::Impl {
 
 - (void)onTtsProviderChanged:(id)sender {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    self.owner->closeVoicePopover();
+    self.owner->stopVoicePreview();
     self.owner->captureCurrentTabInputs();
     self.owner->draft.ttsProvider = ([(NSSegmentedControl*)sender selectedSegment] == 1) ? "cloud" : "system";
+    self.owner->tabDirty[1] = true;
     self.owner->applyDraftIfChanged();
     self.owner->rebuildActiveTab(false);
+}
+
+- (void)onOpenVoicePopover:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSView class]]) return;
+    self.owner->openVoicePopoverAnchoredTo((NSView*)sender);
+}
+
+- (void)onVoiceDemoLangChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
+    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    if (idx >= 0 && static_cast<size_t>(idx) < self.owner->voicePopoverDemos.size()) {
+        self.owner->activeDemoLangCode = self.owner->voicePopoverDemos[static_cast<size_t>(idx)].langCode;
+        if (self.owner->previewPlaying || self.owner->previewLoading) {
+            const std::string replayId = self.owner->previewVoiceId;
+            self.owner->stopVoicePreview();
+            self.owner->toggleVoicePreview(replayId, true);
+        }
+    }
+}
+
+- (void)onVoicePreviewCurrent:(id)sender {
+    (void)sender;
+    if (!self.owner) return;
+    self.owner->toggleVoicePreview("", false);
+}
+
+- (void)onVoicePopoverSelectRow:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[HoverDictRowClickView class]]) return;
+    NSInteger idx = [(HoverDictRowClickView*)sender rowTag];
+    if (idx < 0 || static_cast<size_t>(idx) >= self.owner->voicePopoverOptions.size()) return;
+    const auto plat = self.owner->activeVoicePlatform();
+    const std::string voiceId = self.owner->voicePopoverOptions[static_cast<size_t>(idx)].id;
+    hoverdict::setConfiguredTtsVoice(self.owner->draft, plat, voiceId);
+    self.owner->closeVoicePopover();
+    self.owner->tabDirty[1] = true;
+    self.owner->tabDirty[2] = true;
+    self.owner->applyDraftIfChanged();
+    self.owner->rebuildActiveTab(false);
+}
+
+- (void)onVoicePopoverPlayRow:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSButton class]]) return;
+    NSInteger idx = [(NSButton*)sender tag];
+    if (idx < 0 || static_cast<size_t>(idx) >= self.owner->voicePopoverOptions.size()) return;
+    const std::string voiceId = self.owner->voicePopoverOptions[static_cast<size_t>(idx)].id;
+    self.owner->toggleVoicePreview(voiceId, true);
+}
+
+- (void)onTtsSpeedChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
+    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    const auto& presets = hoverdict::ttsSpeedPresets();
+    if (idx < 0 || static_cast<size_t>(idx) >= presets.size()) return;
+    self.owner->stopVoicePreview();
+    hoverdict::setConfiguredTtsSpeed(self.owner->draft, self.owner->activeVoicePlatform(),
+                                     presets[static_cast<size_t>(idx)]);
+    self.owner->tabDirty[1] = true;
+    self.owner->tabDirty[2] = true;
+    self.owner->applyDraftIfChanged();
+}
+
+- (void)onTtsPitchChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
+    NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
+    const auto& presets = hoverdict::ttsPitchPresets();
+    if (seg < 0 || static_cast<size_t>(seg) >= presets.size()) return;
+    self.owner->stopVoicePreview();
+    hoverdict::setConfiguredTtsPitch(self.owner->draft, self.owner->activeVoicePlatform(),
+                                     presets[static_cast<size_t>(seg)]);
+    self.owner->tabDirty[1] = true;
+    self.owner->tabDirty[2] = true;
+    self.owner->applyDraftIfChanged();
+}
+
+- (void)onTtsStyleChanged:(id)sender {
+    if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
+    NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+    const auto& presets = hoverdict::ttsStylePresets();
+    if (idx < 0 || static_cast<size_t>(idx) >= presets.size()) return;
+    self.owner->stopVoicePreview();
+    hoverdict::setConfiguredTtsStyle(self.owner->draft, self.owner->activeVoicePlatform(),
+                                     presets[static_cast<size_t>(idx)]);
+    self.owner->tabDirty[1] = true;
+    self.owner->tabDirty[2] = true;
+    self.owner->applyDraftIfChanged();
 }
 
 - (void)onOpenSetupGuide:(id)sender {
@@ -5005,19 +5769,12 @@ void MacSettingsWindow::show(const AppConfig& currentCfg,
     @autoreleasepool {
         AppConfig normCfg = currentCfg;
         normalizeSystemDictionariesInConfig(normCfg);
+        syncCloudProfilesOnLoad(normCfg);
         const bool cfgChanged = !impl_->hasShownOnce || !(normCfg == impl_->draft);
         impl_->draft = normCfg;
         impl_->lastApplied = currentCfg;
         if (!(normCfg == currentCfg)) {
             impl_->lastApplied = normCfg;
-        }
-        impl_->hasSavedCustomCloud = (inferCloudApiMode(normCfg.ai) == CloudApiMode::Custom);
-        if (impl_->hasSavedCustomCloud) {
-            impl_->savedCustomEp = normCfg.ai.cloudEndpoint;
-            impl_->savedCustomModel = normCfg.ai.cloudModel;
-            impl_->savedCustomFast = normCfg.ai.cloudFastPipeline;
-            impl_->savedCustomTransModel = normCfg.ai.cloudTranslateModel;
-            impl_->savedCustomDecisionModel = normCfg.ai.cloudDecisionModel;
         }
         if (impl_->dictDl && impl_->dictDl != dictDownloader && impl_->dictObsToken != 0) {
             impl_->dictDl->removeProgressObserver(impl_->dictObsToken);
@@ -5073,10 +5830,19 @@ void MacSettingsWindow::show(const AppConfig& currentCfg,
         }
         macui::presentStandardWindow(impl_->window);
 
-        // Refresh hardware/permissions, installed GGUF models, and offline dictionaries off the UI thread.
+        // Refresh hardware/permissions, installed GGUF models, offline dictionaries, & OS voices off the UI thread.
         impl_->refreshSystemCapabilitiesAsync();
         impl_->refreshInstalledModelsAsync();
         impl_->refreshDictDiscoveryAsync();
+        impl_->refreshOsVoicesAsync();
+    }
+}
+
+void MacSettingsWindow::setTtsPreviewCallbacks(PreviewTtsCallback onPreview,
+                                               CancelPreviewTtsCallback onCancel) {
+    if (impl_) {
+        impl_->onPreviewTts = std::move(onPreview);
+        impl_->onCancelPreviewTts = std::move(onCancel);
     }
 }
 
@@ -5084,6 +5850,8 @@ void MacSettingsWindow::close() {
     @autoreleasepool {
         if (impl_) {
             impl_->open = false;
+            impl_->closeVoicePopover();
+            impl_->stopVoicePreview();
             if (impl_->aboutProgressBar) [impl_->aboutProgressBar stopAnimation:nil];
             if (impl_->dictTabProgressBar) [impl_->dictTabProgressBar stopAnimation:nil];
             if (impl_->dictActiveRowBar) [impl_->dictActiveRowBar stopAnimation:nil];
@@ -5110,6 +5878,12 @@ void MacSettingsWindow::close() {
 
 void MacSettingsWindow::setClosedCallback(std::function<void()> cb) {
     if (impl_) impl_->onClosed = std::move(cb);
+}
+
+void MacSettingsWindow::syncRuntimeState(const AppConfig& liveCfg) {
+    if (!impl_) return;
+    syncRuntimeOverlayState(impl_->draft, liveCfg);
+    syncRuntimeOverlayState(impl_->lastApplied, liveCfg);
 }
 
 bool MacSettingsWindow::isOpen() const {

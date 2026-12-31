@@ -102,7 +102,9 @@ bool isDedicatedMtModelName(const std::string& nameOrRepo) {
 
 bool isSpeechModelName(const std::string& nameOrRepo) {
     std::string low = toLowerAscii(nameOrRepo);
-    static constexpr const char* kAsrKeys[] = { "qwen3-asr", "qwen2-audio", "whisper", "sensevoice", "-asr-" };
+    static constexpr const char* kAsrKeys[] = {
+        "qwen3-asr", "qwen2-audio", "fun-asr", "paraformer", "whisper", "sensevoice", "-asr-"
+    };
     for (const char* k : kAsrKeys) if (low.find(k) != std::string::npos) return true;
     return low.size() >= 4 && low.compare(low.size() - 4, 4, "-asr") == 0;
 }
@@ -111,7 +113,7 @@ bool isTtsModelName(const std::string& nameOrRepo) {
     std::string low = toLowerAscii(nameOrRepo);
     static constexpr const char* kTtsKeys[] = {
         "kokoro", "lfm3-audio", "lfm2-audio", "lfm-audio", "tiny-voca", "tinyvoca",
-        "qwen3-tts", "pocket-tts", "soprano-80m", "soprano-tts", "zonos", "chatterbox",
+        "qwen3-tts", "cosyvoice", "pocket-tts", "soprano-80m", "soprano-tts", "zonos", "chatterbox",
         "reverb-tts", "orpheus-tts", "-tts-"
     };
     for (const char* k : kTtsKeys) if (low.find(k) != std::string::npos) return true;

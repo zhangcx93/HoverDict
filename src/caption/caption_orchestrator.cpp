@@ -14,20 +14,9 @@ namespace hoverdict {
 
 namespace {
 
-bool isRealtimeRouteKind(CaptionRouteKind k) {
-    return k == CaptionRouteKind::RealtimeGeminiLive || k == CaptionRouteKind::RealtimeOpenAi;
-}
 bool routeSupportsTranslation(CaptionDisplayMode mode, bool routeResolved, const ResolvedCaptionRoute& route) {
     return mode != CaptionDisplayMode::OriginalOnly &&
            (!routeResolved || (!route.translateEndpoint.empty() && !route.translateModel.empty()));
-}
-std::string buildLiveTranslateContextInstruction(const CaptionSessionContext& ctx) {
-    std::string out = ctx.topic.empty() ? std::string{} : ("Context: " + ctx.topic + ".");
-    if (!ctx.glossary.empty()) {
-        if (!out.empty()) out += " ";
-        out += "Glossary (use these exact translations when heard): " + ctx.glossary;
-    }
-    return out;
 }
 std::vector<RealtimeSegmentAction> collectAndMarkBackfill(CaptionReconciler& rec, CaptionDisplayMode mode,
                                                           const ResolvedCaptionRoute& route) {
@@ -261,11 +250,14 @@ void CaptionOrchestrator::attach(ModelManager* modelMgr, PrepareLocalLlmFn prepa
 
 void CaptionOrchestrator::pushRealtimeContext(const CaptionSessionContext& ctx) {
     if (static_cast<ActiveAudioSink>(audioSink_.load(std::memory_order_acquire)) != ActiveAudioSink::RealtimeWs) return;
-    bool isGemini = false, liveTrans = false;
-    { std::lock_guard<std::mutex> lk(stateMu_); isGemini = (cachedRoute_.kind == CaptionRouteKind::RealtimeGeminiLive); liveTrans = cfgSnap_.captionUseLiveTranslate; }
+    CaptionRouteKind rk = CaptionRouteKind::Unconfigured; bool liveTrans = false;
+    { std::lock_guard<std::mutex> lk(stateMu_); rk = cachedRoute_.kind; liveTrans = cfgSnap_.captionUseLiveTranslate; }
     // Keep pre-speech VisualWarmup strictly in Stage-2 `<scene>`; bias Stage-1 ASR only once speech-grounded.
-    if (isGemini)
-        realtimeSession_.updateSessionContext((ctx.speechGrounded || liveTrans) ? ctx.formatForCloudVocabulary() : std::string{}, {}, buildLiveTranslateContextInstruction(ctx));
+    // Keep Gemini & Bailian `languageCodes` empty for native multilingual auto-detection (never forward OCR sourceLanguages).
+    if (rk == CaptionRouteKind::RealtimeGeminiLive)
+        realtimeSession_.updateSessionContext((ctx.speechGrounded || liveTrans) ? ctx.formatForCloudVocabulary() : std::string{}, {}, formatLiveTranslateGlossaryContext(ctx));
+    else if (rk == CaptionRouteKind::RealtimeBailian)
+        realtimeSession_.updateSessionContext(ctx.speechGrounded ? ctx.formatForBailianAsrContext() : std::string{}, {}, formatLiveTranslateGlossaryContext(ctx));
     else if (ctx.speechGrounded)
         realtimeSession_.updateSessionContext(ctx.formatForAsrPrompt(), {});
 }
@@ -297,25 +289,31 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
             std::lock_guard<std::mutex> lk(stateMu_);
             if (cbEpoch != translationEpoch_) return;
             warmingUp_ = false;
+            const uint64_t doneMs = platform::monotonicMs();
+            if (!isFinalJob) specGate_.noteLiveCompleted(segId, doneMs, ok);
             if (ok && !finalTrans.empty()) {
                 streamSameLang_ = false;
                 changed = errorState_.clearTranslation() ||
-                          reconciler_.updateSegmentTranslation(segId, finalTrans, isFinalJob, platform::monotonicMs(),
+                          reconciler_.updateSegmentTranslation(segId, finalTrans, isFinalJob, doneMs,
                                                                true, false, rev);
-            } else if (ok && err == "suppressed_echo") {
+            } else if (ok && (err == "suppressed_echo" || err == "hold_noop")) {
                 streamSameLang_ = false; errorState_.clearTranslation();
                 if (isFinalJob) reconciler_.markSegmentTranslationDone(segId);
-                changed = true;
+                if (err == "suppressed_echo") changed = true;
             } else if (ok) {
-                streamSameLang_ = true; errorState_.clearTranslation();
-                reconciler_.clearSegmentTranslationAndFinish(segId);
-                changed = true;
+                errorState_.clearTranslation();
+                if (isFinalJob || reconciler_.isOpenTurnUnfinalizedSegment(segId)) {
+                    streamSameLang_ = true;
+                    reconciler_.clearSegmentTranslationAndFinish(segId);
+                    changed = true;
+                }
             } else {
                 if (isFinalJob) { reconciler_.markSegmentTranslationDone(segId); changed = true; }
                 if (!err.empty() && err != "Cancelled" && errorState_.recordTranslation(err, isFinalJob)) changed = true;
             }
         }
         if (isFinalJob) contextAccumulator_.notifyFinalizedSegment(sessGen);
+        else notifyCtrlIfSpecPending();
         if (changed) notifyUpdated();
     };
     tcbs.onCommittedSplit = [this, cbEpoch](uint64_t sessGen, uint64_t segId, uint64_t prevMergeSegId,
@@ -349,6 +347,7 @@ void CaptionOrchestrator::configureTranslationPoolLocked() {
             submitTranslationActions(sessGen, cfgSnap, routeSnap,
                                      static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire)),
                                      catchUpActions);
+        else if (!isFinalJob) notifyCtrlIfSpecPending();
     };
     translationPool_.configure(cfgSnap_, std::move(tcbs));
 }
@@ -370,6 +369,11 @@ uint64_t CaptionOrchestrator::signalCtrlWorker(bool spawnIfNeeded) {
     return seq;
 }
 
+void CaptionOrchestrator::setWireTraceForTests(std::function<void(const std::string&, const std::string&)> fn) {
+    std::lock_guard<std::mutex> lk(notifyCbMu_);
+    wireTraceForTests_ = std::move(fn);
+}
+
 void CaptionOrchestrator::notifyUpdated() {
     if (shuttingDown_.load(std::memory_order_acquire)) return;
     SnapshotUpdatedFn cb;
@@ -381,7 +385,10 @@ void CaptionOrchestrator::notifyCtrlIfSpecPending() {
     if (!active_.load(std::memory_order_acquire)) return;
     bool pending = false;
     { std::lock_guard<std::mutex> lk(stateMu_); pending = (specGate_.nextPendingDueMs() != 0); }
-    if (pending) ctrlCv_.notify_one();
+    if (pending) {
+        { std::lock_guard<std::mutex> clk(ctrlMu_); ctrlSpecWake_ = true; }
+        ctrlCv_.notify_one();
+    }
 }
 
 void CaptionOrchestrator::submitTranslationActions(uint64_t gen, const AppConfig& cfg,
@@ -426,7 +433,6 @@ void CaptionOrchestrator::handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate
     std::vector<RealtimeSegmentAction> actions;
     std::vector<uint64_t> sameLangCancelIds;
     bool stateMutated = false, turnSameLang = false;
-    const std::string glossary = contextAccumulator_.currentContext().glossary;
     const uint64_t locEp = localSpeechStream_.activeCallbackEpoch();
     {
         std::lock_guard<std::mutex> lk(stateMu_);
@@ -452,7 +458,7 @@ void CaptionOrchestrator::handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate
         const size_t prevSegs = reconciler_.segments().size();
         const bool prevTailStreaming = !reconciler_.segments().empty() && reconciler_.segments().back().streaming;
         const bool canTranslate = !turnSameLang && routeSupportsTranslation(mode, routeResolved_, route);
-        const bool changed = reconciler_.applyTurnUpdate(update, nowMs, canTranslate, actions, glossary, turnSameLang);
+        const bool changed = reconciler_.applyTurnUpdate(update, nowMs, canTranslate, actions, {}, turnSameLang);
         if (turnSameLang) {
             for (const auto& act : actions)
                 if (act.segId != 0) { specGate_.erase(act.segId); sameLangCancelIds.push_back(act.segId); }
@@ -462,8 +468,11 @@ void CaptionOrchestrator::handleTurnUpdate(uint64_t gen, const CaptionTurnUpdate
                 bool queued = false;
                 for (const auto& a : actions) if (a.segId == sid) { queued = true; break; }
                 if (!queued) {
-                    const std::string curOrig = reconciler_.segmentOriginal(sid);
-                    if (!curOrig.empty()) actions.push_back(RealtimeSegmentAction{ sid, curOrig, {}, {}, false });
+                    for (const auto& s : reconciler_.segments()) {
+                        if (s.id != sid) continue;
+                        if (!s.original.empty()) actions.push_back(RealtimeSegmentAction{ sid, s.original, {}, s.translation, false });
+                        break;
+                    }
                 }
             }
         }
@@ -679,7 +688,7 @@ void CaptionOrchestrator::setDisplayMode(CaptionDisplayMode mode, const AppConfi
     }
     if (mode == CaptionDisplayMode::OriginalOnly) translationPool_.stopSession(gen);
     else if (!backfill.empty()) submitTranslationActions(gen, cfgSnap, routeSnap, mode, backfill);
-    if (isAct && routeSnap.kind == CaptionRouteKind::RealtimeGeminiLive && cfgSnap.captionUseLiveTranslate &&
+    if (isAct && routeSupportsRealtimeLiveTranslate(routeSnap.kind) && cfgSnap.captionUseLiveTranslate &&
         (prev == CaptionDisplayMode::OriginalOnly) != (mode == CaptionDisplayMode::OriginalOnly)) signalCtrlWorker();
     notifyUpdated();
 }
@@ -717,7 +726,7 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
             routeResolved_ = wsFallbackForced_ = false; specGate_.clear();
             if (isAct && wantMode != CaptionDisplayMode::OriginalOnly) pendingBackfillOnRouteResolve_ = true;
         }
-        if (aiChanged || targetLangChanged || srcLangsChanged) configureTranslationPoolLocked();
+        if (aiChanged || targetLangChanged) configureTranslationPoolLocked();
         if (isAct && (aiChanged || targetLangChanged)) translationPool_.resetSession(gen);
         if (uiLangChanged && isAct && !warmingUp_ && !isErrorStatus_)
             statusText_ = formatDefaultCaptionListeningStatus(cfg, wantSrc, paused_.load(std::memory_order_acquire));
@@ -739,8 +748,9 @@ void CaptionOrchestrator::updateConfig(const AppConfig& cfg) {
 
     if (isAct && targetLangChanged && !setDisplayModeWillBackfill && !backfill.empty() && routeReadySnap)
         submitTranslationActions(gen, cfg, routeSnap, wantMode, backfill);
-    if (isAct && (aiChanged || ((liveTranslateChanged || (targetLangChanged && cfg.captionUseLiveTranslate)) &&
-                                routeSnap.kind == CaptionRouteKind::RealtimeGeminiLive))) signalCtrlWorker();
+    if (isAct && (aiChanged ||
+                  ((liveTranslateChanged || (targetLangChanged && cfg.captionUseLiveTranslate)) &&
+                   routeSupportsRealtimeLiveTranslate(routeSnap.kind)))) signalCtrlWorker();
     if ((aiChanged || liveTranslateChanged || targetLangChanged || srcLangsChanged || uiLangChanged) &&
         !srcChanged && !modeChanged) notifyUpdated();
 }
@@ -843,14 +853,22 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                 nextSpecDue = specGate_.nextPendingDueMs();
             }
             std::unique_lock<std::mutex> clk(ctrlMu_);
-            if (nextSpecDue > 0 && !ctrlExit_ && ctrlAckSeq_ >= ctrlReqSeq_) {
+            if (ctrlSpecWake_ && !ctrlExit_ && ctrlAckSeq_ >= ctrlReqSeq_) {
+                ctrlSpecWake_ = false;
+                specTimerWake = true;
+            } else if (nextSpecDue > 0 && !ctrlExit_ && ctrlAckSeq_ >= ctrlReqSeq_) {
                 const uint64_t now = platform::monotonicMs();
                 if (now < nextSpecDue)
                     ctrlCv_.wait_for(clk, std::chrono::milliseconds(nextSpecDue - now),
-                                     [&]() { return ctrlExit_ || ctrlAckSeq_ < ctrlReqSeq_; });
+                                     [&]() { return ctrlExit_ || ctrlAckSeq_ < ctrlReqSeq_ || ctrlSpecWake_; });
+                ctrlSpecWake_ = false;
                 if (!ctrlExit_ && ctrlAckSeq_ >= ctrlReqSeq_) specTimerWake = true;
             } else {
-                ctrlCv_.wait(clk, [&]() { return ctrlExit_ || ctrlAckSeq_ < ctrlReqSeq_; });
+                ctrlCv_.wait(clk, [&]() { return ctrlExit_ || ctrlAckSeq_ < ctrlReqSeq_ || ctrlSpecWake_; });
+                if (ctrlSpecWake_ && !ctrlExit_ && ctrlAckSeq_ >= ctrlReqSeq_) {
+                    ctrlSpecWake_ = false;
+                    specTimerWake = true;
+                }
             }
             if (ctrlExit_) break;
             targetSeq = ctrlReqSeq_;
@@ -936,22 +954,12 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                 }
             }
 
-            const bool wantRealtime = !forcedFallback && isRealtimeRouteKind(route.kind);
+            const bool wantRealtime = !forcedFallback && isRealtimeCaptionRouteKind(route.kind);
             const auto curDispMode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
-            const std::string targetBcp47 = (wantRealtime && route.kind == CaptionRouteKind::RealtimeGeminiLive &&
-                                             curDispMode != CaptionDisplayMode::OriginalOnly)
-                ? mapTargetLanguageToBcp47(cfg.targetLanguage) : std::string{};
-            const bool wantLiveTr = wantRealtime && route.kind == CaptionRouteKind::RealtimeGeminiLive &&
-                                    cfg.captionUseLiveTranslate && curDispMode != CaptionDisplayMode::OriginalOnly &&
-                                    !targetBcp47.empty();
-            const RealtimeStreamKind wantRtKind = !wantRealtime ? RealtimeStreamKind::None
-                : (wantLiveTr ? RealtimeStreamKind::GeminiLiveTranslate
-                              : (route.kind == CaptionRouteKind::RealtimeGeminiLive
-                                     ? RealtimeStreamKind::GeminiLiveTranscribe
-                                     : RealtimeStreamKind::OpenAiRealtimeTranscribe));
+            RealtimeSessionConfig rcfg;
             const std::string wantRtSig = wantRealtime
-                ? (std::to_string(static_cast<int>(wantRtKind)) + "|" + targetBcp47 + "|" +
-                   route.primaryEndpoint + "|" + route.primaryApiKey) : std::string{};
+                ? buildRealtimeRouteSessionConfig(cfg, route, curDispMode, contextAccumulator_.currentContext(), rcfg)
+                : std::string{};
 
             if (wantRealtime && active_.load(std::memory_order_acquire) &&
                 gen == sessionGen_.load(std::memory_order_acquire)) {
@@ -960,23 +968,15 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                         audioSink_.store(static_cast<uint8_t>(ActiveAudioSink::None), std::memory_order_release);
                         realtimeSession_.stop(); rtRunning = false; handleRealtimeSessionBoundary(gen);
                     }
-                    const CaptionSessionContext initCtx = contextAccumulator_.currentContext();
-                    RealtimeSessionConfig rcfg;
-                    rcfg.kind = wantRtKind; rcfg.endpoint = route.primaryEndpoint; rcfg.apiKey = route.primaryApiKey;
-                    if (rcfg.kind == RealtimeStreamKind::GeminiLiveTranslate) {
-                        rcfg.targetLanguageCode = targetBcp47;
-                        rcfg.initialPromptHint = initCtx.formatForCloudVocabulary();
-                        rcfg.initialGlossaryHint = buildLiveTranslateContextInstruction(initCtx);
-                    } else if (rcfg.kind == RealtimeStreamKind::GeminiLiveTranscribe) {
-                        rcfg.initialPromptHint = initCtx.speechGrounded ? initCtx.formatForCloudVocabulary() : std::string{};
-                    } else {
-                        rcfg.initialPromptHint = initCtx.speechGrounded ? initCtx.formatForAsrPrompt() : std::string{};
-                    }
                     RealtimeCaptionCallbacks rcbs;
                     rcbs.onTurnUpdate = [this, gen](const CaptionTurnUpdate& upd) { handleTurnUpdate(gen, upd); };
                     rcbs.onStatus = [this, gen](const std::string& st, bool isErr) { applyStatusUpdate(gen, false, isErr, st, false); };
                     rcbs.onSessionBoundary = [this, gen]() { handleRealtimeSessionBoundary(gen); };
                     rcbs.onFatalFallbackToRest = [this, gen](const std::string& reason) { handleRealtimeFallbackToRest(gen, reason); };
+                    {
+                        std::lock_guard<std::mutex> nlk(notifyCbMu_);
+                        rcbs.onWireTrace = wireTraceForTests_;
+                    }
 
                     realtimeSession_.start(rcfg, std::move(rcbs));
                     if (paused_.load(std::memory_order_acquire)) realtimeSession_.setPaused(true);

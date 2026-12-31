@@ -33,6 +33,7 @@ struct TtsLocalConfig {
     std::string serverExe;
     std::string accent = "us";   // "us" or "uk"
     std::string voiceHint;       // Optional explicit voice override
+    double speed = 1.0;          // Speaking speed multiplier (0.5..2.0)
     ManagedLlamaConfig llamaCfg;
 
     bool isUsable() const {
@@ -61,6 +62,7 @@ struct LocalTtsRequestPlan {
     bool supported = true;       // False when script/language isn't supported by this model -> clean fallback to OS TTS
     std::string lang;            // BCP-47 / llama-server TTS lang tag (e.g. "en-us", "en-gb", "zh", "ja", "ko")
     std::string voice;           // Voice name (e.g. "af_heart", "bf_emma", "female", "F2", or empty for model default)
+    double speed = 1.0;          // Speaking speed multiplier (0.5..2.0)
     uint32_t expectedSampleRate = 24000;
     bool forceCpuOnly = false;
     int ctxSize = 512;

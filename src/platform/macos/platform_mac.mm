@@ -128,6 +128,13 @@ std::string defaultLlamaServerRelPath() {
     return "runtime/llama-server";
 }
 
+std::string findSystemLlamaServerFallbackUtf8() {
+    std::error_code ec;
+    if (std::filesystem::exists("/opt/homebrew/bin/llama-server", ec)) return "/opt/homebrew/bin/llama-server";
+    if (std::filesystem::exists("/usr/local/bin/llama-server", ec)) return "/usr/local/bin/llama-server";
+    return {};
+}
+
 std::string detectSystemUiLanguageCode() {
     @autoreleasepool {
         // Read the global OS language list first so choosing "auto" always reflects macOS System Settings

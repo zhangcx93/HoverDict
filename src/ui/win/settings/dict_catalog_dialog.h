@@ -63,6 +63,7 @@ private:
     void onMouseWheel(int delta) override;
     bool onOverlayMouseMove(float x, float y) override;
     bool onOverlayClick(float x, float y) override;
+    void onEditInteraction() override { closeDrop(); }
     bool onEscapeKey() override;
 
     void startLiveCatalogFetch();

@@ -18,7 +18,8 @@ enum class CloudConnectorKind {
     GeminiNative  = 1,
     OpenAiNative  = 2,
     DeepSeek      = 3,
-    OllamaNative  = 4
+    OllamaNative  = 4,
+    Bailian       = 5
 };
 
 enum class AiJsonSchemaKind {
@@ -99,6 +100,7 @@ void resetAdaptiveHedgeStateForTests();
 bool isLikelyThinkingModelName(const std::string& model);
 bool isOllamaMandatoryLowThinkModel(const std::string& model);
 bool isGeminiHeliumModel(const std::string& model);
+bool isBailianTextOnlyModelName(const std::string& model);
 bool isSlowerCloudReasoningModel(const std::string& model);
 bool isVisionRejectionError(int statusCode, const std::string& responseBody);
 std::string sanitizeErrorSnippet(std::string s);

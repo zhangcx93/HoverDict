@@ -28,6 +28,12 @@ std::string getEditTextUtf8(HWND h) {
 void setEditTextUtf8(HWND h, const std::string& utf8) {
     if (!h) return;
     std::wstring w = utf8ToWide(utf8);
+    int curLen = GetWindowTextLengthW(h);
+    if (curLen == static_cast<int>(w.size())) {
+        std::wstring cur(static_cast<size_t>(curLen), L'\0');
+        if (curLen > 0) GetWindowTextW(h, cur.data(), curLen + 1);
+        if (cur == w) return;
+    }
     SetWindowTextW(h, w.c_str());
 }
 

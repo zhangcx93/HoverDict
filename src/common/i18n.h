@@ -91,6 +91,12 @@ std::wstring localizedModelSummary(UiLang lang, const std::string& modelId, cons
 std::wstring localizedDictWordsLabel(UiLang lang, uint32_t headwords, const std::string& fallback);
 std::wstring localizedDictSummary(UiLang lang, const std::string& dictId, uint32_t headwords, const std::string& fallback);
 std::wstring localizedDictLanguageName(UiLang lang, const std::string& isoCode);
+std::wstring localizedDemoLanguageName(UiLang lang, const std::string& demoLangCode);
+std::wstring localizedTtsVoiceSubtitle(UiLang lang,
+                                       const std::string& gender,
+                                       const std::string& styleTag,
+                                       const std::string& languageTag,
+                                       bool isAuto);
 std::wstring localizedUiLangAutoLabel(UiLang lang);
 
 } // namespace hoverdict

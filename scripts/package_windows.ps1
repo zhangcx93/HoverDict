@@ -33,8 +33,23 @@ if (-not $SkipBuild) {
     if (-not $vsPath) { throw "Visual Studio / Build Tools not found." }
     $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
 
-    Write-Host "=== 1. Building HoverDict v$Ver (Windows x64, $Config) ===" -ForegroundColor Cyan
-    $cmd = "`"$vcvars`" && cmake -S `"$Root`" -B `"$BuildDir`" -G `"NMake Makefiles`" -DCMAKE_BUILD_TYPE=$Config -DHOVERDICT_BUILD_APP=ON -DHOVERDICT_GITHUB_REPO=$GithubRepo && cmake --build `"$BuildDir`""
+    $vsNinja = Join-Path $vsPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+    $hasNinja = [bool](Get-Command ninja -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $vsNinja)
+    $generator = if ($hasNinja) { "Ninja" } else { "NMake Makefiles" }
+    $cachePath = Join-Path $BuildDir "CMakeCache.txt"
+    if (Test-Path -LiteralPath $cachePath) {
+        $cacheText = [System.IO.File]::ReadAllText($cachePath)
+        $genMatch = [regex]::Match($cacheText, '(?m)^CMAKE_GENERATOR:INTERNAL=(.+)$')
+        if ($genMatch.Success -and ($genMatch.Groups[1].Value.Trim() -ne $generator)) {
+            foreach ($item in @("CMakeCache.txt", "CMakeFiles", "Makefile", "cmake_install.cmake", "build.ninja", ".ninja_deps", ".ninja_log", "CTestTestfile.cmake")) {
+                $p = Join-Path $BuildDir $item
+                if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+        }
+    }
+
+    Write-Host "=== 1. Building HoverDict v$Ver (Windows x64, $Config, $generator, LTCG=ON) ===" -ForegroundColor Cyan
+    $cmd = "`"$vcvars`" >nul && cmake -S `"$Root`" -B `"$BuildDir`" -G `"$generator`" -DCMAKE_BUILD_TYPE=$Config -DHOVERDICT_BUILD_APP=ON -DHOVERDICT_ENABLE_LTCG=ON -DHOVERDICT_GITHUB_REPO=$GithubRepo && cmake --build `"$BuildDir`""
     if (-not $SkipTests) {
         $cmd += " && ctest --test-dir `"$BuildDir`" --output-on-failure -V"
     }

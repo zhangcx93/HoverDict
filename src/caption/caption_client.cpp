@@ -1,7 +1,9 @@
 #include "caption/caption_client.h"
+#include "caption/caption_context.h"
 #include "caption/caption_stream_align.h"
 #include "caption/caption_translator.h"
 #include "caption/local_speech_stream.h"
+#include "caption/realtime_caption_session.h"
 #include "ai/ai_client.h"
 #include "ai/ai_chat_transport.h"
 #include "ai/http_client.h"
@@ -110,6 +112,100 @@ std::string formatAudioDurSec(double sec) {
     return buf;
 }
 
+bool isBailianSyncFlashAsrModel(const std::string& model) {
+    const std::string low = toLowerAscii(trimAscii(model));
+    if (low.find("realtime") != std::string::npos ||
+        low.find("streaming") != std::string::npos ||
+        low.find("filetrans") != std::string::npos) {
+        return false;
+    }
+    return low.rfind("qwen-audio-", 0) == 0 || low.rfind("fun-asr-flash", 0) == 0;
+}
+
+bool executeBailianSyncFlashAsr(const std::string& endpoint,
+                                const std::string& model,
+                                const std::string& apiKey,
+                                const std::vector<uint8_t>& wavBytes,
+                                const std::string& contextHint,
+                                int timeoutMs,
+                                const std::atomic<bool>* cancelFlag,
+                                std::string& outTranscript,
+                                std::string& outError) {
+    outTranscript.clear();
+    outError.clear();
+
+    const std::string norm = normalizeEndpointUrl(endpoint);
+    std::string url = norm;
+    if (url.find("/api/v1/services/") == std::string::npos) {
+        std::string origin = parseEndpointUrl(norm).origin;
+        if (origin.empty()) origin = "https://dashscope.aliyuncs.com";
+        url = origin + "/api/v1/services/aigc/multimodal-generation/generation";
+    }
+
+    JsonValue msgs = JsonValue::array();
+    const std::string cleanCtx = trimAscii(truncateUtf8Bytes(trimAscii(contextHint), 380));
+    if (!cleanCtx.empty()) {
+        JsonValue tp = JsonValue::object();
+        tp["type"] = "input_text";
+        tp["text"] = cleanCtx;
+        JsonValue tc = JsonValue::array();
+        tc.push_back(std::move(tp));
+        JsonValue tm = JsonValue::object();
+        tm["role"] = "user";
+        tm["content"] = std::move(tc);
+        msgs.push_back(std::move(tm));
+    }
+
+    JsonValue ia = JsonValue::object();
+    ia["data"] = "data:audio/wav;base64," + base64Encode(wavBytes.data(), wavBytes.size());
+    JsonValue ap = JsonValue::object();
+    ap["type"] = "input_audio";
+    ap["input_audio"] = std::move(ia);
+    JsonValue ac = JsonValue::array();
+    ac.push_back(std::move(ap));
+    JsonValue am = JsonValue::object();
+    am["role"] = "user";
+    am["content"] = std::move(ac);
+    msgs.push_back(std::move(am));
+
+    JsonValue input = JsonValue::object();
+    input["messages"] = std::move(msgs);
+
+    JsonValue params = JsonValue::object();
+    params["format"] = "wav";
+    params["sample_rate"] = "16000";
+
+    JsonValue payload = JsonValue::object();
+    payload["model"] = trimAscii(model).empty() ? "qwen-audio-3.1-asr-flash" : trimAscii(model);
+    payload["input"] = std::move(input);
+    payload["parameters"] = std::move(params);
+
+    HttpResponse resp = httpPostJson(url, payload.dump(), apiKey, timeoutMs, cancelFlag, "X-DashScope-SSE: disable\r\n");
+    if (!resp.ok()) {
+        outError = resp.error.empty() ? extractApiErrorMessage(resp.statusCode, resp.body) : resp.error;
+        return false;
+    }
+
+    JsonValue root;
+    if (!JsonValue::parse(resp.body, root) || !root.isObject()) {
+        outError = "Invalid JSON response from Bailian ASR";
+        return false;
+    }
+
+    std::string raw;
+    if (root.get("sentence").get("text").isString()) {
+        raw = root.get("sentence").get("text").asString();
+    } else if (root.get("output").get("text").isString()) {
+        raw = root.get("output").get("text").asString();
+    } else if (root.get("output").get("sentence").get("text").isString()) {
+        raw = root.get("output").get("sentence").get("text").asString();
+    } else if (root.get("output").get("output").get("sentence").get("text").isString()) {
+        raw = root.get("output").get("output").get("sentence").get("text").asString();
+    }
+    outTranscript = sanitizeCaptionTranscript(raw);
+    return true;
+}
+
 } // namespace
 
 std::string buildAudioTranscriptionsUrl(const std::string& chatOrBaseEndpoint) {
@@ -214,12 +310,19 @@ bool testExternalAsrConnection(const AppConfig& cfg,
     const bool explicitMultipart = lowPath.find("/audio/transcriptions") != std::string::npos ||
                                    (lowPath.size() >= 10 && lowPath.compare(lowPath.size() - 10, 10, "/inference") == 0);
     const std::string lowMd = toLowerAscii(md);
+    const bool isBailian = (detectCloudConnector(ep) == CloudConnectorKind::Bailian);
     const bool preferMultipart = explicitMultipart ||
-                                 lowMd.find("whisper") != std::string::npos ||
-                                 lowMd.find("sensevoice") != std::string::npos ||
-                                 lowMd.find("transcribe") != std::string::npos;
+                                 (!isBailian &&
+                                  (lowMd.find("whisper") != std::string::npos ||
+                                   lowMd.find("sensevoice") != std::string::npos ||
+                                   lowMd.find("transcribe") != std::string::npos));
 
     auto tryChatAudio = [&](std::string& errOut) -> bool {
+        if (isBailian && isBailianSyncFlashAsrModel(md)) {
+            std::string syncTxt;
+            return executeBailianSyncFlashAsr(ep, md, key, wav.bytes, {}, std::max(2000, timeoutMs),
+                                              cancelFlag, syncTxt, errOut);
+        }
         ChatCallRequest req;
         req.endpoint = ep;
         req.model = md;
@@ -289,6 +392,7 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
         r.translateEndpoint = ep;
         r.translateModel = cfg.ai.cloudTranslateModel.empty() ? md : trimAscii(cfg.ai.cloudTranslateModel);
         r.translateApiKey = key;
+        r.translateIsDedicatedMt = isDedicatedMtModelName(r.translateModel);
 
         if (kind == CloudConnectorKind::GeminiNative) {
             r.kind = CaptionRouteKind::RealtimeGeminiLive;
@@ -322,18 +426,27 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
                 r.externalSpeechEndpoint = extEp.empty() ? ep : extEp;
                 r.externalSpeechModel = extMd.empty() ? "whisper-1" : extMd;
                 r.externalSpeechApiKey = extKey.empty() ? key : extKey;
-            } else if (!extMd.empty()) {
-                r.externalSpeechEndpoint = extEp.empty() ? ep : extEp;
-                r.externalSpeechModel = extMd;
-                r.externalSpeechApiKey = extKey.empty() ? key : extKey;
             } else if (isExplicitAsrTranscribeModelName(md)) {
                 r.externalSpeechModel = md;
                 if (cfg.ai.cloudTranslateModel.empty()) {
                     r.translateEndpoint.clear();
                     r.translateModel.clear();
+                    r.translateIsDedicatedMt = false;
                 }
             }
         };
+
+        if (kind == CloudConnectorKind::Bailian) {
+            r.kind = CaptionRouteKind::RealtimeBailian;
+            r.providerBadge = "Bailian Live";
+            applyExplicitCloudAsrOverride();
+            if (!r.translateModel.empty()) {
+                r.translateFallbackModel = (toLowerAscii(r.translateModel) != "qwen4-35b-a3b")
+                    ? "qwen4-35b-a3b"
+                    : "qwen3.8-flash";
+            }
+            return r;
+        }
 
         if (kind == CloudConnectorKind::OpenAiNative || lowHost.find("api.openai.com") != std::string::npos) {
             r.kind = CaptionRouteKind::RealtimeOpenAi;
@@ -444,6 +557,96 @@ ResolvedCaptionRoute resolveCaptionRoute(const AppConfig& cfg,
 
     r.kind = CaptionRouteKind::Unconfigured;
     return r;
+}
+
+bool isRealtimeCaptionRouteKind(CaptionRouteKind k) {
+    return k == CaptionRouteKind::RealtimeGeminiLive ||
+           k == CaptionRouteKind::RealtimeOpenAi ||
+           k == CaptionRouteKind::RealtimeBailian;
+}
+
+bool routeSupportsRealtimeLiveTranslate(CaptionRouteKind k) {
+    return k == CaptionRouteKind::RealtimeGeminiLive ||
+           k == CaptionRouteKind::RealtimeBailian;
+}
+
+std::string formatLiveTranslateGlossaryContext(const CaptionSessionContext& ctx) {
+    std::string out = ctx.topic.empty() ? std::string{} : ("Context: " + ctx.topic + ".");
+    if (!ctx.glossary.empty()) {
+        if (!out.empty()) out += " ";
+        out += "Glossary (use these exact translations when heard): " + ctx.glossary;
+    }
+    return out;
+}
+
+std::string buildRealtimeRouteSessionConfig(const AppConfig& cfg,
+                                            const ResolvedCaptionRoute& route,
+                                            CaptionDisplayMode dispMode,
+                                            const CaptionSessionContext& initCtx,
+                                            RealtimeSessionConfig& outCfg) {
+    outCfg = RealtimeSessionConfig{};
+    if (!isRealtimeCaptionRouteKind(route.kind)) return {};
+
+    outCfg.endpoint = route.primaryEndpoint;
+    outCfg.apiKey = route.primaryApiKey;
+
+    if (route.kind == CaptionRouteKind::RealtimeGeminiLive) {
+        // Keep Gemini `languageCodes` empty for native 88-language auto-detection (never forward OCR sourceLanguages).
+        const std::string targetCode = (dispMode != CaptionDisplayMode::OriginalOnly)
+            ? mapTargetLanguageToBcp47(cfg.targetLanguage) : std::string{};
+        const bool wantLiveTr = cfg.captionUseLiveTranslate &&
+                                dispMode != CaptionDisplayMode::OriginalOnly &&
+                                !targetCode.empty();
+        outCfg.kind = wantLiveTr ? RealtimeStreamKind::GeminiLiveTranslate
+                                 : RealtimeStreamKind::GeminiLiveTranscribe;
+        if (wantLiveTr) {
+            outCfg.targetLanguageCode = targetCode;
+            outCfg.initialPromptHint = initCtx.formatForCloudVocabulary();
+            outCfg.initialGlossaryHint = formatLiveTranslateGlossaryContext(initCtx);
+        } else {
+            outCfg.initialPromptHint = initCtx.speechGrounded ? initCtx.formatForCloudVocabulary() : std::string{};
+        }
+    } else if (route.kind == CaptionRouteKind::RealtimeBailian) {
+        // Keep `initialLanguageCodes` empty for native multilingual auto-detection (never forward OCR sourceLanguages).
+        const std::string targetCode = (dispMode != CaptionDisplayMode::OriginalOnly)
+            ? mapTargetLanguageToBailianLiveTranslateCode(cfg.targetLanguage) : std::string{};
+        const bool wantLiveTr = cfg.captionUseLiveTranslate &&
+                                dispMode != CaptionDisplayMode::OriginalOnly &&
+                                !targetCode.empty();
+        outCfg.kind = wantLiveTr ? RealtimeStreamKind::BailianLiveTranslate
+                                 : RealtimeStreamKind::BailianRealtimeTranscribe;
+        if (wantLiveTr) {
+            outCfg.targetLanguageCode = targetCode;
+            outCfg.initialGlossaryHint = formatLiveTranslateGlossaryContext(initCtx);
+            if (toLowerAscii(trimAscii(route.translateModel)).find("livetranslate") != std::string::npos) {
+                outCfg.modelOverride = trimAscii(route.translateModel);
+            }
+        } else {
+            outCfg.initialPromptHint = initCtx.speechGrounded ? initCtx.formatForBailianAsrContext() : std::string{};
+            if (!route.externalSpeechModel.empty()) {
+                outCfg.modelOverride = trimAscii(route.externalSpeechModel);
+            }
+        }
+    } else {
+        outCfg.kind = RealtimeStreamKind::OpenAiRealtimeTranscribe;
+        outCfg.initialPromptHint = initCtx.speechGrounded ? initCtx.formatForAsrPrompt() : std::string{};
+        if (!route.externalSpeechModel.empty()) {
+            outCfg.modelOverride = trimAscii(route.externalSpeechModel);
+        }
+    }
+
+    std::string langSig;
+    if (outCfg.kind == RealtimeStreamKind::BailianRealtimeTranscribe) {
+        for (const auto& lc : sanitizeGeminiLanguageCodes(outCfg.initialLanguageCodes)) {
+            langSig += lc + ",";
+        }
+    }
+    return std::to_string(static_cast<int>(outCfg.kind)) + "|" +
+           outCfg.targetLanguageCode + "|" +
+           outCfg.modelOverride + "|" +
+           langSig + "|" +
+           route.primaryEndpoint + "|" +
+           route.primaryApiKey;
 }
 
 CaptionTurnOutcome executeCaptionChunk(
@@ -630,14 +833,17 @@ CaptionTurnOutcome executeCaptionChunk(
         return outcome;
     }
 
-    // Path 2: OpenAI-compatible REST Transcription Fallback (Stage-2 translation always runs asynchronously in CaptionTranslationPool)
+    // Path 2: OpenAI-compatible or Bailian REST Transcription Fallback (Stage-2 translation runs asynchronously in CaptionTranslationPool)
     std::string rawSlice;
     const std::string mergedAsrPrompt = mergeAsrPromptHints(asrContextHint, asrContinuationPrompt, 240);
-    if (route.kind == CaptionRouteKind::TwoStageOpenAiCloud || route.kind == CaptionRouteKind::RealtimeOpenAi) {
+    if (route.kind == CaptionRouteKind::TwoStageOpenAiCloud ||
+        route.kind == CaptionRouteKind::RealtimeOpenAi ||
+        route.kind == CaptionRouteKind::RealtimeBailian) {
         const std::string transEp = !route.externalSpeechEndpoint.empty()
             ? route.externalSpeechEndpoint : route.primaryEndpoint;
         const std::string transKey = !route.externalSpeechApiKey.empty()
             ? route.externalSpeechApiKey : route.primaryApiKey;
+        const bool isBailian = (detectCloudConnector(transEp) == CloudConnectorKind::Bailian);
         std::string transMd = trimAscii(route.externalSpeechModel);
         if (transMd.empty() && !trimAscii(cfg.ai.externalAsrModel).empty()) {
             transMd = trimAscii(cfg.ai.externalAsrModel);
@@ -645,15 +851,56 @@ CaptionTurnOutcome executeCaptionChunk(
         if (transMd.empty()) {
             transMd = isExplicitAsrTranscribeModelName(route.primaryModel)
                 ? trimAscii(route.primaryModel)
-                : std::string("gpt-4o-mini-transcribe");
+                : std::string(isBailian ? "qwen-audio-3.1-asr-flash" : "gpt-4o-mini-transcribe");
         }
         EncodedAudioChunk enc;
-        encodeCaptionAudioForCloud(audioChunk.pcm16Mono.data(), audioChunk.pcm16Mono.size(),
-                                   audioChunk.sampleRate, /*allowAac=*/false, enc);
-        if (!executeAudioTranscriptionsMultipart(
-                transEp, transMd, transKey,
-                enc, mergedAsrPrompt, timeoutMs, cancelFlag, rawSlice, outcome.errorMessage)) {
-            return outcome;
+        if (isBailian) {
+            encodePcm16MonoToWav(audioChunk.pcm16Mono.data(), audioChunk.pcm16Mono.size(),
+                                 audioChunk.sampleRate, enc.bytes);
+            enc.mimeType = "audio/wav";
+            enc.formatTag = "wav";
+            enc.fileExt = "wav";
+
+            if (isBailianSyncFlashAsrModel(transMd)) {
+                if (!executeBailianSyncFlashAsr(transEp, transMd, transKey, enc.bytes, mergedAsrPrompt,
+                                                timeoutMs, cancelFlag, rawSlice, outcome.errorMessage)) {
+                    return outcome;
+                }
+            } else {
+                ChatCallRequest req;
+                req.endpoint = transEp;
+                req.model = transMd;
+                req.apiKey = transKey;
+                req.systemPrompt = mergedAsrPrompt;
+                req.includeEmptySystemPrompt = mergedAsrPrompt.empty();
+                req.audioBytes = &enc.bytes;
+                req.audioMimeType = "audio/wav";
+                req.audioFormatTag = "wav";
+                req.maxTokens = 256;
+                req.timeoutMs = timeoutMs;
+                req.cancelFlag = cancelFlag;
+                req.schema = AiJsonSchemaKind::None;
+                req.allowHedge = false;
+                ChatCallResponse r = executeChatCompletion(req);
+                if (!r.ok) {
+                    if (r.error.find("Empty content") != std::string::npos) {
+                        outcome.ok = true;
+                        outcome.finalTurn.explicitlyEmpty = true;
+                        return outcome;
+                    }
+                    outcome.errorMessage = r.error;
+                    return outcome;
+                }
+                rawSlice = sanitizeCaptionTranscript(r.assistantText);
+            }
+        } else {
+            encodeCaptionAudioForCloud(audioChunk.pcm16Mono.data(), audioChunk.pcm16Mono.size(),
+                                       audioChunk.sampleRate, /*allowAac=*/false, enc);
+            if (!executeAudioTranscriptionsMultipart(
+                    transEp, transMd, transKey,
+                    enc, mergedAsrPrompt, timeoutMs, cancelFlag, rawSlice, outcome.errorMessage)) {
+                return outcome;
+            }
         }
     } else {
         outcome.errorMessage = "Unsupported fallback caption route";

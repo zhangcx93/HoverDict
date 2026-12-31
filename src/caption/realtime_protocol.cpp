@@ -7,6 +7,8 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <unordered_set>
 
 namespace hoverdict {
@@ -107,8 +109,16 @@ std::string stripGeminiControlTokens(const std::string& raw) {
 
 JsonValue makeGeminiRealtimeActivityCfg(bool manualActivityDetection) {
     JsonValue aad = JsonValue::object();
-    if (manualActivityDetection) aad["disabled"] = true;
-    else aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
+    if (manualActivityDetection) {
+        aad["disabled"] = true;
+    } else {
+        // `END_SENSITIVITY_LOW` + `1000ms` silence preserves natural dialogue phrasing (0% mid-sentence
+        // chops & 0 tail-bleeds on paused dialogue); continuous monologues roll over cleanly via local
+        // RMS pause detection below the ~4k-token KV cliff. Omit `prefixPaddingMs` (0/100ms drops finals).
+        aad["startOfSpeechSensitivity"] = "START_SENSITIVITY_HIGH";
+        aad["endOfSpeechSensitivity"] = "END_SENSITIVITY_LOW";
+        aad["silenceDurationMs"] = 1000;
+    }
     JsonValue rtCfg = JsonValue::object();
     rtCfg["automaticActivityDetection"] = std::move(aad);
     return rtCfg;
@@ -230,6 +240,49 @@ bool bcp47MatchesTargetLanguage(const std::string& inLang, const std::string& ta
         return isTrad(a) == isTrad(b);
     }
     return true;
+}
+
+bool isBailianInferenceWsAsrModel(const std::string& modelName) {
+    const std::string low = toLowerAscii(trimAscii(modelName));
+    if (low.empty()) return true; // Default: `qwen-audio-3.1-asr-flash-streaming`
+    if (low.rfind("fun-asr", 0) == 0 || low.rfind("paraformer", 0) == 0 || low.rfind("gummy", 0) == 0) {
+        return true;
+    }
+    return low.find("realtime") == std::string::npos;
+}
+
+std::string makeBailianInferenceTaskId() {
+    static std::atomic<uint64_t> sSeq{ 1 };
+    const uint64_t t = platform::monotonicMs();
+    const uint64_t n = sSeq.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t mix = (t * 0x9E3779B97F4A7C15ULL) ^ (n * 0xBF58476D1CE4E5B9ULL);
+    char buf[33];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                  static_cast<unsigned long long>(t ^ (n << 24)),
+                  static_cast<unsigned long long>(mix));
+    return std::string(buf, 32);
+}
+
+std::string buildBailianRealtimeWsUrl(const std::string& endpoint, const std::string& modelName) {
+    const std::string md = trimAscii(modelName).empty() ? "qwen-audio-3.1-asr-flash-streaming" : trimAscii(modelName);
+    const std::string origin = httpOriginToWsOrigin(endpoint, "https://dashscope.aliyuncs.com");
+    if (isBailianInferenceWsAsrModel(md)) {
+        return origin + "/api-ws/v1/inference";
+    }
+    return origin + "/api-ws/v1/realtime?model=" + urlEncodeQueryValue(md);
+}
+
+std::string mapTargetLanguageToBailianLiveTranslateCode(const std::string& targetLang) {
+    const std::string bcp = mapTargetLanguageToBcp47(targetLang);
+    if (bcp.empty()) return {};
+    const std::string lo = toLowerAscii(bcp);
+    // `qwen3.8-livetranslate-flash-realtime` outputs Simplified Chinese under `"zh"`.
+    // Return empty for Traditional Chinese (`zh-Hant`) so Live Caption uses the 2-stage
+    // `qwen-audio-3.1-asr-flash-streaming` + `qwen4-35b-a3b` pipeline for strict Traditional script fidelity.
+    if (lo == "zh-hant" || lo == "zh-tw" || lo == "zh-hk") return {};
+    if (lo == "zh-hans" || lo == "zh-cn" || lo == "zh") return "zh";
+    const size_t dash = lo.find('-');
+    return (dash == std::string::npos) ? lo : lo.substr(0, dash);
 }
 
 std::string buildGeminiLiveSetupJson(const std::string& modelName,
@@ -540,10 +593,24 @@ bool parseOpenAiRealtimeServerMessage(const std::string& jsonText, OpenAiRealtim
 
     out.type = root.get("type").asString();
     out.itemId = root.get("item_id").asString();
+    out.languageCode = root.get("language").asString();
     if (out.type == "conversation.item.input_audio_transcription.delta") {
         out.delta = root.get("delta").asString();
+    } else if (out.type == "conversation.item.input_audio_transcription.text") {
+        // DashScope `qwen3-asr-flash-realtime` emits stabilized prefix `text` + rolling suffix `stash`.
+        out.stablePrefix = root.get("text").asString();
+        out.delta = out.stablePrefix + root.get("stash").asString();
+        out.isFullInterimReplace = true;
     } else if (out.type == "conversation.item.input_audio_transcription.completed") {
+        out.hasTranscriptField = root.has("transcript") && root.get("transcript").isString();
         out.transcript = root.get("transcript").asString();
+        if (root.get("usage").isObject()) {
+            const int tot = root.get("usage").get("total_tokens").asInt(0);
+            if (tot > 0) out.usageTotalTokens = static_cast<uint32_t>(tot);
+        }
+    } else if (out.type == "response.done" && root.get("response").get("usage").isObject()) {
+        const int tot = root.get("response").get("usage").get("total_tokens").asInt(0);
+        if (tot > 0) out.usageTotalTokens = static_cast<uint32_t>(tot);
     } else if ((out.type == "error" || out.type == "conversation.item.input_audio_transcription.failed") &&
                root.get("error").isObject()) {
         const auto& e = root.get("error");
@@ -584,297 +651,11 @@ void Upsampler16kTo24k::flushTail(std::vector<int16_t>& out24k) {
     reset();
 }
 
-void RealtimeCaptionSession::flushOpenAiPendingItems(bool force) {
-    std::lock_guard<std::mutex> elk(emitMu_);
-    std::vector<CaptionTurnUpdate> toEmit;
-    uint32_t finalsCount = 0;
-    {
-        std::lock_guard<std::mutex> plk(parseMu_);
-        if (openaiCompleted_.empty() && (!force || !oaiHadOpenInterim_)) return;
-        const uint64_t now = platform::monotonicMs();
-        if (!force && (activeOpenAiItemRxMs_ == 0 || now < activeOpenAiItemRxMs_ + 2500ULL)) return;
-
-        auto takeTurnId = [&](const std::string& id) {
-            auto tit = openaiItemTurnIds_.find(id);
-            const uint64_t tid = (tit != openaiItemTurnIds_.end()) ? tit->second : ++nextTurnId_;
-            if (tit != openaiItemTurnIds_.end()) openaiItemTurnIds_.erase(tit);
-            return tid;
-        };
-        while (!openaiItemOrder_.empty()) {
-            const std::string headId = openaiItemOrder_.front();
-            auto cit = openaiCompleted_.find(headId);
-            if (cit != openaiCompleted_.end()) {
-                const uint64_t tid = takeTurnId(headId);
-                const std::string text = std::move(cit->second);
-                openaiCompleted_.erase(cit);
-                openaiItemDeltas_.erase(headId);
-                openaiItemOrder_.pop_front();
-                if (activeOpenAiItemId_ == headId) { lastEmittedInterim_.clear(); oaiHadOpenInterim_ = false; }
-                if (!text.empty()) { toEmit.push_back(CaptionTurnUpdate{ tid, text, text, true }); ++finalsCount; }
-            } else if (force || !openaiCompleted_.empty()) {
-                auto dit = openaiItemDeltas_.find(headId);
-                const std::string text = (dit != openaiItemDeltas_.end())
-                    ? sanitizeCaptionTranscript(dit->second, false) : std::string{};
-                const uint64_t tid = takeTurnId(headId);
-                if (dit != openaiItemDeltas_.end()) openaiItemDeltas_.erase(dit);
-                openaiItemOrder_.pop_front();
-                lastEmittedInterim_.clear();
-                oaiHadOpenInterim_ = false;
-                if (!text.empty()) { toEmit.push_back(CaptionTurnUpdate{ tid, text, text, true }); ++finalsCount; }
-            } else {
-                break;
-            }
-        }
-        activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
-        activeOpenAiItemRxMs_ = activeOpenAiItemId_.empty() ? 0 : now;
-        if (!force && !activeOpenAiItemId_.empty()) {
-            auto nit = openaiItemDeltas_.find(activeOpenAiItemId_);
-            if (nit != openaiItemDeltas_.end()) {
-                const std::string nextInt = sanitizeCaptionTranscript(nit->second, true);
-                if (!nextInt.empty()) {
-                    auto ntit = openaiItemTurnIds_.find(activeOpenAiItemId_);
-                    const uint64_t ntid = (ntit != openaiItemTurnIds_.end())
-                        ? ntit->second : (openaiItemTurnIds_[activeOpenAiItemId_] = ++nextTurnId_);
-                    lastEmittedInterim_ = nextInt;
-                    oaiHadOpenInterim_ = true;
-                    toEmit.push_back(CaptionTurnUpdate{ ntid, {}, nextInt, false });
-                }
-            }
-        }
-    }
-    if (finalsCount > 0) serverFinalSeq_.fetch_add(finalsCount, std::memory_order_acq_rel);
-    for (const auto& u : toEmit) emitTurnUpdateLocked(u);
-}
-
-void RealtimeCaptionSession::handleOpenAiIncomingJson(const std::shared_ptr<WsConnState>& connState,
-                                                      const std::string& jsonText) {
-    OpenAiRealtimeServerEvent ev;
-    if (!parseOpenAiRealtimeServerMessage(jsonText, ev)) return;
-
-    if (ev.type == "session.updated" || ev.type == "transcription_session.updated") {
-        { std::lock_guard<std::mutex> wlk(connState->mu); connState->setupComplete = true; }
-        connState->cv.notify_all();
-        return;
-    }
-    if (ev.type == "error") {
-        const std::string detail = ev.errorMessage.empty() ? ev.errorCode : ev.errorMessage;
-        {
-            std::lock_guard<std::mutex> wlk(connState->mu);
-            if (!connState->setupComplete) {
-                connState->peerError = detail;
-                connState->peerClosed = true;
-                connState->wakeLoop.store(true, std::memory_order_release);
-                connState->cv.notify_all();
-                return;
-            }
-        }
-        logWarn("RealtimeCaption [OpenAI]: server error: " + detail);
-        return;
-    }
-    if (!connState->routingActive.load(std::memory_order_acquire)) return;
-
-    const uint64_t nowMs = platform::monotonicMs();
-    auto registerItemLocked = [&](const std::string& id, bool checkCompleted) -> uint64_t {
-        if (!id.empty() && std::find(openaiItemOrder_.begin(), openaiItemOrder_.end(), id) == openaiItemOrder_.end() &&
-            (!checkCompleted || openaiCompleted_.find(id) == openaiCompleted_.end())) {
-            openaiItemOrder_.push_back(id);
-            if (openaiItemOrder_.size() > 32u) {
-                const std::string dropId = openaiItemOrder_.front();
-                openaiItemOrder_.pop_front();
-                openaiItemDeltas_.erase(dropId);
-                openaiItemTurnIds_.erase(dropId);
-                openaiCompleted_.erase(dropId);
-                if (activeOpenAiItemId_ == dropId) {
-                    activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
-                    activeOpenAiItemRxMs_ = activeOpenAiItemId_.empty() ? 0 : nowMs;
-                }
-            }
-        }
-        auto tit = openaiItemTurnIds_.find(id);
-        const uint64_t tid = (tit != openaiItemTurnIds_.end()) ? tit->second : (openaiItemTurnIds_[id] = ++nextTurnId_);
-        if (activeOpenAiItemId_.empty() && !id.empty()) {
-            activeOpenAiItemId_ = id;
-            activeOpenAiItemRxMs_ = nowMs;
-        }
-        return tid;
-    };
-    auto takeTurnIdLocked = [&](const std::string& id) {
-        auto tit = openaiItemTurnIds_.find(id);
-        const uint64_t tid = (tit != openaiItemTurnIds_.end()) ? tit->second : ++nextTurnId_;
-        if (tit != openaiItemTurnIds_.end()) openaiItemTurnIds_.erase(tit);
-        return tid;
-    };
-
-    if (ev.type == "input_audio_buffer.speech_started") {
-        oaiServerInSpeech_.store(true, std::memory_order_release);
-        noteServerRx(nowMs);
-        return;
-    }
-    if (ev.type == "input_audio_buffer.speech_stopped" || ev.type == "input_audio_buffer.committed") {
-        if (ev.type == "input_audio_buffer.committed") {
-            oaiServerInSpeech_.store(false, std::memory_order_release);
-            if (!ev.itemId.empty()) {
-                std::lock_guard<std::mutex> plk(parseMu_);
-                registerItemLocked(ev.itemId, true);
-            }
-        }
-        noteServerRx(nowMs);
-        return;
-    }
-
-    std::lock_guard<std::mutex> elk(emitMu_);
-
-    auto drainReadyOpenAiLocked = [&](std::vector<CaptionTurnUpdate>& outVec, uint32_t& outFinals) {
-        while (!activeOpenAiItemId_.empty()) {
-            auto cit = openaiCompleted_.find(activeOpenAiItemId_);
-            if (cit == openaiCompleted_.end()) break;
-            const std::string doneId = activeOpenAiItemId_;
-            const uint64_t tid = takeTurnIdLocked(doneId);
-            const std::string txt = std::move(cit->second);
-            openaiCompleted_.erase(cit);
-            openaiItemDeltas_.erase(doneId);
-            openaiItemOrder_.erase(std::remove(openaiItemOrder_.begin(), openaiItemOrder_.end(), doneId),
-                                   openaiItemOrder_.end());
-            activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
-            lastEmittedInterim_.clear();
-            oaiHadOpenInterim_ = false;
-            if (!txt.empty()) { outVec.push_back(CaptionTurnUpdate{ tid, txt, txt, true }); ++outFinals; }
-        }
-        activeOpenAiItemRxMs_ = activeOpenAiItemId_.empty() ? 0 : nowMs;
-        if (!activeOpenAiItemId_.empty()) {
-            auto nit = openaiItemDeltas_.find(activeOpenAiItemId_);
-            if (nit != openaiItemDeltas_.end()) {
-                const std::string nextBuffered = sanitizeCaptionTranscript(nit->second, true);
-                if (!nextBuffered.empty()) {
-                    const uint64_t nextTid = registerItemLocked(activeOpenAiItemId_, false);
-                    lastEmittedInterim_ = nextBuffered;
-                    oaiHadOpenInterim_ = true;
-                    outVec.push_back(CaptionTurnUpdate{ nextTid, {}, nextBuffered, false });
-                }
-            }
-        }
-    };
-
-    if (ev.type == "conversation.item.input_audio_transcription.failed") {
-        logWarn("RealtimeCaption [OpenAI]: item transcription failed (" + ev.itemId + "): " +
-                (ev.errorMessage.empty() ? ev.errorCode : ev.errorMessage));
-        std::vector<CaptionTurnUpdate> toEmit;
-        uint32_t finalsCount = 0;
-        {
-            std::lock_guard<std::mutex> plk(parseMu_);
-            openaiItemDeltas_.erase(ev.itemId);
-            openaiItemTurnIds_.erase(ev.itemId);
-            openaiCompleted_.erase(ev.itemId);
-            if (!ev.itemId.empty()) {
-                openaiItemOrder_.erase(std::remove(openaiItemOrder_.begin(), openaiItemOrder_.end(), ev.itemId),
-                                       openaiItemOrder_.end());
-            }
-            if (activeOpenAiItemId_ == ev.itemId) {
-                activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
-                lastEmittedInterim_.clear();
-                oaiHadOpenInterim_ = false;
-                drainReadyOpenAiLocked(toEmit, finalsCount);
-            }
-        }
-        if (finalsCount > 0) serverFinalSeq_.fetch_add(finalsCount, std::memory_order_acq_rel);
-        for (const auto& u : toEmit) emitTurnUpdateLocked(u);
-        return;
-    }
-
-    if (ev.type == "conversation.item.input_audio_transcription.delta") {
-        if (ev.delta.empty()) return;
-        std::string interim;
-        uint64_t itemTurnId = 0;
-        {
-            std::lock_guard<std::mutex> plk(parseMu_);
-            itemTurnId = registerItemLocked(ev.itemId, false);
-            std::string& buf = openaiItemDeltas_[ev.itemId];
-            buf += ev.delta;
-            if (ev.itemId.empty() || ev.itemId == activeOpenAiItemId_) {
-                activeOpenAiItemRxMs_ = nowMs;
-                const std::string clean = sanitizeCaptionTranscript(buf, true);
-                if (!clean.empty() && clean != lastEmittedInterim_) {
-                    lastEmittedInterim_ = clean;
-                    oaiHadOpenInterim_ = true;
-                    interim = clean;
-                }
-            }
-        }
-        noteServerRx(nowMs);
-        if (!interim.empty()) emitTurnUpdateLocked(CaptionTurnUpdate{ itemTurnId, {}, interim, false });
-        return;
-    }
-
-    if (ev.type == "conversation.item.input_audio_transcription.completed") {
-        std::vector<CaptionTurnUpdate> toEmit;
-        uint32_t finalsCount = 0;
-        {
-            std::lock_guard<std::mutex> plk(parseMu_);
-            auto it = openaiItemDeltas_.find(ev.itemId);
-            const std::string rawFinal = !ev.transcript.empty()
-                ? ev.transcript : (it != openaiItemDeltas_.end() ? it->second : std::string{});
-            const std::string finalStr = sanitizeCaptionTranscript(rawFinal, false);
-
-            if (!ev.itemId.empty() && !activeOpenAiItemId_.empty() && ev.itemId != activeOpenAiItemId_ &&
-                (activeOpenAiItemRxMs_ == 0 || nowMs < activeOpenAiItemRxMs_ + 2500ULL)) {
-                registerItemLocked(ev.itemId, false);
-                openaiCompleted_[ev.itemId] = finalStr;
-                if (it != openaiItemDeltas_.end()) openaiItemDeltas_.erase(it);
-            } else if (!ev.itemId.empty() && !activeOpenAiItemId_.empty() && ev.itemId != activeOpenAiItemId_) {
-                const std::string staleId = activeOpenAiItemId_;
-                auto sdit = openaiItemDeltas_.find(staleId);
-                const std::string staleTxt = (sdit != openaiItemDeltas_.end())
-                    ? sanitizeCaptionTranscript(sdit->second, false) : std::string{};
-                const uint64_t stid = takeTurnIdLocked(staleId);
-                if (sdit != openaiItemDeltas_.end()) openaiItemDeltas_.erase(sdit);
-                openaiCompleted_.erase(staleId);
-                openaiItemOrder_.erase(std::remove(openaiItemOrder_.begin(), openaiItemOrder_.end(), staleId),
-                                       openaiItemOrder_.end());
-                if (!staleTxt.empty() || oaiHadOpenInterim_) {
-                    toEmit.push_back(CaptionTurnUpdate{ stid, staleTxt, staleTxt, true });
-                    ++finalsCount;
-                }
-                registerItemLocked(ev.itemId, false);
-                openaiCompleted_[ev.itemId] = finalStr;
-                if (it != openaiItemDeltas_.end()) openaiItemDeltas_.erase(it);
-                activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
-                activeOpenAiItemRxMs_ = nowMs;
-                lastEmittedInterim_.clear();
-                oaiHadOpenInterim_ = false;
-                drainReadyOpenAiLocked(toEmit, finalsCount);
-            } else {
-                const uint64_t doneTurnId = takeTurnIdLocked(ev.itemId);
-                if (it != openaiItemDeltas_.end()) openaiItemDeltas_.erase(it);
-                if (!ev.itemId.empty()) {
-                    openaiItemOrder_.erase(std::remove(openaiItemOrder_.begin(), openaiItemOrder_.end(), ev.itemId),
-                                           openaiItemOrder_.end());
-                }
-                if (openaiItemDeltas_.size() > 32u) {
-                    openaiItemDeltas_.clear(); openaiItemTurnIds_.clear();
-                    openaiCompleted_.clear(); openaiItemOrder_.clear();
-                }
-                const bool sealOpenInterim = (ev.itemId.empty() || activeOpenAiItemId_ == ev.itemId) && oaiHadOpenInterim_;
-                activeOpenAiItemId_ = openaiItemOrder_.empty() ? std::string{} : openaiItemOrder_.front();
-                lastEmittedInterim_.clear();
-                oaiHadOpenInterim_ = false;
-                if (!finalStr.empty() || sealOpenInterim) {
-                    CaptionTurnUpdate doneUpd{ doneTurnId, finalStr, finalStr, true };
-                    doneUpd.retractOpenTurn = finalStr.empty();
-                    toEmit.push_back(std::move(doneUpd));
-                    ++finalsCount;
-                }
-                drainReadyOpenAiLocked(toEmit, finalsCount);
-            }
-        }
-        noteServerRx(nowMs);
-        if (finalsCount > 0) serverFinalSeq_.fetch_add(finalsCount, std::memory_order_acq_rel);
-        for (const auto& u : toEmit) emitTurnUpdateLocked(u);
-    }
-}
-
 void RealtimeCaptionSession::discardOpenTurn() {
     openInterimEstTokens_.store(0, std::memory_order_release);
     openTurnLastTextChangeMs_.store(0, std::memory_order_release);
+    hasLiveTransAccum_.store(false, std::memory_order_release);
+    hasOpenAiPendingFlush_.store(false, std::memory_order_release);
     turnDiscardedSeq_.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> elk(emitMu_);
     std::lock_guard<std::mutex> plk(parseMu_);
@@ -883,9 +664,13 @@ void RealtimeCaptionSession::discardOpenTurn() {
     vadSpanClosed_ = false;
     lastEmittedInterim_.clear();
     lastInterimLangCode_.clear();
+    lastRawGeminiInterim_.clear();
+    geminiPendingAeWithoutFinal_ = false;
+    geminiStabilizer_.reset();
     manualTurnAccounted_ = false;
     oaiHadOpenInterim_ = false;
     openaiItemDeltas_.clear();
+    itemStabilizers_.clear();
     openaiItemTurnIds_.clear();
     openaiCompleted_.clear();
     openaiItemOrder_.clear();
@@ -898,6 +683,7 @@ void RealtimeCaptionSession::discardOpenTurn() {
     liveTransLastUpdateMs_ = 0;
     liveTransLastInMs_ = 0;
     liveTransInputFinished_ = false;
+    liveTransOutputFinished_ = false;
 }
 
 std::vector<int16_t> RealtimeCaptionSession::drainPendingPcm16() {
@@ -928,9 +714,9 @@ std::vector<int16_t> RealtimeCaptionSession::drainPendingPcm16() {
 
 bool RealtimeCaptionSession::hasActiveUnfinalizedTurn(GeminiLiveWireMode wireMode) {
     std::lock_guard<std::mutex> plk(parseMu_);
-    if (cfg_.kind == RealtimeStreamKind::OpenAiRealtimeTranscribe) return oaiHadOpenInterim_;
     if (wireMode == GeminiLiveWireMode::LiveTranslate) return !liveTransInAccum_.empty();
-    return geminiTurnId_ != 0 || !uncommittedVadSpans_.empty();
+    if (!isGeminiRealtimeKind(cfg_.kind)) return oaiHadOpenInterim_ || !itemStabilizers_.empty();
+    return geminiTurnId_ != 0 || !uncommittedVadSpans_.empty() || !lastRawGeminiInterim_.empty();
 }
 
 bool isRealtimeAuthOrBillingFatalError(const std::string& msg) {
@@ -941,7 +727,8 @@ bool isRealtimeAuthOrBillingFatalError(const std::string& msg) {
         if (low.find(transient) != std::string::npos) return false;
     }
     for (const char* fatal : { "http 401", "http 402", "invalid api key", "invalid_api_key",
-                               "api key not valid", "api_key_invalid", "unauthorized", "billing" }) {
+                               "api key not valid", "api_key_invalid", "unauthorized", "billing",
+                               "arrearage", "overdue-payment", "access denied" }) {
         if (low.find(fatal) != std::string::npos) return true;
     }
     return low.find("api key") != std::string::npos &&

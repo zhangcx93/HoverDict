@@ -1,4 +1,5 @@
 #include "ui/win/onboarding_window.h"
+#include "ui/settings_presets.h"
 #include "common/config.h"
 #include "common/utf8.h"
 #include "input/touchpad_gesture.h"
@@ -186,21 +187,20 @@ void OnboardingWindow::renderStepModels(ui::VStack& page, const ui::UiPainter& p
     std::wstring sub3 = trW(uiLang_, StrId::OnbStep3Sub);
     p.drawText(sub3, ui::text::captionWrap(), page.take(std::max(18.0f, p.measureTextH(sub3, ui::text::captionWrap(), contentW)), 4.0f), p.br.sec.Get());
 
-    // Quick Official Cloud API card (Gemini / OpenAI — paste key only, zero model/endpoint typing!)
+    // Quick Official Cloud API card (Gemini / Bailian / OpenAI — paste key only, zero model/endpoint typing!)
     {
-        const bool isGem = (cloudOfficialMode_ == CloudApiMode::GeminiOfficial);
         const bool cloudReady = (workingCfg_.ai.effectiveProvider() == AiProvider::CloudApi &&
                                  inferCloudApiMode(workingCfg_.ai) == cloudOfficialMode_ &&
                                  !trimAscii(workingCfg_.ai.cloudApiKey).empty());
         const std::wstring hintTxt = !cloudTestStatus_.empty()
             ? cloudTestStatus_
-            : trW(uiLang_, isGem ? StrId::SetCloudOfficialGeminiDesc : StrId::SetCloudOfficialOpenAiDesc);
+            : trW(uiLang_, settings_ui::officialCloudDescId(cloudOfficialMode_));
 
         ui::CardBuilder card(page, 16.0f, 12.0f, 8.0f, 12.0f);
         auto& body = card.body();
         RectF hdrR = body.take(22.0f);
         RectF segTrack = body.take(32.0f, 8.0f);
-        auto seg = ui::layoutSegmented(segTrack, 2);
+        auto seg = ui::layoutSegmented(segTrack, 3);
 
         ui::HStack keyRow(body.take(ui::kInputH, 8.0f), 10.0f);
         RectF testBtnR = keyRow.takeRight(p.measureButtonW(trW(uiLang_, StrId::SetBtnTestConn), 112.0f, 14.0f), ui::kInputH);
@@ -221,14 +221,20 @@ void OnboardingWindow::renderStepModels(ui::VStack& page, const ui::UiPainter& p
         }
         p.drawVCentered(trW(uiLang_, StrId::OnbCloudCardTitle), ui::text::body(true), hdrR, p.br.primary.Get());
 
-        // 2-way Official Service Segmented Control: Gemini (Official) | OpenAI (Official)
+        // 3-way Official Service Segmented Control: Gemini | Bailian | OpenAI
+        const int selIdx = (cloudOfficialMode_ == CloudApiMode::GeminiOfficial) ? 0
+                         : ((cloudOfficialMode_ == CloudApiMode::BailianOfficial) ? 1 : 2);
         p.drawSegmented(
             { { seg.items[0], isHov(HitKind::CloudModeGemini) },
-              { seg.items[1], isHov(HitKind::CloudModeOpenAi) } },
-            isGem ? 0 : 1,
-            { trW(uiLang_, StrId::SetCloudModeGemini), trW(uiLang_, StrId::SetCloudModeOpenAi) });
+              { seg.items[1], isHov(HitKind::CloudModeBailian) },
+              { seg.items[2], isHov(HitKind::CloudModeOpenAi) } },
+            selIdx,
+            { trW(uiLang_, StrId::SetCloudModeGemini),
+              trW(uiLang_, StrId::SetCloudModeBailian),
+              trW(uiLang_, StrId::SetCloudModeOpenAi) });
         hits_.push_back({ seg.items[0], HitKind::CloudModeGemini, -1, "", false });
-        hits_.push_back({ seg.items[1], HitKind::CloudModeOpenAi, -1, "", false });
+        hits_.push_back({ seg.items[1], HitKind::CloudModeBailian, -1, "", false });
+        hits_.push_back({ seg.items[2], HitKind::CloudModeOpenAi, -1, "", false });
 
         // API Key Input Frame + Test Connection Button
         p.drawInputFrame(cloudKeyFieldRect_, edCloudKey_);
@@ -320,9 +326,8 @@ void OnboardingWindow::renderStepReady(ui::VStack& page, const ui::UiPainter& p)
     const AiProvider effProv = workingCfg_.ai.effectiveProvider();
     if (effProv == AiProvider::CloudApi) {
         const CloudApiMode cm = inferCloudApiMode(workingCfg_.ai);
-        aiSum = trW(uiLang_, cm == CloudApiMode::GeminiOfficial ? StrId::SetCloudModeGemini
-                           : (cm == CloudApiMode::OpenAiOfficial ? StrId::SetCloudModeOpenAi
-                                                                 : StrId::SetProvCloudTitle));
+        aiSum = trW(uiLang_, cm != CloudApiMode::Custom
+            ? settings_ui::officialCloudModeLabelId(cm) : StrId::SetProvCloudTitle);
     } else if (effProv == AiProvider::Off) {
         aiSum = trW(uiLang_, StrId::SetProvOffTitle);
     } else {

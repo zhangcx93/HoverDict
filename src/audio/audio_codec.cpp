@@ -297,7 +297,7 @@ void DualStreamAudioMixer16k::drainReady(uint64_t nowMs, bool sysActive, bool mi
 
     constexpr uint64_t kIdlePadAfterMs = 32ULL;
     constexpr uint64_t kCoveredGraceMs = 24ULL;
-    constexpr size_t kInitialIdlePadSamples = (kCaptionSampleRate * 120) / 1000; // 1920 samples (120ms)
+    constexpr size_t kInitialIdlePadSamples = (kCaptionSampleRate * 40) / 1000;  // 640 samples (40ms)
     constexpr size_t kMaxDriftSamples = (kCaptionSampleRate * 240) / 1000;       // 3840 samples (240ms)
     constexpr size_t kTargetDriftSamples = (kCaptionSampleRate * 100) / 1000;    // 1600 samples (100ms)
 

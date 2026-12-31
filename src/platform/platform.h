@@ -45,6 +45,9 @@ std::string getAppCacheDirUtf8();
 // Platform-specific default relative path for managed llama-server binary.
 std::string defaultLlamaServerRelPath();
 
+// Optional OS-standard fallback path for llama-server (e.g. Homebrew on macOS) when not in bundle/user dir.
+std::string findSystemLlamaServerFallbackUtf8();
+
 // Returns the OS user UI language in BCP-47 form (e.g. "en-US", "zh-Hans", "tr-TR").
 std::string detectSystemUiLanguageCode();
 

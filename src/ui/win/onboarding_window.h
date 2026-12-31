@@ -34,6 +34,7 @@ public:
               CompleteCallback onComplete);
 
     void close();
+    void syncRuntimeState(const AppConfig& liveCfg);
     bool isOpen() const { return hwnd_ != nullptr && IsWindowVisible(hwnd_); }
     HWND hwnd() const { return hwnd_; }
     float dpiScale() const { return dpiScale_; }
@@ -45,7 +46,7 @@ private:
     enum class HitKind {
         None = 0, StepPill, SourceLangChip, TargetLangPicker, TargetLangItem,
         DictDownloadBtn, DictCancelBtn, DictImportBtn, DictBrowseAllBtn,
-        CloudModeGemini, CloudModeOpenAi, CloudTestBtn,
+        CloudModeGemini, CloudModeBailian, CloudModeOpenAi, CloudTestBtn,
         ModelDownloadBtn, ModelCancelBtn, ModelAltCloudBtn, ModelAltOfflineBtn,
         BackBtn, SkipBtn, NextOrFinishBtn
     };

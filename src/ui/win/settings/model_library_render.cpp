@@ -237,7 +237,7 @@ void ModelLibraryDialog::onPositionEdits() {
     ensureEditFont();
     bool vis = (subTab_ == 2) && !rEdMarketQuery_.empty();
     editHost_.place(edMarketQuery_, rEdMarketQuery_, dpiScale_, vis, true, 10.0f,
-                    0.0f, rBodyView_.top + 2.0f, rBodyView_.bottom - 2.0f, nullptr);
+                    0.0f, rBodyView_.top + 2.0f, rBodyView_.bottom - 2.0f);
 }
 
 void ModelLibraryDialog::onRender(const ui::UiPainter& p) {

@@ -263,5 +263,135 @@ void snapshotPopup(QaAppContext& ctx,
     ctx.popup.hide();
 }
 
+bool qaSectionEnabled(const QaAppContext& ctx, const char* sectionTag, bool inSmokeByDefault) {
+    if (ctx.qaFilter.empty()) {
+        return ctx.isSmoke ? inSmokeByDefault : true;
+    }
+    const std::string tagLow = toLowerAscii(sectionTag ? sectionTag : "");
+    size_t start = 0;
+    while (start <= ctx.qaFilter.size()) {
+        size_t sep = ctx.qaFilter.find_first_of(",|", start);
+        if (sep == std::string::npos) sep = ctx.qaFilter.size();
+        const std::string tok = toLowerAscii(trimAscii(ctx.qaFilter.substr(start, sep - start)));
+        if (!tok.empty() && (tok == "all" || tok == tagLow || tagLow.find(tok) != std::string::npos)) {
+            return true;
+        }
+        start = sep + 1;
+    }
+    return false;
+}
+
+void runLiveInteractionSmokeQa(QaAppContext& ctx, Reporter& rep, const std::wstring& outDir) {
+    // 1) Real end-to-end Hover Lookup: LookupOrchestrator::onHoldTriggeredAt -> ScreenCapture ->
+    //    WinrtOcrEngine -> DictManager -> PopupWindow + WordHighlightOverlay on real desktop pixels.
+    if (qaSectionEnabled(ctx, "hover", true)) {
+        const AppConfig origCfg = ctx.cfg;
+        AppConfig hoverCfg = origCfg;
+        hoverCfg.ai.provider = "off";
+        hoverCfg.highlightPickedWord = true;
+        hoverCfg.autoReadOnHover = false;
+        hoverCfg.sourceLanguages = { "en" };
+        if (ctx.applyConfig) ctx.applyConfig(hoverCfg);
+
+        ctx.lookup.cancelActive();
+        ctx.popup.hide();
+        ctx.wordHighlight.hideImmediate();
+        pumpMessages(40);
+
+        TextWindow textWnd;
+        TextWindowSpec spec{};
+        spec.x = 180; spec.y = 180; spec.w = 880; spec.h = 190;
+        spec.bg = RGB(248, 250, 252);
+        spec.fg = RGB(20, 24, 32);
+        spec.fontPx = 28;
+        spec.fontName = L"Segoe UI";
+        const std::wstring line = L"The ephemeral beauty of spring blossoms fades within days.";
+        const bool created = textWnd.create(ctx.hInst, spec, line);
+        auto [wx, wy] = textWnd.measureWordCenter(0, L"The ", L"ephemeral");
+
+        ctx.lookup.onHoldTriggeredAt(wx, wy);
+        for (int i = 0; i < 120 && !ctx.popup.isVisible(); ++i) {
+            pumpMessages(20);
+        }
+        ctx.popup.finishAnimationsNow();
+        ctx.wordHighlight.finishAnimationsNow();
+        pumpMessages(30);
+
+        const bool popupVis = ctx.popup.isVisible() && IsWindowVisible(ctx.popup.hwnd()) != FALSE;
+        const std::string hw = toLowerAscii(ctx.popup.displayedHeadword());
+        const bool dictOk = ctx.popup.hasOfflineContent() && hw == "ephemeral";
+        const bool hlVis = ctx.wordHighlight.isVisible();
+        const bool snapOk = popupVis && ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_smoke_hover_popup.png", 0xECEFF4);
+
+        ctx.lookup.onPopupDismissed(true);
+        ctx.popup.hide();
+        ctx.wordHighlight.hideImmediate();
+        textWnd.destroy();
+        if (ctx.applyConfig) ctx.applyConfig(origCfg);
+        pumpMessages(40);
+
+        rep.check("Live end-to-end hover lookup orchestrator -> ScreenCapture + WinRT OCR + Popup + WordHighlight",
+                  created && popupVis && dictOk && hlVis && snapOk,
+                  "hw='" + hw + "' popupVis=" + std::to_string(popupVis) +
+                  " dict=" + std::to_string(dictOk) + " hlVis=" + std::to_string(hlVis));
+    }
+
+    // 2) Real end-to-end Settings DropdownOverlay child HWND mouse-click -> draft mutation -> dirty Save & Apply.
+    if (qaSectionEnabled(ctx, "settings", true)) {
+        AppConfig dropCfg = ctx.cfg;
+        dropCfg.theme = "dark";
+        dropCfg.ai.provider = "cloud_api";
+        dropCfg.ai.cloudApiMode = "gemini";
+        dropCfg.ai.geminiApiKey = "AIzaSySmokeTestKey123";
+        dropCfg.ai.geminiTranslateOption = "gemini-4-live-translate";
+        dropCfg.ai.geminiTtsVoice = "Puck";
+
+        int appliedCount = 0;
+        AppConfig appliedCfg;
+        ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, dropCfg, &ctx.modelMgr, [&](const AppConfig& c) {
+            ++appliedCount;
+            appliedCfg = c;
+        });
+        ctx.settings.selectTab(2);
+        pumpMessages(100);
+
+        const bool cleanBefore = !ctx.settings.hasPendingChanges();
+        ctx.settings.openGeminiTransDropdownForQa();
+        pumpMessages(60);
+
+        HWND ddHwnd = ctx.settings.dropdownHwndForQa();
+        POINT clickPt{};
+        const bool gotPt = ctx.settings.dropdownUnselectedClientPtForQa(clickPt);
+        const bool overlayOpen = (ddHwnd != nullptr && IsWindowVisible(ddHwnd) != FALSE &&
+                                  ctx.settings.isCloudApiKeyVisibleForQa() && gotPt);
+        bool snapOpen = false;
+        if (overlayOpen) {
+            const LPARAM lp = MAKELPARAM(clickPt.x, clickPt.y);
+            SendMessageW(ddHwnd, WM_MOUSEMOVE, 0, lp);
+            pumpMessages(30);
+            snapOpen = saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_smoke_settings_dropdown.png");
+            SendMessageW(ddHwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+            SendMessageW(ddHwnd, WM_LBUTTONUP, 0, lp);
+            pumpMessages(60);
+        }
+
+        const bool closedAfterClick = (ctx.settings.dropdownHwndForQa() == nullptr);
+        const std::string pickedOpt = ctx.settings.draftConfigForQa().ai.geminiTranslateOption;
+        const bool mutatedDraft = (!pickedOpt.empty() && pickedOpt != "gemini-4-live-translate");
+        const bool dirtyAfterClick = ctx.settings.hasPendingChanges();
+        const bool savedOk = ctx.settings.clickSaveForQa() && appliedCount == 1 &&
+                             appliedCfg.ai.geminiTranslateOption == pickedOpt &&
+                             !ctx.settings.hasPendingChanges();
+        ctx.settings.close();
+        pumpMessages(50);
+
+        rep.check("Live Settings DropdownOverlay HWND mouse-click -> draft update -> dirty Save & Apply",
+                  cleanBefore && overlayOpen && snapOpen && closedAfterClick && mutatedDraft && dirtyAfterClick && savedOk,
+                  "open=" + std::to_string(overlayOpen) + " closed=" + std::to_string(closedAfterClick) +
+                  " picked='" + pickedOpt + "' dirty=" + std::to_string(dirtyAfterClick) +
+                  " saved=" + std::to_string(savedOk));
+    }
+}
+
 } // namespace qa
 } // namespace hoverdict

@@ -16,12 +16,18 @@ std::vector<GlyphFontSpec> defaultCjkGlyphFonts() {
 }
 
 struct GlyphRasterizer::Impl {
+    static constexpr int kStripCells = 16;
     int canvas = 0;
+    int stripW = 0;
     HDC hdc = nullptr;
     HBITMAP hbmp = nullptr;
     HGDIOBJ oldBmp = nullptr;
     HGDIOBJ origFont = nullptr;
     int selectedFontIdx = -1;
+    int cachedFontIdx = -1;
+    uint32_t cachedBlockBase = 0xFFFFFFFFu;
+    WORD cachedGids[kStripCells]{};
+    INT cellDx[kStripCells]{};
     const uint8_t* pixels = nullptr;
     std::vector<HFONT> fonts;
 
@@ -33,6 +39,8 @@ struct GlyphRasterizer::Impl {
             origFont = nullptr;
         }
         selectedFontIdx = -1;
+        cachedFontIdx = -1;
+        cachedBlockBase = 0xFFFFFFFFu;
         for (HFONT hf : fonts) {
             if (hf) DeleteObject(hf);
         }
@@ -43,6 +51,7 @@ struct GlyphRasterizer::Impl {
         if (hdc) { DeleteDC(hdc); hdc = nullptr; }
         pixels = nullptr;
         canvas = 0;
+        stripW = 0;
     }
 };
 
@@ -56,9 +65,10 @@ bool GlyphRasterizer::init(int canvasSize, const std::vector<GlyphFontSpec>& fon
     HDC hdc = CreateCompatibleDC(nullptr);
     if (!hdc) return false;
 
+    const int stripW = canvasSize * Impl::kStripCells;
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = canvasSize;
+    bmi.bmiHeader.biWidth = stripW;
     bmi.bmiHeader.biHeight = -canvasSize; // top-down
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
@@ -73,19 +83,22 @@ bool GlyphRasterizer::init(int canvasSize, const std::vector<GlyphFontSpec>& fon
     }
 
     impl_->canvas = canvasSize;
+    impl_->stripW = stripW;
     impl_->hdc = hdc;
     impl_->hbmp = hbmp;
     impl_->oldBmp = SelectObject(hdc, hbmp);
     impl_->pixels = static_cast<const uint8_t*>(dibBits);
+    for (int i = 0; i < Impl::kStripCells; ++i) impl_->cellDx[i] = canvasSize;
 
     SetBkColor(hdc, RGB(255, 255, 255));
     SetTextColor(hdc, RGB(0, 0, 0));
     SetBkMode(hdc, OPAQUE);
 
+    const int fontPx = std::max(24, (canvasSize * 36) / 52);
     impl_->fonts.reserve(fonts.size());
     for (const auto& f : fonts) {
         std::wstring faceW = utf8ToWide(f.familyUtf8);
-        HFONT hf = CreateFontW(-32, 0, 0, 0, f.bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+        HFONT hf = CreateFontW(-fontPx, 0, 0, 0, f.bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, faceW.c_str());
         impl_->fonts.push_back(hf);
@@ -110,33 +123,51 @@ bool GlyphRasterizer::rasterizeCodepoint(int fontIdx,
                                          int& outMaxY) {
     if (!hasFont(fontIdx) || !impl_->hdc || !impl_->pixels || codepoint > 0xFFFF) return false;
     const int C = impl_->canvas;
-    const wchar_t wch = static_cast<wchar_t>(codepoint);
     if (impl_->selectedFontIdx != fontIdx) {
         HGDIOBJ prev = SelectObject(impl_->hdc, impl_->fonts[fontIdx]);
         if (!impl_->origFont) impl_->origFont = prev;
         impl_->selectedFontIdx = fontIdx;
     }
 
-    WORD gid = 0;
-    if (GetGlyphIndicesW(impl_->hdc, &wch, 1, &gid, GGI_MARK_NONEXISTING_GLYPHS) != 1 || gid == 0xFFFF) {
+    const uint32_t blockBase = codepoint & ~static_cast<uint32_t>(Impl::kStripCells - 1);
+    if (impl_->cachedFontIdx != fontIdx || impl_->cachedBlockBase != blockBase) {
+        wchar_t batch[Impl::kStripCells];
+        for (int i = 0; i < Impl::kStripCells; ++i) {
+            const uint32_t cp = blockBase + static_cast<uint32_t>(i);
+            batch[i] = (cp >= 0xD800u && cp <= 0xDFFFu) ? L' ' : static_cast<wchar_t>(cp);
+        }
+        if (GetGlyphIndicesW(impl_->hdc, batch, Impl::kStripCells,
+                             impl_->cachedGids, GGI_MARK_NONEXISTING_GLYPHS) != Impl::kStripCells) {
+            return false;
+        }
+        const int pad = std::max(4, (C - std::max(24, (C * 36) / 52)) / 2);
+        const RECT stripRect{ 0, 0, impl_->stripW, C };
+        GdiSetBatchLimit(1);
+        ExtTextOutW(impl_->hdc, pad, pad - 1, ETO_OPAQUE | ETO_CLIPPED,
+                    &stripRect, batch, Impl::kStripCells, impl_->cellDx);
+        impl_->cachedFontIdx = fontIdx;
+        impl_->cachedBlockBase = blockBase;
+    }
+
+    const int slot = static_cast<int>(codepoint - blockBase);
+    if (impl_->cachedGids[slot] == 0xFFFF || (codepoint >= 0xD800u && codepoint <= 0xDFFFu)) {
         return false;
     }
 
-    SIZE ext{};
-    GetTextExtentPoint32W(impl_->hdc, &wch, 1, &ext);
-    const int drawX = (C - static_cast<int>(ext.cx)) / 2;
-    const int drawY = (C - static_cast<int>(ext.cy)) / 2;
-    const RECT fullRect{ 0, 0, C, C };
-    ExtTextOutW(impl_->hdc, drawX, drawY, ETO_OPAQUE, &fullRect, &wch, 1, nullptr);
-
     outInkMask.resize(static_cast<size_t>(C) * static_cast<size_t>(C));
+    const int cellX0 = slot * C;
+    const int stride = impl_->stripW * 4;
+    const int yEnd = C - 1;
+    const int xEnd = C - 1;
     int minX = C, maxX = -1, minY = C, maxY = -1;
-    for (int y = 0; y < C; ++y) {
-        const uint8_t* row = impl_->pixels + static_cast<size_t>(y) * static_cast<size_t>(C) * 4;
-        for (int x = 0; x < C; ++x) {
+    for (int y = 1; y < yEnd; ++y) {
+        const uint8_t* row = impl_->pixels + static_cast<size_t>(y) * static_cast<size_t>(stride) +
+                             static_cast<size_t>(cellX0) * 4;
+        float* dstRow = outInkMask.data() + static_cast<size_t>(y) * static_cast<size_t>(C);
+        for (int x = 1; x < xEnd; ++x) {
             const uint8_t g = row[x * 4 + 1];
-            const float v = static_cast<float>(255 - g) / 255.0f;
-            outInkMask[static_cast<size_t>(y) * static_cast<size_t>(C) + static_cast<size_t>(x)] = v;
+            const float v = static_cast<float>(255 - g) * (1.0f / 255.0f);
+            dstRow[x] = v;
             if (v > 0.14f) {
                 if (x < minX) minX = x;
                 if (x > maxX) maxX = x;

@@ -268,6 +268,7 @@ float SettingsWindow::layoutLanguagesTab(const LayoutMetrics& m, float y) {
             auto seg = ui::layoutSegmented(segR, 2);
             for (int i = 0; i < 2; ++i) addTarget(ACT_TTS_ACCENT_SEG, seg.items[i], false, i);
         }
+        layoutVoiceSelectorRow(body, langLay_.voiceBar, false, nullptr, 6.0f);
         langLay_.ttsManagedHint = body.take(18.0f, 4.0f);
         langLay_.cardTts = card.finish();
     }
@@ -308,6 +309,7 @@ void SettingsWindow::renderLanguagesTab(const ui::UiPainter& p, const LayoutMetr
     p.drawVCentered(trW(uiLang_, StrId::SetLblVoiceAccent), ui::text::body(), langLay_.ttsAccentRow, p.br.primary.Get());
     p.drawSegmented(collectSegments(ACT_TTS_ACCENT_SEG, 2), ttsAccentIdx_,
                     { trW(uiLang_, StrId::SetAccentUs), trW(uiLang_, StrId::SetAccentUk) });
+    renderVoiceSelectorRow(p, langLay_.voiceBar, false, nullptr, nullptr);
     p.drawVCentered(trFmtW(uiLang_, StrId::SetTtsManagedInAiHintFmt, describeActiveTtsEngineW()),
                     ui::text::caption(), langLay_.ttsManagedHint, p.br.muted.Get());
 

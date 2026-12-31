@@ -71,6 +71,7 @@ public:
     void setDisableHardwareAudioCaptureForTests(bool disable) {
         disableHwCaptureForTests_.store(disable, std::memory_order_release);
     }
+    void setWireTraceForTests(std::function<void(const std::string&, const std::string&)> fn);
     void debugInjectAudioForTests(const int16_t* pcm, size_t count) { routeCapturedPcm(pcm, count); }
 
 private:
@@ -115,6 +116,7 @@ private:
 
     mutable std::mutex notifyCbMu_;
     SnapshotUpdatedFn onUpdated_;
+    std::function<void(const std::string&, const std::string&)> wireTraceForTests_;
 
     mutable std::mutex stateMu_;
     AppConfig cfgSnap_;
@@ -142,6 +144,7 @@ private:
     uint64_t ctrlAckSeq_ = 0;
     bool ctrlWorkerRunning_ = false;
     bool ctrlExit_ = false;
+    bool ctrlSpecWake_ = false;
     std::vector<std::thread> ctrlRetired_;
     std::atomic<uint64_t> subEngineRetireSeq_{ 0 };
     std::atomic<bool> disableHwCaptureForTests_{ false };

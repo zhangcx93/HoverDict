@@ -27,11 +27,11 @@ std::vector<std::string> splitCsvLower(const std::string& raw) {
     std::vector<std::string> out;
     size_t start = 0;
     while (start <= raw.size()) {
-        size_t comma = raw.find(',', start);
-        if (comma == std::string::npos) comma = raw.size();
-        std::string item = hoverdict::toLowerAscii(hoverdict::trimAscii(raw.substr(start, comma - start)));
+        size_t sep = raw.find_first_of(",|", start);
+        if (sep == std::string::npos) sep = raw.size();
+        std::string item = hoverdict::toLowerAscii(hoverdict::trimAscii(raw.substr(start, sep - start)));
         if (!item.empty()) out.push_back(std::move(item));
-        start = comma + 1;
+        start = sep + 1;
     }
     return out;
 }
@@ -93,7 +93,9 @@ int main(int argc, char** argv) {
         HOVERDICT_SUITE(testSpeakerControllerBehavior),
         HOVERDICT_SUITE(testAudioMixerAndResamplerInvariants),
         HOVERDICT_SUITE(testTtsConfigRoutingAndPayloads),
+        HOVERDICT_SUITE(testTtsVoiceCatalogAndDemos),
         HOVERDICT_SUITE(testCloudAndLocalTtsStreamingContracts),
+        HOVERDICT_SUITE(testCloudTtsTransientRetryAndCancel),
 
         // UI Core & App Lookup Orchestrator
         HOVERDICT_SUITE(testPopupPlacementAndTransitions),
@@ -126,6 +128,7 @@ int main(int argc, char** argv) {
 
         // Live Caption Protocol, Reconciler, Format/VAD, Context, UI & Realtime WS
         HOVERDICT_SUITE(testRealtimeWireProtocolsAndUpsampler),
+        HOVERDICT_SUITE(testRealtimeInterimStabilizerInvariants),
         HOVERDICT_SUITE(testCaptionDeltaParsersAndLanguageRouting),
         HOVERDICT_SUITE(testCaptionStage2AdapterAndPostParseParity),
         HOVERDICT_SUITE(testCaptionReconcilerTurnLifecycleInvariants),

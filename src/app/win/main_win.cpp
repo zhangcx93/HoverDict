@@ -63,6 +63,8 @@ public:
         auto tInit0 = std::chrono::steady_clock::now();
         hInst_ = hInst;
         isQaMode_ = opts.isQaMode;
+        isQaSmoke_ = opts.isQaSmoke;
+        qaFilter_ = opts.qaFilter;
         configPath_ = getDefaultConfigPath();
         wmTaskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -116,31 +118,32 @@ public:
             ccbs.onChangeSource = [this](AudioCaptureSource src) {
                 cfg_.captionSource = audioCaptureSourceToString(src);
                 services_.caption().setSource(src, cfg_);
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onChangeDisplayMode = [this](CaptionDisplayMode mode) {
                 cfg_.captionDisplayMode = captionDisplayModeToString(mode);
                 services_.caption().setDisplayMode(mode, cfg_);
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onToggleTransparent = [this](bool transparent) {
                 cfg_.captionTransparent = transparent;
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onToggleAlwaysOnTop = [this](bool alwaysOnTop) {
                 cfg_.captionAlwaysOnTop = alwaysOnTop;
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onChangeFontSize = [this](int fontPt) {
                 cfg_.captionFontSize = fontPt;
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onGeometryChanged = [this](int xPx, int yPx, int wDip, int hDip) {
                 cfg_.captionPosX = xPx;
                 cfg_.captionPosY = yPx;
                 cfg_.captionWidth = wDip;
                 cfg_.captionHeight = hDip;
-                persistConfigAsync();
+                if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
+                persistCaptionRuntimeConfig();
             };
             ccbs.queryLiveMeter = [this]() { return services_.caption().currentMeterLevel(); };
             ccbs.onEnsureOverlaysAbove = [this](HWND) { ensureOverlaysAboveCaption(); };
@@ -335,10 +338,12 @@ public:
     int runQa(const std::wstring& outDir) {
         QaAppContext ctx{
             hInst_, ctrlHwnd_.load(std::memory_order_acquire), cfg_, initElapsedMs_,
+            isQaSmoke_, qaFilter_,
             capture_, ocr_, services_.cjkGlyphMatcher(), services_.dictMgr(), popup_, wordHighlight_, regionOverlay_, mainWnd_, hotkeys_,
             settings_, onboarding_, services_.localRuntime(), services_.modelMgr(), services_.dictDownloader(), services_.lookup(),
             services_.caption(), captionWnd_,
             [this]() { return services_.totalLoadedEntries(); },
+            [this](const AppConfig& c) { applyNewConfig(c); },
             [this]() { shutdown(); }
         };
         return runQaSuite(ctx, outDir);
@@ -452,6 +457,15 @@ private:
     }
 
     void startManagedAiOrProbe(bool isAutoRecovery = false) {
+        if (isQaSmoke_) return;
+        if (isQaMode_ && !qaFilter_.empty()) {
+            const std::string lf = toLowerAscii(qaFilter_);
+            if (lf.find("all") == std::string::npos &&
+                lf.find("vlm") == std::string::npos &&
+                lf.find("ocr") == std::string::npos) {
+                return;
+            }
+        }
         services_.startManagedAiOrProbe(cfg_, isAutoRecovery,
             [this](const std::string& text, bool ready) {
                 mainWnd_.setAiServerStatus(text, ready);
@@ -462,7 +476,9 @@ private:
     void openOnboarding() {
         onboarding_.show(hInst_, cfg_, &services_.dictDownloader(), &services_.modelMgr(),
                          [this](const AppConfig& updatedCfg, bool openSettingsAfter) {
-                             applyNewConfig(updatedCfg);
+                             AppConfig merged = updatedCfg;
+                             syncRuntimeOverlayState(merged, cfg_);
+                             applyNewConfig(merged);
                              mainWnd_.showAndFocus();
                              if (openSettingsAfter) openSettings(2);
                          });
@@ -472,9 +488,19 @@ private:
         HWND owner = mainWnd_.isVisible() ? mainWnd_.hwnd() : ctrlHwnd_.load(std::memory_order_acquire);
         auto activeModels = std::make_shared<ActiveModelsGuard>();
         activeModels->update(cfg_);
+        settings_.setTtsPreviewCallbacks(
+            [this](const TtsPreviewRequest& req, TtsEngine::PreviewCallback cb) {
+                return tts_.previewAsync(req, std::move(cb));
+            },
+            [this]() { tts_.cancelPlayback(); });
         settings_.show(
             hInst_, owner, cfg_, &services_.modelMgr(),
-            [this, activeModels](const AppConfig& c) { applyNewConfig(c); activeModels->update(c); },
+            [this, activeModels](const AppConfig& c) {
+                AppConfig merged = c;
+                syncRuntimeOverlayState(merged, cfg_);
+                applyNewConfig(merged);
+                activeModels->update(cfg_);
+            },
             [this, activeModels](const InstalledModel& m) {
                 if (activeModels->matches(m)) {
                     tts_.unloadLocalRuntimeBlocking();
@@ -506,6 +532,7 @@ private:
         platform::setWin32ManagedProcessUnexpectedExitHandler(nullptr);
         capture_.setDuplicatorActivatedCallback(nullptr);
 
+        captureVisibleCaptionState();
         hotkeys_.stop();
         onboarding_.close();
         settings_.close();
@@ -551,7 +578,8 @@ private:
     }
 
     void syncTtsFromConfig() {
-        tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
+        tts_.updateConfig(cfg_.ttsAccent, cfg_.effectiveSystemTtsVoice(),
+                          cfg_.ttsSystemSpeed, cfg_.ttsSystemPitch);
         tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
         const uint64_t gen = ttsCfgGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
         const AiProvider prov = cfg_.ai.effectiveProvider();
@@ -610,6 +638,7 @@ private:
         }
 
         cfg_ = newCfg;
+        syncOpenConfigDialogs();
         if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
 
         if (hotkeysChanged) hotkeys_.updateConfig(cfg_);
@@ -671,9 +700,30 @@ private:
         hotkeys_.setSnipActive(regionOverlay_.isSnipActive());
     }
 
+    void syncOpenConfigDialogs() {
+        settings_.syncRuntimeState(cfg_);
+        onboarding_.syncRuntimeState(cfg_);
+    }
+
     void persistConfigAsync() {
         if (isQaMode_) return;
         services_.saveConfigAsync(configPath_, cfg_);
+    }
+
+    void persistCaptionRuntimeConfig() {
+        syncOpenConfigDialogs();
+        persistConfigAsync();
+    }
+
+    void captureVisibleCaptionState() {
+        if (!captionWnd_.isVisible()) return;
+        if (captureCaptionWindowState(
+                cfg_, captionWnd_.isTransparentMode(), captionWnd_.isAlwaysOnTop(),
+                captionWnd_.fontSizePt(),
+                audioCaptureSourceToString(captionWnd_.currentSource()),
+                captionDisplayModeToString(captionWnd_.currentDisplayMode()))) {
+            persistCaptionRuntimeConfig();
+        }
     }
 
     void ensureOverlaysAboveCaption() {
@@ -706,6 +756,7 @@ private:
 
     void stopLiveCaption() {
         if (!captionWnd_.isVisible() && !services_.caption().isActive()) return;
+        captureVisibleCaptionState();
         captionWnd_.hide();
         services_.caption().stopAsync();
         syncLiveCaptionIndicators();
@@ -893,6 +944,9 @@ private:
                 }
                 return 0;
 
+            case WM_ENDSESSION:
+                if (wParam) shutdown();
+                return 0;
             case WM_DESTROY: PostQuitMessage(0); return 0;
             default: break;
         }
@@ -908,6 +962,8 @@ private:
     double initElapsedMs_ = 0.0;
     UINT activeIdleTimerIntervalMs_ = 0;
     bool isQaMode_ = false;
+    bool isQaSmoke_ = false;
+    std::string qaFilter_;
     bool shutdownDone_ = false;
 
     ScreenCapture capture_;

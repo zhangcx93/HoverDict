@@ -43,6 +43,9 @@ struct CaptionSessionContext {
 
     // Richer vocabulary pack for cloud ASR backends supporting large customVocabulary lists (e.g. Gemini Live).
     std::string formatForCloudVocabulary() const { return formatForAsrPrompt(64, 1600); }
+
+    // Scene topic + canonical spoken terms formatted for DashScope Qwen-Audio `payload.input.context` & `continue-task`.
+    std::string formatForBailianAsrContext() const;
 };
 
 // Tiny 16x9 Rec.601 contrast-aware luminance signature used to reject blank/DRM frames while

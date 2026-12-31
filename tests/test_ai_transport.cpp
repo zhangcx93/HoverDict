@@ -346,14 +346,14 @@ void testAiTransportHedgeCancelAndPhases() {
         EXPECT_TRUE(cancelLatencyMs < 250.0);
     }
 
-    // 2. >32KB POST body echo & fast 180ms timeout / 400ms delay TTFB phase separation + pool recovery
+    // 2. >32KB POST body echo & explicit sub-100ms (90ms) TTFB timeout phase separation + pool recovery
     {
         srv.clearHistory();
         srv.setHandler([](const RecordedHttpRequest& req) -> MockHttpReply {
             if (req.path == "/echo") return MockHttpReply::json(200, req.body);
             if (req.path == "/slow-stall") {
                 MockHttpReply r = MockHttpReply::json(200, R"({"ok":true})");
-                r.preHeaderDelayMs = 900;
+                r.preHeaderDelayMs = 220;
                 return r;
             }
             return MockHttpReply::json(200, R"({"ok":true})");
@@ -367,24 +367,23 @@ void testAiTransportHedgeCancelAndPhases() {
         const HttpResponse rBig = httpPostJson(srv.baseUrl() + "/echo", bigBody, "", 3000);
         EXPECT_TRUE(rBig.ok() && rBig.body == bigBody && srv.lastRequest().body == bigBody);
 
-        const HttpResponse rPostTo = httpPostJson(srv.baseUrl() + "/slow-stall", smallBody, "", 400);
+        const auto tPost0 = std::chrono::steady_clock::now();
+        const HttpResponse rPostTo = httpPostJson(srv.baseUrl() + "/slow-stall", smallBody, "", 90);
+        const double postToMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tPost0).count();
         EXPECT_FALSE(rPostTo.ok());
         EXPECT_TRUE(rPostTo.error.find("timed out") != std::string::npos);
+        EXPECT_TRUE(postToMs < 210.0);
 #ifdef _WIN32
         EXPECT_TRUE(rPostTo.error.find("Receive") != std::string::npos);
         EXPECT_TRUE(rPostTo.error.find("server_ttfb") != std::string::npos);
 #endif
 
-        const HttpResponse rRecover = httpPostJson(srv.baseUrl() + "/echo", smallBody, "", 3000);
-        EXPECT_TRUE(rRecover.ok() && rRecover.body == smallBody);
-
-        const HttpResponse rGetTo = httpGet(srv.baseUrl() + "/slow-stall", "", 400);
+        const HttpResponse rGetTo = httpGet(srv.baseUrl() + "/slow-stall", "", 90);
         EXPECT_FALSE(rGetTo.ok());
         EXPECT_TRUE(rGetTo.error.find("timed out") != std::string::npos);
-#ifdef _WIN32
-        EXPECT_TRUE(rGetTo.error.find("Receive") != std::string::npos);
-        EXPECT_TRUE(rGetTo.error.find("server_ttfb") != std::string::npos);
-#endif
+
+        const HttpResponse rRecover = httpPostJson(srv.baseUrl() + "/echo", smallBody, "", 3000);
+        EXPECT_TRUE(rRecover.ok() && rRecover.body == smallBody);
     }
 
     // 3. Fast adaptive TTFB hedging (4 instant warmups drop local hedge delay to 250ms floor; RequestGate eliminates races)

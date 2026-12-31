@@ -25,6 +25,7 @@ Win32/
 # Portable release & large runtime assets
 release/
 dist/
+app-icon-pack/
 *.dmg
 dicts/
 models/

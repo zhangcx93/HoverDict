@@ -359,7 +359,8 @@ void testCaptionTranslationPoolConcurrencyAndInvariants() {
         h.pool.submit(makeJob(89, 1, "charlie five six", false, tgt));
         h.pool.submit(makeJob(89, 1, "delta seven eight", false, tgt));
         rewGate2.release();
-        EXPECT_TRUE(h.waitUntil([&]() { return h.draftsBySeg[89] >= 2; }));
+        // Same-model live edits do not cancel healthy in-flight calls; alpha -> bravo -> coalesced delta all drain cleanly
+        EXPECT_TRUE(h.waitUntil([&]() { return h.draftsBySeg[89] >= 3 && !h.pool.hasActiveWork(); }));
 
         // Hangul / EN / "N log N" partial echo suppression (asserting !leakedPartial on structured local-lines & Hangul/EN!)
         h.leakedPartial = false;
@@ -432,9 +433,9 @@ void testCaptionTranslationPoolConcurrencyAndInvariants() {
                 return makeOaiSseReply({ R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"Neural architecture.","t":"Neural architecture."}]})" });
             }
             const int n = ++locReqSeq;
-            if (n == 1) return makeOaiSseReply({ R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"Yeah, if the pig presses","t":"LIVE_ZH"}]})" });
-            if (n == 2) return makeOaiSseReply({ R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"Yeah, if the pig presses the lever.","t":"FINAL_SPEECH_ZH"}]})" });
-            return makeOaiSseReply({ R"({"same_lang":false,"merge_prev":true,"lines":[{"o":"We decided to postpone the launch until Friday.","t":"MERGED_ONLY_ZH"},{"o":"Until Friday.","t":"DUP_TAIL_ZH"}]})" });
+            if (n == 1) return makeOaiSseReply({ R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"Yeah, if the pig presses","t":"是的，如果猪按下"}]})" });
+            if (n == 2) return makeOaiSseReply({ R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"Yeah, if the pig presses the lever.","t":"是的，如果猪按下拉杆。"}]})" });
+            return makeOaiSseReply({ R"({"same_lang":false,"merge_prev":true,"lines":[{"o":"We decided to postpone the launch until Friday.","t":"我们决定把发布推迟到周五。"},{"o":"Until Friday.","t":"直到周五。"}]})" });
         }));
         loc.cfg.ai.provider = "external_local"; loc.cfg.targetLanguage = "Simplified Chinese";
         loc.route.kind = CaptionRouteKind::TwoStageLocalSpeech;
@@ -447,18 +448,18 @@ void testCaptionTranslationPoolConcurrencyAndInvariants() {
             std::vector<RealtimeSegmentAction> acts;
             std::lock_guard<std::mutex> lk(loc.mu);
             loc.rec.applyTurnUpdate(CaptionTurnUpdate{ 1, "First finished sentence.", "First finished sentence.", true, false, "", true }, nowMs - 800ULL, true, acts);
-            loc.rec.updateSegmentTranslation(loc.rec.segments()[0].id, "PREV_ZH", true, nowMs - 700ULL, true);
+            loc.rec.updateSegmentTranslation(loc.rec.segments()[0].id, "第一句已完成。", true, nowMs - 700ULL, true);
         }
         loc.pushTurn(2, "Yeah, if the pig presses", false, true, true, nowMs);
-        EXPECT_EQ(loc.gotLive, std::string("LIVE_ZH"));
+        EXPECT_EQ(loc.gotLive, std::string("是的，如果猪按下"));
         loc.pushTurn(2, "Yeah, if the pig presses the lever.", true, false, true, nowMs);
-        EXPECT_EQ(loc.gotFinal, std::string("FINAL_SPEECH_ZH"));
+        EXPECT_EQ(loc.gotFinal, std::string("是的，如果猪按下拉杆。"));
 
         {
             std::vector<RealtimeSegmentAction> acts;
             std::lock_guard<std::mutex> lk(loc.mu);
             loc.rec.applyTurnUpdate(CaptionTurnUpdate{ 3, "We decided to postpone the", "We decided to postpone the", true, false, "", true }, nowMs, true, acts);
-            loc.rec.updateSegmentTranslation(loc.rec.segments().back().id, "CUT_ZH", true, nowMs, true);
+            loc.rec.updateSegmentTranslation(loc.rec.segments().back().id, "我们决定推迟", true, nowMs, true);
         }
         loc.pushTurn(4, "launch until Friday.", true, false, true, nowMs);
         EXPECT_EQ(loc.mergeCommitCount, static_cast<size_t>(1));
@@ -481,11 +482,15 @@ void testCaptionTranslationPoolConcurrencyAndInvariants() {
         }
         loc.shutdown();
 
-        RequestGate slowFailGate;
+        RequestGate slowFailGate, interiorPromoGate;
         SplitReconcilerHarness jc;
         EXPECT_TRUE(jc.srv.start([&](const RecordedHttpRequest& req) -> MockHttpReply {
             if (req.body.find("Current speech: slow stalled first draft\"") != std::string::npos) {
                 slowFailGate.enter(); return MockHttpReply::json(504, "{}");
+            }
+            if (req.body.find("Current speech: interior comma clause, second clause") != std::string::npos) {
+                interiorPromoGate.enter();
+                return makeGeminiSseReply("O:interior comma clause,\nT:\xE7\xAC\xAC\xE4\xB8\x80\xE5\x8F\xA5\xE3\x80\x82\nR:\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82");
             }
             if (req.body.find("now lets check the data. And see why it spiked.") != std::string::npos) {
                 return makeGeminiSseReply("O:now lets check the data.\nT:\xE7\x8E\xB0\xE5\x9C\xA8\xE7\x9C\x8B\xE6\x95\xB0\xE6\x8D\xAE\xE3\x80\x82\nR:\xE7\x9C\x8B\xE4\xB8\xBA\xE4\xBB\x80\xE4\xB9\x88\xE9\xA3\x99\xE5\x8D\x87\xE3\x80\x82");
@@ -521,8 +526,19 @@ void testCaptionTranslationPoolConcurrencyAndInvariants() {
             }
         }
 
+        // Interior clause comma->period upgrade promotes in-flight structured live call cleanly (0 extra HTTP)
         const CaptionTranslateTarget gTgt = buildCaptionTranslateTarget(jc.cfg, jc.route);
+        const size_t reqsBeforeInterior = jc.srv.requestCount();
         size_t prevDone = 0; { std::lock_guard<std::mutex> lk(jc.mu); prevDone = jc.doneJobs; }
+        jc.pool.submit(makeJob(997, 1, "interior comma clause, second clause", false, gTgt));
+        EXPECT_TRUE(interiorPromoGate.waitEntered(1));
+        EXPECT_TRUE(jc.pool.isSegmentInFlight(997));
+        jc.pool.submit(makeJob(997, 1, "interior comma clause. Second clause.", true, gTgt));
+        interiorPromoGate.release();
+        EXPECT_TRUE(jc.waitJobs(prevDone + 1));
+        EXPECT_EQ(jc.srv.requestCount(), reqsBeforeInterior + 1u);
+
+        { std::lock_guard<std::mutex> lk(jc.mu); prevDone = jc.doneJobs; }
         jc.pool.submit(makeJob(998, 1, "slow stalled first draft", false, gTgt));
         EXPECT_TRUE(slowFailGate.waitEntered(1));
         jc.pool.submit(makeJob(998, 1, "slow stalled first draft extended smoothly", false, gTgt));

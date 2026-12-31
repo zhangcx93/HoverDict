@@ -12,6 +12,8 @@
 #include "platform/platform.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 
@@ -187,6 +189,25 @@ TtsLocalConfig TtsLocalConfig::fromAppConfig(const AppConfig& cfg,
                 ? platform::defaultLlamaServerRelPath()
                 : cfg.ai.managedLlama.serverExe;
             out.llamaCfg = cfg.ai.managedLlama;
+            LocalTtsFamily fam = detectLocalTtsFamily(m.id);
+            if (fam == LocalTtsFamily::Unknown || fam == LocalTtsFamily::GenericLlamaTts) {
+                const LocalTtsFamily f2 = detectLocalTtsFamily(m.displayName);
+                fam = (f2 != LocalTtsFamily::Unknown && f2 != LocalTtsFamily::GenericLlamaTts)
+                    ? f2 : detectLocalTtsFamily(m.modelPath);
+            }
+            if (fam == LocalTtsFamily::Kokoro) {
+                out.voiceHint = trimAscii(cfg.ai.localTtsVoiceKokoro);
+                out.speed = std::clamp(cfg.ai.localTtsSpeedKokoro, 0.5, 2.0);
+            } else if (fam == LocalTtsFamily::LfmAudio) {
+                out.voiceHint = trimAscii(cfg.ai.localTtsVoiceLfm);
+                out.speed = std::clamp(cfg.ai.localTtsSpeedLfm, 0.5, 2.0);
+            } else if (fam == LocalTtsFamily::TinyVoca) {
+                out.voiceHint = trimAscii(cfg.ai.localTtsVoiceTinyVoca);
+                out.speed = std::clamp(cfg.ai.localTtsSpeedTinyVoca, 0.5, 2.0);
+            } else {
+                out.voiceHint = trimAscii(cfg.ai.localTtsVoiceCustom);
+                out.speed = std::clamp(cfg.ai.localTtsSpeedCustom, 0.5, 2.0);
+            }
             return out;
         }
     }
@@ -223,6 +244,7 @@ LocalTtsRequestPlan planLocalTtsRequest(const TtsLocalConfig& cfg,
         plan.family = detectLocalTtsFamily(base);
     }
     plan.expectedSampleRate = 24000;
+    plan.speed = std::round(std::clamp(cfg.speed, 0.5, 2.0) * 100.0) / 100.0;
 
     const bool isUk = (toLowerAscii(trimAscii(cfg.accent)) == "uk");
     const std::string hint = trimAscii(cfg.voiceHint);
@@ -234,8 +256,20 @@ LocalTtsRequestPlan planLocalTtsRequest(const TtsLocalConfig& cfg,
             plan.ctxSize = 512;
             plan.forceCpuOnly = false;
             plan.supported = (resolved.shortLang == "en") && isEnglishOnlyTextForLocalTts(text);
-            plan.lang = isUk ? "en-gb" : "en-us";
-            plan.voice = isSafeLocalVoiceName(hint) ? hint : (isUk ? "bf_emma" : "af_heart");
+            if (isSafeLocalVoiceName(hint)) {
+                plan.voice = hint;
+                const std::string lowV = toLowerAscii(hint);
+                if (lowV.rfind("bf_", 0) == 0 || lowV.rfind("bm_", 0) == 0) {
+                    plan.lang = "en-gb";
+                } else if (lowV.rfind("af_", 0) == 0 || lowV.rfind("am_", 0) == 0) {
+                    plan.lang = "en-us";
+                } else {
+                    plan.lang = isUk ? "en-gb" : "en-us";
+                }
+            } else {
+                plan.lang = isUk ? "en-gb" : "en-us";
+                plan.voice = isUk ? "bf_emma" : "af_heart";
+            }
             break;
 
         case LocalTtsFamily::TinyVoca:
@@ -280,6 +314,9 @@ std::string buildLocalTtsPayloadJson(const LocalTtsRequestPlan& plan, const std:
     payload["input"] = text;
     if (!plan.lang.empty()) payload["lang"] = plan.lang;
     if (!plan.voice.empty()) payload["voice"] = plan.voice;
+    if (std::fabs(plan.speed - 1.0) > 0.01) {
+        payload["speed"] = std::round(std::clamp(plan.speed, 0.5, 2.0) * 100.0) / 100.0;
+    }
     payload["response_format"] = "pcm16";
     if (stream) payload["stream"] = true;
     return payload.dump();
@@ -291,8 +328,13 @@ std::string computeLocalTtsCacheKey(const TtsLocalConfig& cfg,
     std::string sig = "local_tts|" +
                       toLowerAscii(trimAscii(cfg.modelId)) + "|" +
                       toLowerAscii(trimAscii(plan.lang)) + "|" +
-                      toLowerAscii(trimAscii(plan.voice)) + "|" +
-                      text;
+                      toLowerAscii(trimAscii(plan.voice)) + "|";
+    if (std::fabs(plan.speed - 1.0) > 0.01) {
+        char sb[24]{};
+        std::snprintf(sb, sizeof(sb), "spd=%.2f|", std::clamp(plan.speed, 0.5, 2.0));
+        sig += sb;
+    }
+    sig += text;
     return computeTtsCacheKeyFromSignature(sig);
 }
 

@@ -25,7 +25,9 @@ enum class CaptionStage2AdapterKind : uint8_t {
 };
 
 CaptionStage2AdapterKind selectCaptionStage2Adapter(const CaptionTranslateTarget& target,
-                                                    const std::string& activeModel);
+                                                    const std::string& activeModel,
+                                                    bool isFinal = true,
+                                                    uint64_t prevMergeSegId = 0);
 
 inline bool isStructuredStage2Adapter(CaptionStage2AdapterKind kind) {
     return kind == CaptionStage2AdapterKind::HeliumTaggedDelta ||

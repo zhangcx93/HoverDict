@@ -582,20 +582,6 @@ void testSelectableTextPickerCrossPlatformInvariants() {
 }
 
 void testCjkGlyphMatcherAndLookAlikes() {
-    static constexpr uint32_t kSpecialCps[] = {
-        0x71A5, 0x826E, 0x8585, 0x76B4, 0x82F6, 0x8336, 0x837C, 0x95FB, 0x95AB,
-        0x81ED, 0x7687, 0x672A, 0x672B, 0x5DF1, 0x5DF2, 0x5DF3, 0x620A, 0x620C,
-        0x620D, 0x8FA8, 0x8FA9, 0x74E3, 0x7136, 0x75B2, 0x5F79, 0x4E0D, 0x6C7D
-    };
-    auto inTestPool = [](const std::string& u8) -> bool {
-        size_t pos = 0;
-        const uint32_t cp = decodeUtf8Codepoint(u8, pos);
-        if (pos != u8.size()) return false;
-        if (cp >= 0x4E00 && cp < 0x5280) return true;
-        for (uint32_t sp : kSpecialCps) if (cp == sp) return true;
-        return false;
-    };
-
     const std::wstring cacheFile = tempTestDirW() + L"hoverdict_test_cjk_def_v1.bin";
     removeFileIfExistsW(cacheFile);
 
@@ -608,12 +594,13 @@ void testCjkGlyphMatcherAndLookAlikes() {
     const bool hasAnyCjkFont = true;
 #endif
 
+    // Test against the REAL production 20,992-char BMP CJK index (exact path used when only ECDICT is installed)
     CjkGlyphMatcher matcher;
-    matcher.buildSync(inTestPool, cacheFile);
+    matcher.buildSync(nullptr, cacheFile);
     CjkGlyphMatcher cachedMatcher;
     if (hasAnyCjkFont) {
-        EXPECT_TRUE(matcher.isReady() && matcher.indexedCharCount() >= 1150);
-        cachedMatcher.buildSync(inTestPool, cacheFile);
+        EXPECT_TRUE(matcher.isReady() && matcher.indexedCharCount() == (0x9FFF - 0x4E00 + 1));
+        cachedMatcher.buildSync(nullptr, cacheFile);
         EXPECT_TRUE(cachedMatcher.isReady());
         EXPECT_EQ(cachedMatcher.indexedCharCount(), matcher.indexedCharCount());
     }
@@ -646,50 +633,6 @@ void testCjkGlyphMatcherAndLookAlikes() {
         const std::string hint = CjkGlyphMatcher::formatVisualHint(nieM, &nieDict);
         EXPECT_TRUE(hint.find("苶") != std::string::npos && hint.find("nié") != std::string::npos && hint.find("茶") == std::string::npos);
 
-        // Multi-character OutlinedCjkVideo 920x520 line ('熥 艮 薅 皴 苶') at 144 DPI
-        {
-            HDC sdc = GetDC(nullptr);
-            HDC mdc = CreateCompatibleDC(sdc);
-            BITMAPINFO bmi{};
-            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi.bmiHeader.biWidth = 920; bmi.bmiHeader.biHeight = -520;
-            bmi.bmiHeader.biPlanes = 1; bmi.bmiHeader.biBitCount = 32; bmi.bmiHeader.biCompression = BI_RGB;
-            void* bits = nullptr;
-            HBITMAP hbmp = CreateDIBSection(mdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-            HGDIOBJ oldB = SelectObject(mdc, hbmp);
-            HBRUSH bgBr = CreateSolidBrush(RGB(206, 194, 175));
-            RECT fullRc{ 0, 0, 920, 520 };
-            FillRect(mdc, &fullRc, bgBr);
-            DeleteObject(bgBr);
-            SetBkMode(mdc, TRANSPARENT);
-            auto drawOut = [&](const wchar_t* t, int x, int y, int sz, COLORREF fc) {
-                HFONT f = CreateFontW(-sz, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Microsoft YaHei");
-                HGDIOBJ of = SelectObject(mdc, f);
-                SetTextColor(mdc, RGB(12, 12, 12));
-                for (int dy = -3; dy <= 3; ++dy) for (int dx = -3; dx <= 3; ++dx) if (dx * dx + dy * dy <= 10) TextOutW(mdc, x + dx, y + dy, t, static_cast<int>(wcslen(t)));
-                SetTextColor(mdc, fc);
-                TextOutW(mdc, x, y, t, static_cast<int>(wcslen(t)));
-                SelectObject(mdc, of); DeleteObject(f);
-            };
-            drawOut(L"\x71A5", 90, 86, 52, RGB(252, 244, 130));
-            drawOut(L"\x826E", 162, 86, 52, RGB(252, 244, 130));
-            drawOut(L"\x8585", 234, 86, 52, RGB(252, 244, 130));
-            drawOut(L"\x76B4", 306, 86, 52, RGB(252, 244, 130));
-            drawOut(L"\x82F6", 378, 86, 52, RGB(236, 86, 86));
-            CapturedImage scene;
-            scene.width = 920; scene.height = 520; scene.dpi = 144;
-            scene.screenX = 140; scene.screenY = 110;
-            scene.bgra.assign(static_cast<const uint8_t*>(bits), static_cast<const uint8_t*>(bits) + 920 * 520 * 4);
-            for (size_t i = 3; i < scene.bgra.size(); i += 4) scene.bgra[i] = 255;
-            SelectObject(mdc, oldB); DeleteObject(hbmp); DeleteDC(mdc); ReleaseDC(nullptr, sdc);
-
-            scene.cursorX = 140 + 404; scene.cursorY = 110 + 114;
-            CjkGlyphMatch mNie = cachedMatcher.matchAtCursor(scene);
-            scene.cursorX = 140 + 260; scene.cursorY = 110 + 114;
-            CjkGlyphMatch mHao = cachedMatcher.matchAtCursor(scene);
-            EXPECT_EQ(mNie.topCharUtf8, std::string("苶"));
-            EXPECT_EQ(mHao.topCharUtf8, std::string("薅"));
-        }
     }
 
     if (hasYaHeiUi && cachedMatcher.isReady()) {

@@ -54,10 +54,14 @@ AiStatusLabel formatLocalizedAiStatus(const AppConfig& cfg) {
         return { trUtf8(lang, StrId::MainAiStatusNotConfigured), false };
     }
     if (prov == AiProvider::CloudApi) {
-        if (cfg.ai.cloudApiMode == "gemini") {
+        const CloudApiMode cm = inferCloudApiMode(cfg.ai);
+        if (cm == CloudApiMode::GeminiOfficial) {
             return { trUtf8(lang, StrId::SetCloudModeGemini), true };
         }
-        if (cfg.ai.cloudApiMode == "openai") {
+        if (cm == CloudApiMode::BailianOfficial) {
+            return { trUtf8(lang, StrId::SetCloudModeBailian), true };
+        }
+        if (cm == CloudApiMode::OpenAiOfficial) {
             return { trUtf8(lang, StrId::SetCloudModeOpenAi), true };
         }
         return { "Cloud \xC2\xB7 " + cfg.ai.cloudModel, true };

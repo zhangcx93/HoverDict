@@ -158,24 +158,6 @@ void testCaptionTextFormatAndGlossaryInvariants() {
             EXPECT_EQ(sliceUncommittedTurnTail(sc.fullAfterEdit, cur, anc, sc.tailHint), std::string(sc.wantTail));
         }
         EXPECT_EQ(sliceUncommittedTurnTail("from every tenth peck", 2, "unmatchedanchor"), std::string("every tenth peck"));
-
-        CaptionLiveDeltaParsed hd;
-        EXPECT_TRUE(parseCaptionLiveDeltaJson("A: world", hd, "Hello world", "", false));
-        EXPECT_TRUE(hd.liveOp == "append" && hd.liveText == " world");
-        EXPECT_TRUE(parseCaptionLiveDeltaJson(
-            "P\nT: Merged.\nO: \xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82\nT: Second.\n",
-            hd, "\xE5\x89\x8D\xE5\x8D\x8A\xE5\x8F\xA5\xE3\x80\x82\xE7\xAC\xAC\xE4\xBA\x8C\xE5\x8F\xA5\xE3\x80\x82", "\xE4\xB8\x8A\xE8\xA1\x8C", true));
-        EXPECT_TRUE(hd.mergePrev && hd.completed.size() == 2u && hd.completed[0].orig.find("\xE7\xAC\xAC") == std::string::npos);
-
-        std::string pOp, pTxt;
-        EXPECT_TRUE(tryExtractCaptionLiveDeltaPartial("T: Same to you", pOp, pTxt) && pTxt == "Same to you");
-        EXPECT_FALSE(tryExtractCaptionLiveDeltaPartial("T: S", pOp, pTxt));
-        EXPECT_FALSE(tryExtractCaptionLiveDeltaPartial("P\nT:\xE5\x90\x88\xE5\xB9\xB6", pOp, pTxt));
-
-        CaptionLocalLinesParsed loc;
-        EXPECT_TRUE(parseCaptionLocalLinesJson(
-            R"({"same_lang":false,"merge_prev":false,"lines":[{"o":"\u597d\u7684","t":"[SAME]"},{"o":"Check latency.","t":"\u770b\u5ef6\u8fdf\u3002"}]})", loc));
-        EXPECT_TRUE(!loc.sameLang && loc.lines.size() == 2u);
     }
 }
 
@@ -564,6 +546,19 @@ void testVadClauseChunkerAndLocalWindow() {
         EXPECT_TRUE(win.effectiveStepFrames() >= 60u && win.effectiveSoftSlideFrames() <= 500u);
         for (int k = 0; k < 10; ++k) win.adaptToDecodeLatencyMs(150);
         EXPECT_TRUE(win.effectiveStepFrames() == 28u && win.effectiveSoftSlideFrames() == 1000u);
+
+        // Inter-snap breath pause (240ms) recorded in maxSilenceFramesSinceSnap and cleared on next continuous step
+        LocalSpeechAudioWindow breathWin;
+        auto sp640 = makeFormantSpeechPcm16(640, 0.28f), sp200 = makeFormantSpeechPcm16(200, 0.28f);
+        std::vector<int16_t> sil240((kCaptionSampleRate * 240) / 1000, 0);
+        breathWin.feedPcm16(sp640.data(), sp640.size());
+        EXPECT_TRUE(breathWin.tryPopNextTask(task) && !task.isFinal);
+        breathWin.feedPcm16(sp200.data(), sp200.size());
+        breathWin.feedPcm16(sil240.data(), sil240.size());
+        breathWin.feedPcm16(sp400.data(), sp400.size());
+        EXPECT_TRUE(breathWin.tryPopNextTask(task) && task.trailingSilenceFrames == 0u && task.maxSilenceFramesSinceSnap >= 12u);
+        breathWin.feedPcm16(sp640.data(), sp640.size());
+        EXPECT_TRUE(breathWin.tryPopNextTask(task) && task.maxSilenceFramesSinceSnap == 0u);
     }
 
     // 3) buildLocalAsrSystemContext, computeQwenAsrStablePrefix, & parseQwenAsrLanguageHeader

@@ -198,10 +198,24 @@ std::vector<GlossaryEntry> parseGlossaryEntries(const std::string& raw) {
     std::vector<GlossaryEntry> entries;
     std::unordered_set<std::string> seen;
     for (size_t pos = 0; pos < raw.size(); ) {
-        size_t sep = raw.find(';', pos);
-        if (sep == std::string::npos) sep = raw.size();
+        size_t sep = raw.size();
+        size_t sepLen = 0;
+        int parenDepth = 0;
+        for (size_t k = pos; k < raw.size(); ) {
+            const char c = raw[k];
+            if (c == '(' || c == '[') { ++parenDepth; ++k; continue; }
+            if ((c == ')' || c == ']') && parenDepth > 0) { --parenDepth; ++k; continue; }
+            if (parenDepth == 0) {
+                if (c == ';' || c == ',' || c == '\n' || c == '\r') { sep = k; sepLen = 1; break; }
+                if (k + 3 <= raw.size() && (raw.compare(k, 3, "\xEF\xBC\x9B") == 0 ||
+                                            raw.compare(k, 3, "\xEF\xBC\x8C") == 0)) {
+                    sep = k; sepLen = 3; break;
+                }
+            }
+            ++k;
+        }
         std::string item = cleanSingleLineFragment(raw.substr(pos, sep - pos));
-        pos = sep + 1;
+        pos = (sep < raw.size()) ? (sep + sepLen) : raw.size();
         if (item.empty()) continue;
 
         const size_t eq = item.find('=');
@@ -217,6 +231,12 @@ std::vector<GlossaryEntry> parseGlossaryEntries(const std::string& raw) {
         bool hasValidAsrTrap = false;
         if (!sanitizeGlossaryLhs(lhs, rhs, rhsKey, canonical, key, cleanLhs, hasValidAsrTrap)) continue;
         if (!hasValidAsrTrap && key == rhsKey) continue;
+        const ScriptCounts lSc = countScriptsUtf8(canonical);
+        const ScriptCounts rSc = countScriptsUtf8(rhs);
+        if (!hasValidAsrTrap && ((lSc.hangul > 0 && rSc.hangul > 0 && rSc.cjk == 0 && rSc.latin == 0) ||
+                                 (lSc.kana > 0 && rSc.kana > 0 && rSc.cjk == 0 && rSc.latin == 0))) {
+            continue;
+        }
         if (!seen.insert(key).second) continue;
 
         std::string formatted = cleanLhs + "=" + rhs;
@@ -498,6 +518,22 @@ std::string CaptionSessionContext::formatForAsrPrompt(size_t maxItems, size_t ma
     }
     if (merged.empty()) return {};
     return packAsrHintItems(merged, maxItems, maxBytes);
+}
+
+std::string CaptionSessionContext::formatForBailianAsrContext() const {
+    const std::string cleanTopic = cleanSingleLineFragment(topic);
+    const std::string terms = formatForAsrPrompt(24, 280);
+    if (cleanTopic.empty() && terms.empty()) return {};
+    std::string out;
+    if (!cleanTopic.empty()) {
+        out += "Topic: " + cleanTopic;
+        if (out.back() != '.') out.push_back('.');
+    }
+    if (!terms.empty()) {
+        if (!out.empty()) out.push_back(' ');
+        out += "Terms: " + terms;
+    }
+    return trimAscii(truncateUtf8Bytes(out, 380));
 }
 
 CaptionFrameLumaSig computeFrameLumaSignature(const CapturedImage& img) {

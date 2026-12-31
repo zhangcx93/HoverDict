@@ -329,8 +329,10 @@ void runLiveCaptionStreamingAndFocusQa(QaAppContext& ctx,
         if (sessGen != 1) return;
         const uint64_t rev = livePool.currentCallbackRevision();
         std::lock_guard<std::mutex> lk(liveMu);
+        const uint64_t nowMs = platform::monotonicMs();
+        if (!isFinalJob) liveGate.noteLiveCompleted(segId, nowMs, ok);
         if (ok && !finalTrans.empty()) {
-            liveRec.updateSegmentTranslation(segId, finalTrans, isFinalJob, platform::monotonicMs(), true, false, rev);
+            liveRec.updateSegmentTranslation(segId, finalTrans, isFinalJob, nowMs, true, false, rev);
         } else if (isFinalJob) {
             liveRec.markSegmentTranslationDone(segId);
         }

@@ -933,7 +933,11 @@ SmartHoverOutcome runSmartCloudHoverPipeline(
             // immediately with ZERO extra wait! Only give Track A a tiny grace window when Track B
             // returned no context_meaning (e.g. plain-text fallback).
             if (transSnap.ok && !handledA) {
-                if (!transSnap.contextMeaning.empty()) {
+                const bool sentGrounded = transSnap.sentenceMarked.empty() ||
+                    (transSnap.hasInSentence && !transSnap.inSentence) ||
+                    isSentenceGroundedToHoveredLine(
+                        ocrHit, buildCleanedSentenceHighlight(transSnap.sentenceMarked, ocrHit.word, ocrRelPos), ocrHit.word);
+                if (!transSnap.contextMeaning.empty() && sentGrounded) {
                     workerA.cancel();
                     handledA = true;
                 } else {

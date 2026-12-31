@@ -286,7 +286,8 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             editHost_.attach(hwnd_, hInst_, {
                 [this](HWND e) { onEditEnter(e); },
                 [this]() { if (!onEscapeKey()) close(); },
-                [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); }
+                [this]() { if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); },
+                [this]() { onEditInteraction(); }
             });
             onCreateControls();
             appIcons_.load(hInst_);

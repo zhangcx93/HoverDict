@@ -147,6 +147,8 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         (void)qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36e_settings_gen_appear_zh.png");
         ctx.settings.selectTab(1); qa::pumpMessages(160);
         bool setLangZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36c_settings_lang_zh.png");
+        ctx.settings.openVoiceDropdownForQa(); qa::pumpMessages(90);
+        (void)qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36f_settings_voice_drop_zh.png");
         ctx.settings.selectTab(4); qa::pumpMessages(160);
         bool setAboutZh = qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_36d_settings_about_zh.png");
 
@@ -245,17 +247,78 @@ void runOnboardingAndSettingsQa(QaAppContext& ctx, qa::Reporter& rep, const std:
         ctx.settings.close(); qa::pumpMessages(50);
 
         AppConfig darkSetCfg = ctx.cfg; darkSetCfg.theme = "dark";
+        darkSetCfg.ttsProvider = "cloud";
+        darkSetCfg.ai.geminiApiKey = "AIzaSyTestGeminiKey123";
+        darkSetCfg.ai.geminiTranslateOption = "gemini-4-live-translate";
+        darkSetCfg.ai.geminiTtsVoice = "Puck";
+        darkSetCfg.ai.geminiTtsSpeed = 1.15;
+        darkSetCfg.ai.geminiTtsStyle = "warm";
+        darkSetCfg.ai.bailianApiKey = "sk-ws-TestBailianKey456";
+        darkSetCfg.ai.bailianTranslateOption = "qwen3.8-flash";
+        darkSetCfg.ai.bailianTtsVoice = "xunanchuan_v3.1";
+        darkSetCfg.ai.bailianTtsSpeed = 0.90;
+        darkSetCfg.ai.bailianTtsPitch = 1.15;
+        darkSetCfg.ai.openaiApiKey = "sk-proj-TestOpenAiKey789";
+        darkSetCfg.ai.openaiTtsVoice = "marin";
+        darkSetCfg.ai.openaiTtsStyle = "clear";
+        darkSetCfg.ai.customCloudEndpoint = "https://api.deepseek.com/v1/chat/completions";
+        darkSetCfg.ai.customCloudModel = "deepseek-chat";
+        darkSetCfg.ai.customCloudApiKey = "sk-custom-TestKey000";
+        darkSetCfg.ai.customCloudFastPipeline = true;
+        darkSetCfg.ai.customCloudTranslateModel = "deepseek-chat";
+        darkSetCfg.ai.customCloudDecisionModel = "deepseek-reasoner";
+        darkSetCfg.ai.customCloudTtsVoice = "custom_v";
         ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, darkSetCfg, &ctx.modelMgr, [](const AppConfig&) {});
         ctx.settings.selectTab(2); qa::pumpMessages(180);
-        rep.check("Settings window (Dark, AI Setup) capture",
-                  ctx.settings.isOpen() && qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16_settings_dark.png"));
+        const bool darkBaseSnap = ctx.settings.isOpen() &&
+                                  qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16_settings_dark.png");
         ctx.settings.selectProviderForQa(2); qa::pumpMessages(100);
         ctx.settings.selectCloudModeForQa(0); qa::pumpMessages(100);
-        (void)qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16b_settings_cloud_gemini_dark.png");
+        const AppConfig d0 = ctx.settings.draftConfigForQa();
+        const bool m0Ok = ctx.settings.isCurrentTabLayoutCleanForQa() &&
+                          d0.ai.cloudApiKey == "AIzaSyTestGeminiKey123" && d0.captionUseLiveTranslate &&
+                          d0.ttsCloudVoice == "Puck" &&
+                          qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16b_settings_cloud_gemini_dark.png");
+        ctx.settings.openGeminiTransDropdownForQa(); qa::pumpMessages(80);
+        const bool apiKeyVisibleWithTransDrop = ctx.settings.isCloudApiKeyVisibleForQa() &&
+                                                qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16f_settings_trans_dropdown_dark.png");
+        ctx.settings.openVoiceDropdownForQa(); qa::pumpMessages(80);
+        const bool apiKeyStillVisible = ctx.settings.isCloudApiKeyVisibleForQa() && apiKeyVisibleWithTransDrop;
+        const bool voiceDropSnap = apiKeyStillVisible &&
+                                   qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16e_settings_voice_dropdown_dark.png");
         ctx.settings.selectCloudModeForQa(1); qa::pumpMessages(100);
-        (void)qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16c_settings_cloud_openai_dark.png");
+        const AppConfig d1 = ctx.settings.draftConfigForQa();
+        const bool m1Ok = ctx.settings.isCurrentTabLayoutCleanForQa() &&
+                          d1.ai.cloudApiKey == "sk-ws-TestBailianKey456" &&
+                          d1.ai.cloudTranslateModel == "qwen3.8-flash" && !d1.captionUseLiveTranslate &&
+                          d1.ttsCloudVoice == "xunanchuan_v3.1" &&
+                          qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16b2_settings_cloud_bailian_dark.png");
         ctx.settings.selectCloudModeForQa(2); qa::pumpMessages(100);
-        (void)qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16d_settings_cloud_custom_dark.png");
+        const AppConfig d2 = ctx.settings.draftConfigForQa();
+        const bool m2Ok = ctx.settings.isCurrentTabLayoutCleanForQa() &&
+                          d2.ai.cloudApiKey == "sk-proj-TestOpenAiKey789" && !d2.captionUseLiveTranslate &&
+                          d2.ttsCloudVoice == "marin" &&
+                          qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16c_settings_cloud_openai_dark.png");
+        ctx.settings.selectCloudModeForQa(3); qa::pumpMessages(100);
+        const AppConfig d3 = ctx.settings.draftConfigForQa();
+        const bool m3Ok = ctx.settings.isCurrentTabLayoutCleanForQa() &&
+                          d3.ai.cloudApiKey == "sk-custom-TestKey000" &&
+                          d3.ai.cloudEndpoint == "https://api.deepseek.com/v1/chat/completions" &&
+                          d3.ai.cloudModel == "deepseek-chat" && d3.ai.cloudFastPipeline &&
+                          d3.ttsCloudVoice == "custom_v" &&
+                          d3.ai.geminiApiKey == "AIzaSyTestGeminiKey123" &&
+                          d3.ai.bailianApiKey == "sk-ws-TestBailianKey456" &&
+                          d3.ai.openaiApiKey == "sk-proj-TestOpenAiKey789" &&
+                          qa::saveHwndToPng(ctx.settings.hwnd(), outDir + L"\\qa_16d_settings_cloud_custom_dark.png");
+        ctx.settings.selectCloudModeForQa(0); qa::pumpMessages(60);
+        const AppConfig d0Back = ctx.settings.draftConfigForQa();
+        const bool m0BackOk = d0Back.ai.cloudApiKey == "AIzaSyTestGeminiKey123" && d0Back.captionUseLiveTranslate &&
+                              d0Back.ttsCloudVoice == "Puck" &&
+                              d0Back.ai.customCloudApiKey == "sk-custom-TestKey000" &&
+                              d0Back.ai.bailianTtsVoice == "xunanchuan_v3.1" &&
+                              d0Back.ai.openaiTtsVoice == "marin";
+        rep.check("Settings window (Dark, AI Setup + 4-mode Cloud isolation & layout) capture",
+                  darkBaseSnap && m0Ok && voiceDropSnap && m1Ok && m2Ok && m3Ok && m0BackOk);
         ctx.settings.selectProviderForQa(0); qa::pumpMessages(80);
         ctx.settings.openModelLibraryModalForQa(true); qa::pumpMessages(160);
         rep.check("Settings window (Dark, Model Library Popup) capture",
@@ -506,83 +569,101 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
               std::to_string(ctx.totalLoadedEntries()) + " entries");
 
     // 0b) Live Concurrent-Loading Anti-Freeze Watchdog
-    runAntiFreezeWatchdogQa(ctx, rep);
+    if (qa::qaSectionEnabled(ctx, "startup", true)) {
+        runAntiFreezeWatchdogQa(ctx, rep);
+    }
 
-    // Wait non-blockingly for managed llama-server warmup
-    int port = ctx.cfg.ai.managedLlama.port > 0 ? ctx.cfg.ai.managedLlama.port : 18080;
+    // Wait non-blockingly for managed llama-server warmup (skipped in fast --qa-smoke or non-VLM filters)
+    const bool wantLocalVlm = !ctx.isSmoke && qa::qaSectionEnabled(ctx, "vlm", true);
     bool healthy = false;
-    uint64_t deadline = GetTickCount64() + 35000ULL;
-    while (GetTickCount64() < deadline) {
-        qa::pumpMessages(80);
-        if (ctx.mainWnd.aiReady()) { healthy = true; break; }
-    }
-    if (!healthy) {
-        healthy = LocalRuntimeManager::waitUntilHealthy(port, 5000);
-        qa::pumpMessages(100);
-    }
-    rep.check("Local llama-server health & async ready status", healthy && ctx.mainWnd.aiReady(),
-              "port " + std::to_string(port) + " | status='" + ctx.mainWnd.aiStatusText() + "'");
+    if (wantLocalVlm) {
+        int port = ctx.cfg.ai.managedLlama.port > 0 ? ctx.cfg.ai.managedLlama.port : 18080;
+        uint64_t deadline = GetTickCount64() + 35000ULL;
+        while (GetTickCount64() < deadline) {
+            qa::pumpMessages(80);
+            if (ctx.mainWnd.aiReady()) { healthy = true; break; }
+        }
+        if (!healthy) {
+            healthy = LocalRuntimeManager::waitUntilHealthy(port, 5000);
+            qa::pumpMessages(100);
+        }
+        rep.check("Local llama-server health & async ready status", healthy && ctx.mainWnd.aiReady(),
+                  "port " + std::to_string(port) + " | status='" + ctx.mainWnd.aiStatusText() + "'");
 
-    if (DWORD llamaPid = ctx.localRuntime.primaryProcessId(); llamaPid != 0) {
-        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, llamaPid);
-        DWORD prio = hProc ? GetPriorityClass(hProc) : 0;
-        if (hProc) CloseHandle(hProc);
-        rep.check("Managed llama-server runs at BELOW_NORMAL priority", prio == BELOW_NORMAL_PRIORITY_CLASS,
-                  "pid=" + std::to_string(llamaPid) + " prio=" + std::to_string(prio));
-    }
-    if (healthy) {
-        std::string msgStr;
-        bool connOk = AiClient::testConnection(ctx.cfg.ai.effectivePrimaryEndpoint(),
-                                               ctx.cfg.ai.effectivePrimaryModel(),
-                                               ctx.cfg.ai.effectivePrimaryApiKey(), msgStr);
-        rep.check("Local VLM warmup ping", connOk, msgStr);
+        if (DWORD llamaPid = ctx.localRuntime.primaryProcessId(); llamaPid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, llamaPid);
+            DWORD prio = hProc ? GetPriorityClass(hProc) : 0;
+            if (hProc) CloseHandle(hProc);
+            rep.check("Managed llama-server runs at BELOW_NORMAL priority", prio == BELOW_NORMAL_PRIORITY_CLASS,
+                      "pid=" + std::to_string(llamaPid) + " prio=" + std::to_string(prio));
+        }
+        if (healthy) {
+            std::string msgStr;
+            bool connOk = AiClient::testConnection(ctx.cfg.ai.effectivePrimaryEndpoint(),
+                                                   ctx.cfg.ai.effectivePrimaryModel(),
+                                                   ctx.cfg.ai.effectivePrimaryApiKey(), msgStr);
+            rep.check("Local VLM warmup ping", connOk, msgStr);
+        }
     }
 
     // 1) MainWindow Home + Typed Word + Typed Full Sentence + Display/DPI recovery
-    if (!healthy) ctx.mainWnd.setAiServerStatus("Offline", false);
-    ctx.mainWnd.showAndFocus(); qa::pumpMessages(200);
-    rep.check("MainWindow Home UI capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_9_main_home.png"));
+    if (qa::qaSectionEnabled(ctx, "main", true)) {
+        if (!healthy) ctx.mainWnd.setAiServerStatus("Offline", false);
+        ctx.mainWnd.showAndFocus(); qa::pumpMessages(180);
+        rep.check("MainWindow Home UI capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_9_main_home.png"));
 
-    ctx.mainWnd.setQueryAndTrigger("ephemeral", healthy); qa::pumpMessages(healthy ? 2500 : 200);
-    rep.check("MainWindow word lookup + AI capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_10_main_word.png"));
+        ctx.mainWnd.setQueryAndTrigger("ephemeral", healthy); qa::pumpMessages(healthy ? 2500 : 180);
+        rep.check("MainWindow word lookup + AI capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_10_main_word.png"));
 
-    if (healthy) {
-        ctx.mainWnd.setQueryAndTrigger("homeostacis", true);
-        for (int wait = 0; wait < 80; ++wait) {
-            qa::pumpMessages(100);
-            if (!ctx.mainWnd.displayedTypoOriginal().empty()) break;
+        if (healthy) {
+            ctx.mainWnd.setQueryAndTrigger("homeostacis", true);
+            for (int wait = 0; wait < 80; ++wait) {
+                qa::pumpMessages(100);
+                if (!ctx.mainWnd.displayedTypoOriginal().empty()) break;
+            }
+            qa::pumpMessages(120);
+            const std::string mainHw = ctx.mainWnd.displayedHeadword();
+            const std::string mainTypo = ctx.mainWnd.displayedTypoOriginal();
+            bool mainTypoSnap = qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_10b_main_typo_homeostasis.png");
+            rep.check("MainWindow formal spelling typo fix ('homeostacis' -> 'homeostasis')",
+                      mainTypoSnap && toLowerAscii(mainHw) == "homeostasis" && mainTypo == "homeostacis",
+                      "hw='" + mainHw + "' typoOrig='" + mainTypo + "'");
         }
-        qa::pumpMessages(120);
-        const std::string mainHw = ctx.mainWnd.displayedHeadword();
-        const std::string mainTypo = ctx.mainWnd.displayedTypoOriginal();
-        bool mainTypoSnap = qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_10b_main_typo_homeostasis.png");
-        rep.check("MainWindow formal spelling typo fix ('homeostacis' -> 'homeostasis')",
-                  mainTypoSnap && toLowerAscii(mainHw) == "homeostasis" && mainTypo == "homeostacis",
-                  "hw='" + mainHw + "' typoOrig='" + mainTypo + "'");
+
+        ctx.mainWnd.setQueryAndTrigger("The ephemeral beauty of spring blossoms fades within days.", healthy);
+        qa::pumpMessages(healthy ? 2500 : 180);
+        rep.check("MainWindow sentence translation capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_11_main_sentence.png"));
+
+        ctx.capture.invalidate();
+        ctx.popup.handleDisplayOrDpiChange();
+        ctx.wordHighlight.handleDisplayOrDpiChange();
+        ctx.mainWnd.handleDisplayOrThemeChange();
+        qa::pumpMessages(100);
+        rep.check("Display/HDR/DPI change recovery", ctx.mainWnd.isVisible());
+        ctx.mainWnd.hide();
     }
 
-    ctx.mainWnd.setQueryAndTrigger("The ephemeral beauty of spring blossoms fades within days.", healthy);
-    qa::pumpMessages(healthy ? 2500 : 200);
-    rep.check("MainWindow sentence translation capture", qa::saveHwndToPng(ctx.mainWnd.hwnd(), outDir + L"\\qa_11_main_sentence.png"));
-
-    ctx.capture.invalidate();
-    ctx.popup.handleDisplayOrDpiChange();
-    ctx.wordHighlight.handleDisplayOrDpiChange();
-    ctx.mainWnd.handleDisplayOrThemeChange();
-    qa::pumpMessages(120);
-    rep.check("Display/HDR/DPI change recovery", ctx.mainWnd.isVisible());
-    ctx.mainWnd.hide();
+    // 1b) Live end-to-end GUI interaction checks (HoverOrchestrator + DropdownOverlay HWND mouse click)
+    qa::runLiveInteractionSmokeQa(ctx, rep, outDir);
 
     // 2, 2b, 2d) OCR, VLM, Multilingual, Highlight & Visual Context checks
-    qa::LiveSamples samples = qa::runOcrAndVisionQa(ctx, rep, outDir, healthy);
+    qa::LiveSamples samples;
+    if (qa::qaSectionEnabled(ctx, "ocr", false)) {
+        samples = qa::runOcrAndVisionQa(ctx, rep, outDir, healthy);
+    }
 
     // 2c, 3) Onboarding & Settings UI checks
-    runOnboardingAndSettingsQa(ctx, rep, outDir);
+    if (qa::qaSectionEnabled(ctx, "settings", false)) {
+        runOnboardingAndSettingsQa(ctx, rep, outDir);
+    }
 
     // 3a) Cross-monitor WM_DPICHANGED scaling & custom chrome hit-test verification
-    runCrossMonitorDpiQa(ctx, rep);
+    if (qa::qaSectionEnabled(ctx, "dpi", true)) {
+        runCrossMonitorDpiQa(ctx, rep);
+    }
 
     // 3b) Streaming Side-by-Side Paragraph Translation Popup (Dark streaming + Light completed)
+    if (qa::qaSectionEnabled(ctx, "popup", true)) {
     {
         CapturedImage cap = samples.img;
         if (cap.monitorRect.empty()) {
@@ -779,6 +860,7 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
         rep.check("Word popup pin button & dismiss lock",
                   wordPinBtnValid && wordPinnedStayedOpen && wordPinnedSnap && wordDismissedAfterUnpin);
     }
+    } // end popup section
 
     // 3c-2) Live End-to-End Cross-Seam Twitter/X QA:
     //       (A) Korean 4-char noun stem inside 6-char eojeol ("기자회견" in "기자회견에서") -> exact 4-char VLM pickup,
@@ -892,10 +974,14 @@ int runQaSuite(QaAppContext& ctx, const std::wstring& outDir) {
     }
 
     // 3d) Live Caption Floating Overlay, Toolbar Controls, Transparent Glass & 60-Seg Drag/Resize QA
-    qa::runLiveCaptionQa(ctx, rep, outDir);
+    if (qa::qaSectionEnabled(ctx, "caption", false)) {
+        qa::runLiveCaptionQa(ctx, rep, outDir);
+    }
 
     // 4) Steady-state leak stress test
-    runLeakStressQa(ctx, rep, samples);
+    if (qa::qaSectionEnabled(ctx, "leak", false)) {
+        runLeakStressQa(ctx, rep, samples);
+    }
 
     std::ofstream rf(outDir + L"\\qa_report.txt", std::ios::binary);
     rf << rep.str();

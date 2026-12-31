@@ -222,15 +222,31 @@ struct ConnectorCallContext {
         }
 
         const bool sentReasoning = !caps.omitReasoningEffort &&
-            ((forceOaiReasoning && forceOaiReasoning[0] != '\0') || !chooseDefaultReasoningEffort(normEp, req.model).empty());
+            (kind == CloudConnectorKind::Bailian ||
+             (forceOaiReasoning && forceOaiReasoning[0] != '\0') ||
+             !chooseDefaultReasoningEffort(normEp, req.model).empty());
         if (sentReasoning) {
-            forceOaiReasoning = nullptr;
-            return (lowBody.find("reasoning") != std::string::npos)
-                ? markExplicit([](EndpointCapFlags& f) { f.omitReasoningEffort = true; })
-                : markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            const bool explicitThinkingReject =
+                lowBody.find("reasoning") != std::string::npos ||
+                lowBody.find("enable_thinking") != std::string::npos ||
+                lowBody.find("thinking") != std::string::npos;
+            if (kind == CloudConnectorKind::Bailian) {
+                // Never speculatively disable `enable_thinking: false` on Bailian unless the error body explicitly rejects thinking.
+                if (explicitThinkingReject) {
+                    return markExplicit([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+                }
+            } else if (explicitThinkingReject ||
+                       !allowSchemaDowngrade || caps.omitResponseFormat || req.schema == AiJsonSchemaKind::None) {
+                forceOaiReasoning = nullptr;
+                return explicitThinkingReject
+                    ? markExplicit([](EndpointCapFlags& f) { f.omitReasoningEffort = true; })
+                    : markSpeculative([](EndpointCapFlags& f) { f.omitReasoningEffort = true; });
+            }
         }
         if (allowSchemaDowngrade &&
-            (kind == CloudConnectorKind::OpenAiNative || (kind == CloudConnectorKind::GenericOpenAi && isLocal)) &&
+            (kind == CloudConnectorKind::OpenAiNative ||
+             kind == CloudConnectorKind::Bailian ||
+             (kind == CloudConnectorKind::GenericOpenAi && isLocal)) &&
             !caps.omitJsonSchema && req.schema != AiJsonSchemaKind::None && req.schema != AiJsonSchemaKind::GenericJson) {
             return (lowBody.find("json_schema") != std::string::npos || lowBody.find("schema") != std::string::npos ||
                     lowBody.find("response_format") != std::string::npos)
@@ -672,6 +688,11 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
                                                          ctx.caps.omitJsonSchema, ctx.caps.omitResponseFormat,
                                                          nullptr, minOutputTokens);
         payload["stream"] = true;
+        if (ctx.kind == CloudConnectorKind::Bailian) {
+            JsonValue so = JsonValue::object();
+            so["include_usage"] = true;
+            payload["stream_options"] = std::move(so);
+        }
         return payload.dump();
     };
 

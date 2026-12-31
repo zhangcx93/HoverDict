@@ -66,6 +66,10 @@ bool endpointSupportsVision(const std::string& endpoint) {
 bool endpointModelSupportsVision(const std::string& endpoint, const std::string& model) {
     if (!endpointSupportsVision(endpoint)) return false;
     if (model.empty()) return true;
+    if (detectCloudConnector(endpoint) == CloudConnectorKind::Bailian &&
+        isBailianTextOnlyModelName(model)) {
+        return false;
+    }
     return !getEndpointCapFlags(makeEndpointCapKey(endpoint, model)).omitVision;
 }
 
@@ -306,6 +310,27 @@ bool isGeminiHeliumModel(const std::string& model) {
     return toLowerAscii(trimAscii(model)).find("helium") != std::string::npos;
 }
 
+bool isBailianTextOnlyModelName(const std::string& model) {
+    std::string low = toLowerAscii(trimAscii(model));
+    if (low.empty()) return false;
+    // Multimodal Qwen3.5+ / Qwen4 / Qwen-VL / Qwen-Omni / DeepSeek-V4.1-Flash support image_url natively,
+    // whereas legacy Bailian text aliases (e.g. qwen-flash, qwen-plus, qwen-turbo, qwen-mt-*) silently
+    // ignore image_url with HTTP 200 and image_tokens=0 instead of returning HTTP 400.
+    static constexpr const char* kVisionKeys[] = {
+        "vl", "omni", "vision", "qwen3.5", "qwen3.6", "qwen3.7", "qwen3.8", "qwen4",
+        "deepseek-v4", "glm-4.6v", "glm-5", "kimi-k3", "minimax-m3", "minimax-m4", "step-3.7", "step-5"
+    };
+    if (containsAnySubstr(low, kVisionKeys, std::size(kVisionKeys))) return false;
+    static constexpr const char* kTextOnlyPrefixes[] = {
+        "qwen-flash", "qwen-turbo", "qwen-plus", "qwen-max", "qwen-long", "qwen-doc",
+        "qwen-mt", "qwen-coder", "qwen3-coder", "deepseek-r1", "deepseek-v3"
+    };
+    for (const char* pref : kTextOnlyPrefixes) {
+        if (low.rfind(pref, 0) == 0) return true;
+    }
+    return false;
+}
+
 bool isSlowerCloudReasoningModel(const std::string& model) {
     std::string low = toLowerAscii(trimAscii(model));
     if (low.empty()) return false;
@@ -409,6 +434,7 @@ bool isNonCapability4xxErrorBody(const std::string& lowBody) {
         "permission_denied", "permission denied", "forbidden", "access denied",
         "location is not supported", "user location", "region",
         "quota", "resource_exhausted", "billing", "insufficient_quota", "balance", "credit",
+        "arrearage", "overdue-payment",
         "context_length", "maximum context", "too many tokens", "too large", "payload size",
         "model_not_found", "model not found", "does not exist", "safety", "blocked"
     };
@@ -421,6 +447,7 @@ bool isFatalSameEndpointError(const std::string& errText) {
     static constexpr const char* kFatal[] = {
         "http 401", "http 402", "http 403", "api key", "api_key", "unauthorized",
         "access denied", "permission", "location is not supported", "billing",
+        "arrearage", "overdue-payment",
         "insufficient credits", "quota", "dns lookup failed", "cannot connect", "tls/ssl error"
     };
     return containsAnySubstr(low, kFatal, std::size(kFatal));
@@ -436,6 +463,20 @@ CloudConnectorKind detectCloudConnector(const std::string& endpoint) {
     }
     if (p.hostLower == "api.openai.com") return CloudConnectorKind::OpenAiNative;
     if (p.hostLower == "api.deepseek.com") return CloudConnectorKind::DeepSeek;
+    auto hasHostSuffix = [&](const char* suf) {
+        const size_t n = std::strlen(suf);
+        return p.hostLower.size() >= n &&
+               p.hostLower.compare(p.hostLower.size() - n, n, suf) == 0;
+    };
+    if (p.hostLower == "dashscope.aliyuncs.com" ||
+        p.hostLower == "dashscope-intl.aliyuncs.com" ||
+        p.hostLower == "dashscope-us.aliyuncs.com" ||
+        hasHostSuffix(".dashscope.aliyuncs.com") ||
+        hasHostSuffix(".maas.aliyuncs.com") ||
+        p.pathLower.find("/compatible-mode/") != std::string::npos ||
+        p.pathLower.find("/api-ws/v1/") != std::string::npos) {
+        return CloudConnectorKind::Bailian;
+    }
     if (p.port == 11434 || p.hostLower.find("ollama") != std::string::npos ||
         p.pathLower.find("/api/chat") != std::string::npos ||
         p.pathLower.find("/api/generate") != std::string::npos) {
@@ -454,6 +495,7 @@ const char* cloudConnectorDisplayTag(CloudConnectorKind kind) {
         case CloudConnectorKind::OpenAiNative: return "OpenAI";
         case CloudConnectorKind::DeepSeek:     return "DeepSeek";
         case CloudConnectorKind::OllamaNative: return "Ollama";
+        case CloudConnectorKind::Bailian:      return "Bailian";
         case CloudConnectorKind::GenericOpenAi: return "API";
     }
     return "API";

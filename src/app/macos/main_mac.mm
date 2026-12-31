@@ -199,24 +199,24 @@ public:
             ccbs.onChangeSource = [this](AudioCaptureSource src) {
                 cfg_.captionSource = audioCaptureSourceToString(src);
                 services_.caption().setSource(src, cfg_);
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onChangeDisplayMode = [this](CaptionDisplayMode mode) {
                 cfg_.captionDisplayMode = captionDisplayModeToString(mode);
                 services_.caption().setDisplayMode(mode, cfg_);
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onToggleTransparent = [this](bool transparent) {
                 cfg_.captionTransparent = transparent;
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onToggleAlwaysOnTop = [this](bool alwaysOnTop) {
                 cfg_.captionAlwaysOnTop = alwaysOnTop;
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onChangeFontSize = [this](int fontPt) {
                 cfg_.captionFontSize = fontPt;
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.onGeometryChanged = [this](int xPts, int yPts, int wPts, int hPts) {
                 cfg_.captionPosX = xPts;
@@ -224,7 +224,7 @@ public:
                 cfg_.captionWidth = wPts;
                 cfg_.captionHeight = hPts;
                 if (services_.caption().isActive()) services_.caption().updateConfig(cfg_);
-                persistConfigAsync();
+                persistCaptionRuntimeConfig();
             };
             ccbs.queryLiveMeter = [this]() { return services_.caption().currentMeterLevel(); };
             ccbs.onVisibilityChanged = [this]() { refreshOverlayWindowNumbersOnMain(); };
@@ -410,12 +410,14 @@ public:
         refreshOverlayWindowNumbersOnMain();
     }
     void toggleEnabled() {
-        cfg_.enabled = !cfg_.enabled;
-        applyNewConfig(cfg_);
+        AppConfig next = cfg_;
+        next.enabled = !cfg_.enabled;
+        applyNewConfig(next);
     }
     void toggleAutoRead() {
-        cfg_.autoReadOnHover = !cfg_.autoReadOnHover;
-        applyNewConfig(cfg_);
+        AppConfig next = cfg_;
+        next.autoReadOnHover = !cfg_.autoReadOnHover;
+        applyNewConfig(next);
     }
     void toggleLiveCaption() {
         if (captionPanel_.isVisible()) {
@@ -445,6 +447,7 @@ public:
     }
     void stopLiveCaption() {
         if (!captionPanel_.isVisible() && !services_.caption().isActive()) return;
+        captureVisibleCaptionState();
         captionPanel_.hide();
         refreshOverlayWindowNumbersOnMain();
         services_.caption().stopAsync();
@@ -517,11 +520,13 @@ public:
         const bool wasAccessory = prepareDockWindowOpen();
         onboarding_.show(cfg_, &services_.dictDownloader(), &services_.modelMgr(),
                          [this](const AppConfig& updated, bool openSettingsAfter) {
-                             applyNewConfig(updated);
+                             AppConfig merged = updated;
+                             syncRuntimeOverlayState(merged, cfg_);
+                             applyNewConfig(merged);
                              if (AXIsProcessTrusted()) startHotkeyTapIfPossible();
                              mainWnd_.refreshPermissionsBanner();
                              openMainWindow();
-                             if (openSettingsAfter) openSettings(isAiEffectivelyConfigured(updated) ? -1 : 2);
+                             if (openSettingsAfter) openSettings(isAiEffectivelyConfigured(merged) ? -1 : 2);
                          },
                          [this]() {
                              if (AXIsProcessTrusted()) startHotkeyTapIfPossible();
@@ -535,6 +540,7 @@ public:
                              cfg_.sourceLanguages = progressDraft.sourceLanguages;
                              cfg_.dictionaries = progressDraft.dictionaries;
                              cfg_.ai = progressDraft.ai;
+                             cfg_.captionUseLiveTranslate = progressDraft.captionUseLiveTranslate;
                              cfg_.onboardingStep = progressDraft.onboardingStep;
                              services_.saveConfigAsync(configPath_, cfg_);
                              syncMacBundleLanguagePreference(cfg_.uiLanguage);
@@ -549,11 +555,18 @@ public:
         auto activeModels = std::make_shared<ActiveModelsGuard>();
         activeModels->update(cfg_);
 
+        settings_.setTtsPreviewCallbacks(
+            [this](const TtsPreviewRequest& req, TtsEngine::PreviewCallback cb) {
+                return tts_.previewAsync(req, std::move(cb));
+            },
+            [this]() { tts_.cancelPlayback(); });
         settings_.show(
             cfg_, &services_.modelMgr(),
             [this, activeModels](const AppConfig& c) {
-                applyNewConfig(c);
-                activeModels->update(c);
+                AppConfig merged = c;
+                syncRuntimeOverlayState(merged, cfg_);
+                applyNewConfig(merged);
+                activeModels->update(cfg_);
             },
             [this, activeModels](const InstalledModel& m) {
                 if (activeModels->matches(m)) {
@@ -677,6 +690,7 @@ public:
     void shutdown() {
         if (shutdownDone_.exchange(true, std::memory_order_acq_rel)) return;
         cancelLlamaExitWatchers();
+        captureVisibleCaptionState();
         hotkeys_.stop();
         onboarding_.close();
         settings_.close();
@@ -741,7 +755,8 @@ private:
     }
 
     void syncTtsFromConfig() {
-        tts_.updateConfig(cfg_.ttsAccent, cfg_.ttsVoiceHint);
+        tts_.updateConfig(cfg_.ttsAccent, cfg_.effectiveSystemTtsVoice(),
+                          cfg_.ttsSystemSpeed, cfg_.ttsSystemPitch);
         tts_.updateCloudConfig(TtsCloudConfig::fromAppConfig(cfg_));
         const uint64_t gen = ttsCfgGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
         const AiProvider prov = cfg_.ai.effectiveProvider();
@@ -787,8 +802,14 @@ private:
         const bool ttsChanged = aiChanged ||
                                 (cfg_.ttsAccent != next.ttsAccent) ||
                                 (cfg_.ttsVoiceHint != next.ttsVoiceHint) ||
+                                (cfg_.ttsSystemVoiceWin != next.ttsSystemVoiceWin) ||
+                                (cfg_.ttsSystemVoiceMac != next.ttsSystemVoiceMac) ||
+                                (cfg_.ttsSystemSpeed != next.ttsSystemSpeed) ||
+                                (cfg_.ttsSystemPitch != next.ttsSystemPitch) ||
                                 (cfg_.ttsProvider != next.ttsProvider) ||
+                                (cfg_.ttsCloudEndpoint != next.ttsCloudEndpoint) ||
                                 (cfg_.ttsCloudModel != next.ttsCloudModel) ||
+                                (cfg_.ttsCloudApiKey != next.ttsCloudApiKey) ||
                                 (cfg_.ttsCloudVoice != next.ttsCloudVoice);
         const bool captionUiChanged = (cfg_.theme != next.theme) ||
                                       langChanged ||
@@ -811,6 +832,7 @@ private:
         const bool startupChanged = (cfg_.launchAtStartup != next.launchAtStartup);
         const bool historyChanged = (cfg_.historyEnabled != next.historyEnabled);
         cfg_ = next;
+        syncOpenConfigDialogs();
         services_.saveConfigAsync(configPath_, cfg_);
         if (langChanged) syncMacBundleLanguagePreference(cfg_.uiLanguage);
         if (historyChanged) services_.setHistoryEnabled(cfg_.historyEnabled);
@@ -1048,8 +1070,29 @@ private:
         });
     }
 
+    void syncOpenConfigDialogs() {
+        settings_.syncRuntimeState(cfg_);
+        onboarding_.syncRuntimeState(cfg_);
+    }
+
     void persistConfigAsync() {
         services_.saveConfigAsync(configPath_, cfg_);
+    }
+
+    void persistCaptionRuntimeConfig() {
+        syncOpenConfigDialogs();
+        persistConfigAsync();
+    }
+
+    void captureVisibleCaptionState() {
+        if (!captionPanel_.isVisible()) return;
+        if (captureCaptionWindowState(
+                cfg_, captionPanel_.isTransparentMode(), captionPanel_.isAlwaysOnTop(),
+                captionPanel_.fontSizePt(),
+                audioCaptureSourceToString(captionPanel_.currentSource()),
+                captionDisplayModeToString(captionPanel_.currentDisplayMode()))) {
+            persistCaptionRuntimeConfig();
+        }
     }
 
     std::vector<uint32_t> refreshOverlayWindowNumbersOnMain() {

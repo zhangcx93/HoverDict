@@ -2,6 +2,7 @@
 
 #include "ai/local_runtime.h"
 #include "ai/model_manager.h"
+#include "audio/tts_engine.h"
 #include "common/i18n.h"
 #include "common/types.h"
 #include "common/updater.h"
@@ -37,9 +38,13 @@ public:
     using BeforeDeleteCallback = std::function<void(const InstalledModel& model)>;
     using OpenOnboardingCallback = std::function<void()>;
     using ApplyUpdateRestartCallback = std::function<void()>;
+    using PreviewTtsCallback = std::function<uint64_t(const TtsPreviewRequest&, TtsEngine::PreviewCallback)>;
+    using CancelPreviewTtsCallback = std::function<void()>;
 
     SettingsWindow();
     ~SettingsWindow();
+
+    void setTtsPreviewCallbacks(PreviewTtsCallback onPreview, CancelPreviewTtsCallback onCancel);
 
     void show(HINSTANCE hInst,
               HWND owner,
@@ -53,6 +58,7 @@ public:
               ApplyUpdateRestartCallback onApplyUpdateAndRestart = nullptr,
               int initialTab = -1);
     void close();
+    void syncRuntimeState(const AppConfig& liveCfg);
     void waitForBackgroundTasks();
     bool isOpen() const { return hwnd_ != nullptr; }
     HWND hwnd() const { return hwnd_; }
@@ -65,6 +71,15 @@ public:
     void selectTab(int tabIndex);
     void selectProviderForQa(int providerIndex);
     void selectCloudModeForQa(int modeIndex);
+    void openVoiceDropdownForQa();
+    void openGeminiTransDropdownForQa();
+    HWND dropdownHwndForQa() const { return dropdown_.isOpen() ? dropdown_.hwnd() : nullptr; }
+    bool dropdownUnselectedClientPtForQa(POINT& outPt) const {
+        return dropdown_.itemSelectClientPointPx(dropdown_.firstUnselectedIndex(), outPt);
+    }
+    bool isCloudApiKeyVisibleForQa() const { return edCloudApiKey_ && IsWindowVisible(edCloudApiKey_) != FALSE; }
+    bool isCurrentTabLayoutCleanForQa() const;
+    AppConfig draftConfigForQa() const { return buildDraftConfig(); }
     void openModelLibraryModalForQa(bool open);
     void selectModelLibrarySubTabForQa(int subTab);
     void openDictCatalogModalForQa(bool open);
@@ -80,7 +95,8 @@ private:
     enum class DropdownKind {
         None = 0, VisionModel = 1, TranslateModel = 2, Shortcut = 3,
         TargetLang = 4, UiLang = 5, ParaDrag = 6, ParaShortcut = 7, TouchpadGesture = 8,
-        SpeechModel = 9, CaptionShortcut = 10, TtsModel = 11, GeminiTransModel = 12
+        SpeechModel = 9, CaptionShortcut = 10, TtsModel = 11, GeminiTransModel = 12,
+        TtsVoice = 13, TtsSpeed = 14, TtsStyle = 15
     };
 
     struct ClickTarget {
@@ -99,30 +115,46 @@ private:
     struct AsyncMsg {
         enum class Type {
             AutoDetectExternal, TestConn, HwProbe,
-            DownloadUpdate, DictDownloadUpdate, ModelDeleted, UpdateState, StorageScan
+            DownloadUpdate, DictDownloadUpdate, ModelDeleted, UpdateState, StorageScan,
+            SystemVoicesLoaded, GeminiVoicesLoaded, VoicePreviewState
         } type = Type::TestConn;
 
         bool ok = false;
         bool hasModelScan = false;
         bool hasDictSizes = false;
+        bool previewPlaying = false;
+        bool previewLoading = false;
         int connTarget = 0; // 0=builtin, 1=external, 2=cloud
         uint64_t reqGen = 0;
+        uint64_t previewGen = 0;
         std::string text;
         std::string endpoint;
         std::string suggestedModel;
         std::string suggestedAsrModel;
         std::string suggestedTtsModel;
+        std::string geminiVoicesCacheKey;
         HardwareAccelInventory hwInv;
         DownloadStateSnapshot dlSnap;
         DictDownloadSnapshot dictDlSnap;
         UpdateSnapshot updateSnap;
         settings_ui::InstalledModelScanResult modelScan;
         std::unordered_map<std::string, uint64_t> dictSizes;
+        std::vector<SystemTtsVoiceInfo> systemVoices;
+        std::vector<TtsVoiceOption> geminiVoices;
     };
 
     struct LayoutMetrics {
         float contentX = 0.0f, cardLeft = 0.0f, cardW = 0.0f;
         float ix = 0.0f, innerW = 0.0f, footerTop = 0.0f;
+    };
+
+    struct VoiceBarLayout {
+        ui::LabeledField picker{};
+        RectF previewBtn{};
+        RectF presetsBtn{};
+        ui::LabeledField fSpeedPicker{};
+        ui::LabeledField fStylePicker{};
+        ui::LabeledField fPitchField{};
     };
 
     struct AiLayout {
@@ -136,6 +168,7 @@ private:
         ui::LabeledField fCloudEndpoint{}, fCloudModel{}, fCloudApiKey{}, fGeminiTransPicker{};
         ui::LabeledField fCloudTransModel{}, fCloudDecisionModel{};
         ui::LabeledField fTtsCloudModel{}, fTtsCloudVoice{};
+        VoiceBarLayout voiceBar{};
     };
 
     struct GeneralLayout {
@@ -149,6 +182,7 @@ private:
         RectF cardDisplay{}, secDisplay{}, uiLangRow{}, uiLangBtn{}, targetLangRow{}, targetLangBtn{};
         RectF cardLookup{}, secLookup{}, sourceLangsHint{};
         RectF cardTts{}, secTts{}, ttsAccentRow{}, ttsManagedHint{};
+        VoiceBarLayout voiceBar{};
     };
 
     struct DictLayout {
@@ -227,10 +261,9 @@ private:
     void refreshInstalledModels();
     bool addDictionaryPath(const std::string& rawPath);
     std::vector<std::string> dictPaths() const;
+    void syncEditToWorkingConfig(int editId);
     void syncExternalEditsFromConfig();
-    void saveExternalEditsToConfig();
     void syncCloudEditsFromConfig();
-    void saveCloudEditsToConfig();
     void applyBuiltinSelectionToWorkingConfig();
     AppConfig buildDraftConfig() const;
     AppConfig buildFinalConfig();
@@ -248,6 +281,30 @@ private:
     bool isOfficialCloudTtsAuto() const {
         return activeProvider_ == AiProvider::CloudApi && cloudApiMode_ != CloudApiMode::Custom;
     }
+
+    // Voice selector & trial demo playback (settings_voice_picker.cpp)
+    TtsVoicePlatform activeVoicePlatform() const;
+    std::vector<TtsVoiceOption> currentPlatformVoiceOptions(TtsVoicePlatform plat) const;
+    std::wstring localizedVoicePlatformLabelW(TtsVoicePlatform plat) const;
+    std::wstring localizedVoiceDisplayTitleW(TtsVoicePlatform plat, const TtsVoiceOption& opt) const;
+    std::wstring localizedTtsStyleLabelW(const std::string& styleKey) const;
+    std::string resolvedDemoLangForVoice(TtsVoicePlatform plat, const std::string& voiceId) const;
+    void startSystemVoicesScan();
+    void startGeminiVoicesFetchIfNeeded();
+    void openVoiceDropdown(const RectF& anchorDocRect);
+    void openTtsSpeedDropdown(const RectF& anchorDocRect);
+    void openTtsStyleDropdown(const RectF& anchorDocRect);
+    void handleVoiceDropdownHit(const settings_ui::DropdownHit& hit);
+    void handleTtsPitchSelect(int pitchIdx);
+    void toggleVoicePreview(const std::string& overrideVoiceId = {}, bool useOverride = false);
+    void stopVoicePreview();
+    void syncVoiceDropdownState();
+    void handleVoicePreviewAsyncMsg(const AsyncMsg& m);
+    void layoutVoiceSelectorRow(ui::VStack& body, VoiceBarLayout& out, bool showCustomInput,
+                                ui::LabeledField* customEditField, float gapBefore = ui::kSpaceSM);
+    void renderVoiceSelectorRow(const ui::UiPainter& p, const VoiceBarLayout& lay,
+                                bool showCustomInput, const ui::LabeledField* customEditField,
+                                HWND customEditHwnd) const;
 
     // Background async operations (settings_async.cpp)
     void rebindModelManagerObserver();
@@ -289,6 +346,20 @@ private:
     BeforeDeleteCallback onBeforeDelete_;
     OpenOnboardingCallback onOpenOnboarding_;
     ApplyUpdateRestartCallback onApplyUpdateAndRestart_;
+    PreviewTtsCallback onPreviewTts_;
+    CancelPreviewTtsCallback onCancelPreviewTts_;
+
+    std::vector<SystemTtsVoiceInfo> osSystemVoices_;
+    bool osSystemVoicesLoaded_ = false;
+    bool osSystemVoicesScanning_ = false;
+    std::vector<TtsVoiceOption> geminiDiscoveredVoices_;
+    std::string geminiVoicesCacheKey_;
+    std::string activeDemoLangCode_;
+    uint64_t activePreviewGen_ = 0;
+    bool previewPlaying_ = false;
+    bool previewLoading_ = false;
+    std::string previewVoiceId_;
+    std::wstring previewErrorText_;
 
     Tab activeTab_ = Tab::General;
     settings_ui::DropdownOverlay dropdown_;
@@ -300,9 +371,6 @@ private:
 
     AiProvider activeProvider_ = AiProvider::BuiltinLocal;
     CloudApiMode cloudApiMode_ = CloudApiMode::OpenAiOfficial;
-    bool hasSavedCustomCloudDraft_ = false;
-    std::string customCloudEp_, customCloudModel_, customCloudTransModel_, customCloudDecisionModel_;
-    bool customCloudFast_ = false;
     std::string selectedVisionId_, selectedTranslateId_, selectedSpeechId_, selectedTtsId_;
     bool extVisionOn_ = true;
     bool cloudVisionOn_ = true;

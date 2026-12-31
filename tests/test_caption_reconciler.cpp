@@ -507,6 +507,22 @@ void testCaptionReconcilerModelSplitAndMergePrev() {
             EXPECT_EQ(koRec.segments()[0].translation, std::string("Nice."));
             EXPECT_EQ(koRec.segments()[1].original, std::string("\xEB\xA9\x94\xEC\xB9\xB4 \xEB\xA9\x94\xEC\xB9\xB4 \xEB\x92\xA4\xEC\x97\x90 \xED\x8A\xB8\xEB\xA0\x88."));
         }
+
+        // Mid-turn closing punctuation absorption ("없어" -> "없어. 너네 2층 없어?") + non-final empty interim retraction safety
+        CaptionReconciler koPct;
+        koPct.applyTurnUpdate(makeTurnUpd(62, "없어 너네 2층", false, true), 5000, true, pActs);
+        EXPECT_TRUE(koPct.applyModelCommittedSplitAndLive(
+            koPct.segments()[0].id, { { "없어", "没有" } }, "你们二楼", false, false, 5100, liveId, liveOrig));
+        koPct.applyTurnUpdate(makeTurnUpd(62, "없어. 너네 2층 없어?", false, true), 5200, true, pActs);
+        EXPECT_EQ(koPct.segments().size(), static_cast<size_t>(2));
+        if (koPct.segments().size() == 2u) {
+            EXPECT_EQ(koPct.segments()[0].original, std::string("없어."));
+            EXPECT_EQ(koPct.segments()[1].original, std::string("너네 2층 없어?"));
+        }
+        CaptionTurnUpdate nonFinRet = makeTurnUpd(62, "", /*fin=*/false, true);
+        nonFinRet.retractOpenTurn = true;
+        koPct.applyTurnUpdate(nonFinRet, 5300, true, pActs);
+        EXPECT_TRUE(koPct.segments().size() == 1u && koPct.segments()[0].original == "없어.");
     }
 }
 
@@ -666,6 +682,15 @@ void testCaptionReconcilerSameLanguageAndPauseMerge() {
         EXPECT_EQ(stripAdjacentTurnBoundaryEcho("In English, we can say set the tone. Set the", false,
                                                 "The tone means you choose the feeling."),
                   std::string("tone means you choose the feeling."));
+        // Standalone verbatim tail echoes ('gone.', 'you.') suppress even after closed sentences,
+        // while genuine closed-sentence speaker repetitions ('Tolerance means...', '黄油融化以后') stay intact!
+        EXPECT_EQ(stripAdjacentTurnBoundaryEcho("in good hands when I'm gone.", true, "gone."), std::string(""));
+        EXPECT_EQ(stripAdjacentTurnBoundaryEcho("alive today because of you.", true, "you."), std::string(""));
+        EXPECT_EQ(stripAdjacentTurnBoundaryEcho("get some ability of tolerance.", true, "Tolerance means persistence."),
+                  std::string("Tolerance means persistence."));
+        EXPECT_EQ(stripAdjacentTurnBoundaryEcho("\xE6\x94\xBE\xE4\xB8\x80\xE7\x82\xB9\xE9\xBB\x84\xE6\xB2\xB9\xE3\x80\x82", true,
+                                                "\xE9\xBB\x84\xE6\xB2\xB9\xE8\x9E\x8D\xE5\x8C\x96\xE4\xBB\xA5\xE5\x90\x8E\xE3\x80\x82"),
+                  std::string("\xE9\xBB\x84\xE6\xB2\xB9\xE8\x9E\x8D\xE5\x8C\x96\xE4\xBB\xA5\xE5\x90\x8E\xE3\x80\x82"));
 
         // Wire metadata tags ({}, spk:<digits>), prefix 0->1 polarity fresh-segId ("Hello" -> "Hello, 大"),
         // & truncated FINAL tail seal + cross-turn FINAL spillover deduplication
@@ -889,21 +914,21 @@ void testCaptionRoutingAndSpeculativeGate() {
         std::filesystem::remove_all(fsPathFromWide(emptyDirW), ec);
     }
 
-    // 2) CaptionSpeculativeGate synthetic-timestamp table (0ms sleep across Bilingual, TranslationOnly, Cloud & Local)
+    // 2) CaptionSpeculativeGate synthetic-timestamp table (cloud firstDelay=0ms, local=450ms, cadence & dwell)
     {
         struct GateStep { uint64_t segId; const char* text; CaptionDisplayMode mode; uint64_t ts; bool local; bool force; bool want; };
         const GateStep steps[] = {
-            { 1, "But I",                     CaptionDisplayMode::Bilingual,       1000, false, false, false },
+            { 1, "But I",                     CaptionDisplayMode::Bilingual,       1000, false, false, true  },
             { 1, "But I still",               CaptionDisplayMode::Bilingual,       1199, false, false, false },
-            { 1, "But I still wanted",        CaptionDisplayMode::Bilingual,       1200, false, false, true  },
-            { 1, "But I still wanted",        CaptionDisplayMode::Bilingual,       5000, false, false, false },
-            { 1, "But I still wanted to",     CaptionDisplayMode::Bilingual,       2099, false, false, false },
-            { 1, "But I still wanted to go",  CaptionDisplayMode::Bilingual,       2100, false, false, true  },
+            { 1, "But I still wanted",        CaptionDisplayMode::Bilingual,       1899, false, false, false },
+            { 1, "But I still wanted to",     CaptionDisplayMode::Bilingual,       1900, false, false, true  },
+            { 1, "But I still wanted to",     CaptionDisplayMode::Bilingual,       5000, false, false, false },
+            { 1, "But I still wanted to go",  CaptionDisplayMode::Bilingual,       2800, false, false, true  },
             { 2, "First completed sentence.", CaptionDisplayMode::Bilingual,       2200, false, true,  true  },
             { 2, "First completed sentence.", CaptionDisplayMode::Bilingual,       2500, false, true,  false },
-            { 7, "First words",               CaptionDisplayMode::TranslationOnly, 1000, false, false, false },
-            { 7, "First words growing",       CaptionDisplayMode::TranslationOnly, 1200, false, false, true  },
-            { 7, "First words retracted",     CaptionDisplayMode::TranslationOnly, 2150, false, false, true  },
+            { 7, "First words",               CaptionDisplayMode::TranslationOnly, 1000, false, false, true  },
+            { 7, "First words growing",       CaptionDisplayMode::TranslationOnly, 1899, false, false, false },
+            { 7, "First words retracted",     CaptionDisplayMode::TranslationOnly, 1950, false, false, true  },
             { 9, "Local step one",            CaptionDisplayMode::Bilingual,       1000, true,  false, false },
             { 9, "Local step two early",      CaptionDisplayMode::Bilingual,       1449, true,  false, false },
             { 9, "Local step two ready",      CaptionDisplayMode::Bilingual,       1450, true,  false, true  },
@@ -914,6 +939,25 @@ void testCaptionRoutingAndSpeculativeGate() {
         for (const auto& s : steps) {
             EXPECT_EQ(gate.shouldSubmit(s.segId, s.text, s.mode, s.ts, s.local, s.force), s.want);
         }
+        // Punct-only skip, in-flight 0-Hz latch (`markPending`), & self-adapting 400ms post-completion dwell
+        CaptionSpeculativeGate dGate;
+        EXPECT_TRUE(dGate.shouldSubmit(10, "Morning, school.", CaptionDisplayMode::Bilingual, 1200, false, false));
+        EXPECT_FALSE(dGate.shouldSubmit(10, "Morning, school,", CaptionDisplayMode::Bilingual, 2500, false, false));
+        EXPECT_EQ(dGate.nextPendingDueMs(), 0ULL);
+        dGate.markPending(10, "Morning, school, work.", 1600, false);
+        EXPECT_EQ(dGate.nextPendingDueMs(), 0ULL); // In-flight latch: 0.0 Hz wake until completion
+        dGate.noteLiveCompleted(10, 1650, true);   // Fast provider (450ms): max(1200+900, 1650+400) = 2100ms
+        EXPECT_EQ(dGate.nextPendingDueMs(), 2100ULL);
+        EXPECT_TRUE(dGate.shouldSubmit(10, "Morning, school, work.", CaptionDisplayMode::Bilingual, 2100, false, false));
+        dGate.markPending(10, "Morning, school, work, family.", 3000, false);
+        EXPECT_EQ(dGate.nextPendingDueMs(), 0ULL);
+        dGate.noteLiveCompleted(10, 4250, true);   // Slower provider (2150ms): max(2100+900, 4250+400) = 4650ms
+        EXPECT_EQ(dGate.nextPendingDueMs(), 4650ULL);
+        EXPECT_FALSE(dGate.shouldSubmit(10, "Morning, school, work, family.", CaptionDisplayMode::Bilingual, 4649, false, false));
+        EXPECT_TRUE(dGate.shouldSubmit(10, "Morning, school, work, family.", CaptionDisplayMode::Bilingual, 4650, false, false));
+        dGate.markPending(10, "Morning, school, work, family, home.", 5000, false);
+        dGate.noteLiveCompleted(10, 6200, false);  // Failed live call: no extra 400ms dwell -> ready at 4650+900=5550 <= 6200
+        EXPECT_EQ(dGate.nextPendingDueMs(), 5550ULL);
     }
 
     // 3) CaptionOrchestrator config/displayMode sync, AppConfig round-trip, & HotkeyStateMachine Ctrl+Shift+F7
@@ -931,51 +975,30 @@ void testCaptionRoutingAndSpeculativeGate() {
         EXPECT_TRUE(orch.snapshot().displayMode == CaptionDisplayMode::Bilingual);
         orch.shutdownBlocking();
 
-        const std::wstring cfgPath = tempTestDirW() + L"hoverdict_caption_cfg_rt.json";
-        AppConfig c1;
-        EXPECT_EQ(formatShortcut(c1.captionShortcutVks), std::string("Ctrl+Shift+F7"));
-        applyOfficialCloudApiMode(c1.ai, CloudApiMode::GeminiOfficial);
-        applyOfficialGeminiTranslateOption(c1, 0);
-        c1.captionShortcutVks = { KeyCode::Control, KeyCode::Shift, KeyCode::F9 };
-        c1.captionSource = "both";
-        c1.captionDisplayMode = "orig";
-        c1.captionFontSize = 22;
-        c1.captionPosX = 410; c1.captionPosY = 760;
-        c1.captionWidth = 820; c1.captionHeight = 180;
-        c1.captionTransparent = true;
-        c1.captionAlwaysOnTop = true;
-        c1.captionTransFontColor = "yellow";
-        c1.captionTransBgStyle = "pill";
-        c1.ai.activeSpeechModelId = "qwen3-asr-1.7b-q8_0";
-        EXPECT_TRUE(saveConfig(cfgPath, c1));
-        AppConfig c2;
-        EXPECT_TRUE(loadConfig(cfgPath, c2) && c1 == c2);
-        EXPECT_EQ(findOfficialGeminiTranslateOptionIdx(c2), 0);
-        removeFileIfExistsW(cfgPath);
+        // Independent `sourceUpdatedAtMs` acoustic gap vs slow Stage-2 `updatedAtMs` + stale `splitRevision` guard
+        CaptionReconciler rec;
+        std::vector<RealtimeSegmentAction> acts;
+        rec.applyTurnUpdate(CaptionTurnUpdate{ 1, "We built a modular", "We built a modular", true, false, {}, true }, 1000, true, acts);
+        const uint64_t seg1 = rec.segments()[0].id;
+        EXPECT_TRUE(rec.updateSegmentTranslation(seg1, "\xE6\x88\x91\xE4\xBB\xAC\xE6\x9E\x84\xE5\xBB\xBA\xE4\xBA\x86\xE6\xA8\xA1\xE5\x9D\x97\xE5\x8C\x96",
+                                                 /*isFinalTranslation=*/true, 5000, true, false, /*revision=*/10));
+        EXPECT_EQ(rec.segments()[0].sourceUpdatedAtMs, 1000ULL);
+        uint64_t newLiveId = 0;
+        std::string newLiveOrig, reason;
+        EXPECT_FALSE(rec.applyModelCommittedSplitAndLive(
+            seg1, { { "We built", "\xE6\x88\x91\xE4\xBB\xAC\xE6\x9E\x84\xE5\xBB\xBA" } }, "\xE6\xA8\xA1\xE5\x9D\x97\xE5\x8C\x96",
+            false, false, 5100, newLiveId, newLiveOrig, &reason, /*splitRevision=*/9));
+        EXPECT_EQ(reason, std::string("stale_revision"));
 
-        struct HkHarness { uint64_t tick = 100; std::vector<HookEvent> events; } hk;
-        HotkeyOps ops{};
-        ops.ctx = &hk;
-        ops.nowTickMs = [](void* c) { return static_cast<HkHarness*>(c)->tick; };
-        ops.isVkPhysicallyDown = [](void*, int) { return true; };
-        ops.getCursorPos = [](void*) { return PointI{ 300, 300 }; };
-        ops.postEvent = [](void* c, const HookEvent& ev) { static_cast<HkHarness*>(c)->events.push_back(ev); };
-        ops.setHoldTimer = [](void*, uint32_t) {};
-        ops.killHoldTimer = [](void*) {};
-        ops.readPopupSnapshot = [](void*, PopupSnapshot& out) { out = PopupSnapshot{}; return false; };
-        ops.getDpiAtPoint = [](void*, PointI) -> uint32_t { return 96u; };
-
-        AppConfig hkCfg;
-        hkCfg.captionShortcutVks = { KeyCode::Control, KeyCode::Shift, KeyCode::F7 };
-        HotkeyStateMachine sm;
-        sm.reset(HotkeyStateMachine::buildHookConfig(hkCfg), true);
-        EXPECT_FALSE(sm.handleKey(KeyEvent{ KeyCode::LControl, true }, ops));
-        hk.tick = 120;
-        EXPECT_FALSE(sm.handleKey(KeyEvent{ KeyCode::LShift, true }, ops));
-        hk.tick = 140;
-        EXPECT_TRUE(sm.handleKey(KeyEvent{ KeyCode::F7, true }, ops));
-        bool sawToggle = false;
-        for (const auto& ev : hk.events) if (ev.kind == HookEventKind::CaptionToggle) sawToggle = true;
-        EXPECT_TRUE(sawToggle);
+        rec.applyTurnUpdate(CaptionTurnUpdate{ 2, "", "pipeline architecture", false, false, {}, true }, 5200, true, acts);
+        const uint64_t seg2 = rec.segments().back().id;
+        uint64_t mergePrevId = 0;
+        std::string mergePrevOrig;
+        EXPECT_FALSE(rec.queryMergePrevCandidate(seg2, 5200, 6000, mergePrevId, mergePrevOrig));
+        rec.updateSegmentTranslation(seg2, "\xE6\xB5\x81\xE6\xB0\xB4\xE7\xBA\xBF", false, 5400, false, true, 11);
+        rec.applyTurnUpdate(CaptionTurnUpdate{ 2, "pipeline architecture.", "pipeline architecture.", true, false, {}, true }, 5600, true, acts);
+        rec.finishNonActiveStreamingSegments();
+        EXPECT_EQ(rec.segments().back().translation, std::string("\xE6\xB5\x81\xE6\xB0\xB4\xE7\xBA\xBF"));
+        EXPECT_FALSE(rec.segments().back().streaming);
     }
 }

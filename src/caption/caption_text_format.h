@@ -38,4 +38,8 @@ bool isDisjointPostActivityUtterance(const std::string& prevInterim, const std::
 // so opening-word repairs and boundary spelling edits on long multi-split turns never trigger false rollbacks).
 bool isUnrelatedTurnRewrite(const std::string& priorText, const std::string& candidateText);
 
+// Returns true when `s` ends with sentence-terminal punctuation (`.`, `?`, `!`, `。`, `？`, `！`, etc.,
+// ignoring trailing closing quotes/brackets and excluding ellipses `..`).
+bool endsWithSentenceTerminalPunct(const std::string& s);
+
 } // namespace hoverdict

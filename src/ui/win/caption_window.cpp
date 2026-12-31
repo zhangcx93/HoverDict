@@ -179,10 +179,11 @@ void CaptionWindow::hide() {
         state_.resetForHide();
         return;
     }
+    if (visible_ && activeDrag_ != DragKind::None && dragMoved_) emitGeometryChanged();
     visible_ = minimized_ = pausedByMinimize_ = false;
     state_.resetForHide();
     activeDrag_ = hoverResizeKind_ = DragKind::None;
-    dragPosDirty_ = pendingResizeLayout_ = singleFramePending_ = trackingMouseLeave_ = false;
+    dragMoved_ = dragPosDirty_ = pendingResizeLayout_ = singleFramePending_ = trackingMouseLeave_ = false;
     hoveredControl_ = pressedControl_ = ui::CaptionControlHit::None;
     lastResizeRenderCostMs_ = 0.0f;
 
@@ -723,6 +724,14 @@ bool CaptionWindow::applyActiveDragAtCursor(bool& outSizeChanged, bool& outPosCh
     return true;
 }
 
+void CaptionWindow::emitGeometryChanged() {
+    if (!cbs_.onGeometryChanged) return;
+    const float sc = std::max(1.0f, dpiScale_);
+    cbs_.onGeometryChanged(winLeftPx_, winTopPx_,
+                           static_cast<int>(std::lround(static_cast<float>(winWPx_) / sc)),
+                           static_cast<int>(std::lround(static_cast<float>(winHPx_) / sc)));
+}
+
 void CaptionWindow::tickAnimation() {
     if (!visible_ || minimized_) { stopAnimTimer(); return; }
     const auto now = std::chrono::steady_clock::now();
@@ -933,18 +942,19 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             requestVsyncRepaint();
             return 0;
 
-        case WM_CAPTURECHANGED:
-            if (isActivelyResizing()) {
-                activeDrag_ = DragKind::None;
+        case WM_CAPTURECHANGED: {
+            const bool wasResizing = isActivelyResizing(), moved = dragMoved_;
+            activeDrag_ = DragKind::None;
+            dragMoved_ = dragPosDirty_ = false;
+            if (wasResizing) {
                 pendingResizeLayout_ = false;
                 lastResizeRenderCostMs_ = 0.0f;
                 rebuildChromeAndTextLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/true);
                 renderFrame();
-            } else {
-                activeDrag_ = DragKind::None;
             }
-            dragMoved_ = dragPosDirty_ = false;
+            if (visible_ && moved) emitGeometryChanged();
             return 0;
+        }
 
         case WM_MOUSEWHEEL:
             handleWheel(GET_WHEEL_DELTA_WPARAM(wParam), (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0);
@@ -1021,13 +1031,7 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     paintedSync = true;
                 }
                 if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
-                if (changed && cbs_.onGeometryChanged) {
-                    const float sc = std::max(1.0f, dpiScale_);
-                    cbs_.onGeometryChanged(
-                        winLeftPx_, winTopPx_,
-                        static_cast<int>(std::lround(static_cast<float>(winWPx_) / sc)),
-                        static_cast<int>(std::lround(static_cast<float>(winHPx_) / sc)));
-                }
+                if (changed) emitGeometryChanged();
                 if (!paintedSync) requestVsyncRepaint();
                 return 0;
             }

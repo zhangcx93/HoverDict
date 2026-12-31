@@ -56,6 +56,17 @@ bool isGeminiDecisionsTarget(const std::string& endpoint, const std::string& mod
 // Builds https://<origin>/v1beta/decisions from any Gemini endpoint URL.
 std::string buildGeminiDecisionsUrl(const std::string& endpoint);
 
+// Returns true when `endpoint` + `model` targets Bailian's dedicated `decision-model`
+// (`POST https://{workspace}.{region}.maas.aliyuncs.com/compatible-mode/v1/systemone`).
+bool isBailianDecisionsTarget(const std::string& endpoint, const std::string& model);
+std::string buildBailianDecisionsUrl(const std::string& endpoint);
+std::string buildBailianHoverDecisionPayloadJson(const std::string& model,
+                                                 const HoverDecisionInput& in);
+bool parseBailianLogprobsDecisionResponse(const std::string& body,
+                                          size_t senseCount,
+                                          bool expectOcrToken,
+                                          HoverDecisionResult& out);
+
 // Extracts up to `maxCount` distinct concise sense candidates from an offline dictionary entry
 // so fast classifiers (like gemini-decision-2) can disambiguate polysemous words accurately.
 std::vector<SenseCandidate> extractSenseCandidatesFromDict(const DictEntry& entry,

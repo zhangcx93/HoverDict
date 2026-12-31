@@ -528,7 +528,9 @@ void testStructuralCodebaseInvariants() {
             std::cerr << "[FAIL] Test module encapsulation violated in " << base << ": 'ai/ai_internal.h' outside test_ai_*\n";
             ++gFailures;
         }
-        if (asciiCaseInsensitiveEquals(pathToUtf8(path.extension()), ".cpp")) auditTestCppStructure(path, code);
+        if (asciiCaseInsensitiveEquals(pathToUtf8(path.extension()), ".cpp")) {
+            auditTestCppStructure(path, code);
+        }
         if (base != "test_net_mocks.cpp") {
             for (const char* tok : kForbiddenSocketTokens) {
                 if (code.find(tok) != std::string::npos) {

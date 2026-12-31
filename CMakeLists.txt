@@ -73,21 +73,24 @@ configure_file(
 )
 
 # Embed changelogs/releases.json as raw UTF-8 bytes (avoids MSVC 16KB string-literal ceiling)
-file(READ "${CMAKE_SOURCE_DIR}/changelogs/releases.json" _changelog_hex HEX)
-string(LENGTH "${_changelog_hex}" _changelog_hex_len)
-math(EXPR _changelog_byte_len "${_changelog_hex_len} / 2")
-string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _changelog_c_bytes "${_changelog_hex}")
+set(_changelog_json "${CMAKE_SOURCE_DIR}/changelogs/releases.json")
 set(_embedded_changelog_hdr "${CMAKE_BINARY_DIR}/generated/common/embedded_changelog.h")
-file(WRITE "${_embedded_changelog_hdr}.tmp"
-    "#pragma once\n"
-    "#include <cstddef>\n"
-    "namespace hoverdict {\n"
-    "inline constexpr unsigned char kEmbeddedReleasesJsonBytes[] = { ${_changelog_c_bytes} 0x00 };\n"
-    "inline constexpr size_t kEmbeddedReleasesJsonSize = ${_changelog_byte_len};\n"
-    "} // namespace hoverdict\n"
-)
-configure_file("${_embedded_changelog_hdr}.tmp" "${_embedded_changelog_hdr}" COPYONLY)
-file(REMOVE "${_embedded_changelog_hdr}.tmp")
+if(NOT EXISTS "${_embedded_changelog_hdr}" OR "${_changelog_json}" IS_NEWER_THAN "${_embedded_changelog_hdr}")
+    file(READ "${_changelog_json}" _changelog_hex HEX)
+    string(LENGTH "${_changelog_hex}" _changelog_hex_len)
+    math(EXPR _changelog_byte_len "${_changelog_hex_len} / 2")
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _changelog_c_bytes "${_changelog_hex}")
+    file(WRITE "${_embedded_changelog_hdr}.tmp"
+        "#pragma once\n"
+        "#include <cstddef>\n"
+        "namespace hoverdict {\n"
+        "inline constexpr unsigned char kEmbeddedReleasesJsonBytes[] = { ${_changelog_c_bytes} 0x00 };\n"
+        "inline constexpr size_t kEmbeddedReleasesJsonSize = ${_changelog_byte_len};\n"
+        "} // namespace hoverdict\n"
+    )
+    configure_file("${_embedded_changelog_hdr}.tmp" "${_embedded_changelog_hdr}" COPYONLY)
+    file(REMOVE "${_embedded_changelog_hdr}.tmp")
+endif()
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -105,6 +108,18 @@ endif()
 
 option(HOVERDICT_BUILD_APP "Build the HoverDict GUI application" ON)
 option(HOVERDICT_BUILD_TESTS "Build the HoverDict unit test suite" ON)
+option(HOVERDICT_ENABLE_LTCG "Enable MSVC Whole-Program Optimization (/GL + /LTCG) for release packaging" OFF)
+
+if(WIN32 AND MSVC)
+    if(DEFINED CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION AND NOT CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION STREQUAL "")
+        set(HOVERDICT_WINSDK_VER "${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
+    elseif(DEFINED ENV{WindowsSDKVersion})
+        string(REGEX REPLACE "\\\\$" "" HOVERDICT_WINSDK_VER "$ENV{WindowsSDKVersion}")
+    else()
+        set(HOVERDICT_WINSDK_VER "10.0.22621.0")
+    endif()
+    set(HOVERDICT_CPPWINRT_DIR "C:/Program Files (x86)/Windows Kits/10/Include/${HOVERDICT_WINSDK_VER}/cppwinrt")
+endif()
 
 include(CTest)
 
@@ -172,6 +187,8 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ai/ai_paragraph_client.cpp
     src/audio/audio_codec.cpp
     src/audio/tts_lang.cpp
+    src/audio/tts_voices.cpp
+    src/audio/tts_cloud_cache.cpp
     src/audio/tts_cloud.cpp
     src/audio/tts_local.cpp
     src/caption/vad_chunker.cpp
@@ -183,7 +200,10 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/caption/speech_runtime.cpp
     src/caption/local_speech_window.cpp
     src/caption/local_speech_stream.cpp
+    src/caption/realtime_interim_stabilizer.cpp
     src/caption/realtime_protocol.cpp
+    src/caption/realtime_gemini_openai.cpp
+    src/caption/realtime_bailian.cpp
     src/caption/realtime_caption_session.cpp
     src/caption/realtime_caption_connect.cpp
     src/caption/realtime_caption_loop.cpp
@@ -191,6 +211,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/caption/caption_context_format.cpp
     src/caption/caption_stage2_adapter.cpp
     src/caption/caption_stage2_postparse.cpp
+    src/caption/caption_stage2_coordinator.cpp
     src/caption/caption_translator.cpp
     src/caption/caption_client.cpp
     src/caption/caption_fallback_pipeline.cpp
@@ -233,6 +254,7 @@ if(WIN32)
         src/input/win/touchpad_input_win.cpp
         src/input/win/hotkey_monitor_win.cpp
         src/ocr/win/uia_word_picker.cpp
+        src/ocr/win/winrt_ocr.cpp
     )
 elseif(APPLE)
     set(HOVERDICT_CORE_PLATFORM_SOURCES
@@ -261,6 +283,9 @@ add_library(hoverdict_core STATIC
 )
 target_include_directories(hoverdict_core PUBLIC src "${CMAKE_BINARY_DIR}/generated")
 target_link_libraries(hoverdict_core PUBLIC miniz_core)
+target_precompile_headers(hoverdict_core PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_SOURCE_DIR}/src/common/pch.h>"
+)
 
 if(WIN32)
     target_compile_definitions(hoverdict_core PUBLIC
@@ -279,6 +304,7 @@ if(WIN32)
         ole32
         oleacc
         oleaut32
+        runtimeobject
         setupapi
         shell32
         shlwapi
@@ -286,6 +312,16 @@ if(WIN32)
         windowscodecs
         winhttp
     )
+    if(MSVC)
+        if(EXISTS "${HOVERDICT_CPPWINRT_DIR}")
+            target_include_directories(hoverdict_core PRIVATE "${HOVERDICT_CPPWINRT_DIR}")
+        endif()
+        set_source_files_properties(src/ocr/win/winrt_ocr.cpp PROPERTIES
+            SKIP_PRECOMPILE_HEADERS ON
+            COMPILE_OPTIONS "/bigobj"
+            COMPILE_DEFINITIONS "_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS"
+        )
+    endif()
 elseif(APPLE)
     set_source_files_properties(
         src/platform/macos/platform_mac.mm
@@ -334,7 +370,6 @@ if(HOVERDICT_BUILD_APP)
             src/capture/win/screen_context_win.cpp
             src/capture/win/screen_capture_win.cpp
             src/capture/win/wgc_capture_win.cpp
-            src/ocr/win/winrt_ocr.cpp
             src/audio/win/tts_engine_win.cpp
             src/ui/win/design_system.cpp
             src/ui/win/d2d_surface.cpp
@@ -359,6 +394,7 @@ if(HOVERDICT_BUILD_APP)
             src/ui/win/onboarding_window.cpp
             src/ui/win/onboarding_steps.cpp
             src/ui/win/tray_icon.cpp
+            src/ui/win/settings/dropdown_overlay.cpp
             src/ui/win/settings/settings_widgets.cpp
             src/ui/win/settings/native_modal_dialog.cpp
             src/ui/win/settings/dict_catalog_dialog.cpp
@@ -372,6 +408,7 @@ if(HOVERDICT_BUILD_APP)
             src/ui/win/settings/settings_tab_ai.cpp
             src/ui/win/settings/settings_tab_general.cpp
             src/ui/win/settings/settings_tab_about.cpp
+            src/ui/win/settings/settings_voice_picker.cpp
             resources/win/app.rc
         )
 
@@ -394,31 +431,28 @@ if(HOVERDICT_BUILD_APP)
             wtsapi32
         )
 
+        target_precompile_headers(HoverDict PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_SOURCE_DIR}/src/common/pch.h>"
+        )
+
         if(MSVC)
-            if(DEFINED CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION AND NOT CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION STREQUAL "")
-                set(WINSDK_VER "${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
-            elseif(DEFINED ENV{WindowsSDKVersion})
-                string(REGEX REPLACE "\\\\$" "" WINSDK_VER "$ENV{WindowsSDKVersion}")
-            else()
-                set(WINSDK_VER "10.0.22621.0")
-            endif()
-            set(CPPWINRT_DIR "C:/Program Files (x86)/Windows Kits/10/Include/${WINSDK_VER}/cppwinrt")
-            if(EXISTS "${CPPWINRT_DIR}")
-                target_include_directories(HoverDict PRIVATE "${CPPWINRT_DIR}")
+            if(EXISTS "${HOVERDICT_CPPWINRT_DIR}")
+                target_include_directories(HoverDict PRIVATE "${HOVERDICT_CPPWINRT_DIR}")
             endif()
 
             set_source_files_properties(
                 src/capture/win/wgc_capture_win.cpp
-                src/ocr/win/winrt_ocr.cpp
                 src/audio/win/tts_engine_win.cpp
                 PROPERTIES
+                    SKIP_PRECOMPILE_HEADERS ON
                     COMPILE_OPTIONS "/bigobj"
                     COMPILE_DEFINITIONS "_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS"
             )
 
             target_link_options(HoverDict PRIVATE
                 /MANIFEST:NO
-                $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+                $<$<CONFIG:Release>:/OPT:REF /OPT:ICF>
+                $<$<AND:$<CONFIG:Release>,$<BOOL:${HOVERDICT_ENABLE_LTCG}>>:/LTCG>
             )
         endif()
     elseif(APPLE)
@@ -499,7 +533,8 @@ if(MSVC)
     foreach(tgt ${HOVERDICT_OPT_TARGETS})
         target_compile_options(${tgt} PRIVATE
             /W3 /EHsc /utf-8 /permissive-
-            $<$<CONFIG:Release>:/O2 /Os /GL /Gw /Gy>
+            $<$<CONFIG:Release>:/O2 /Os /Gw /Gy>
+            $<$<AND:$<CONFIG:Release>,$<BOOL:${HOVERDICT_ENABLE_LTCG}>>:/GL>
         )
     endforeach()
 elseif(APPLE)
@@ -545,35 +580,22 @@ if(HOVERDICT_BUILD_TESTS AND BUILD_TESTING)
         tests/test_caption_ui.cpp
         tests/test_caption_realtime_ws.cpp
         tests/test_caption_translation_pool.cpp
-        $<$<BOOL:${WIN32}>:src/ocr/win/winrt_ocr.cpp>
     )
     target_link_libraries(hoverdict_tests PRIVATE hoverdict_core)
+    target_precompile_headers(hoverdict_tests PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_SOURCE_DIR}/src/common/pch.h>"
+    )
     if(WIN32)
-        target_link_libraries(hoverdict_tests PRIVATE ws2_32 runtimeobject)
-        if(MSVC)
-            if(DEFINED CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION AND NOT CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION STREQUAL "")
-                set(_TEST_WINSDK_VER "${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}")
-            elseif(DEFINED ENV{WindowsSDKVersion})
-                string(REGEX REPLACE "\\\\$" "" _TEST_WINSDK_VER "$ENV{WindowsSDKVersion}")
-            else()
-                set(_TEST_WINSDK_VER "10.0.22621.0")
-            endif()
-            set(_TEST_CPPWINRT_DIR "C:/Program Files (x86)/Windows Kits/10/Include/${_TEST_WINSDK_VER}/cppwinrt")
-            if(EXISTS "${_TEST_CPPWINRT_DIR}")
-                target_include_directories(hoverdict_tests PRIVATE "${_TEST_CPPWINRT_DIR}")
-            endif()
-            set_source_files_properties(src/ocr/win/winrt_ocr.cpp PROPERTIES
-                COMPILE_OPTIONS "/bigobj"
-                COMPILE_DEFINITIONS "_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS"
-            )
-        endif()
+        target_link_libraries(hoverdict_tests PRIVATE ws2_32)
     endif()
     target_compile_definitions(hoverdict_tests PRIVATE
         HOVERDICT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     )
     if(MSVC)
         target_compile_options(hoverdict_tests PRIVATE /W3 /EHsc /utf-8 /permissive-)
-        target_link_options(hoverdict_tests PRIVATE $<$<CONFIG:Release>:/LTCG>)
+        target_link_options(hoverdict_tests PRIVATE
+            $<$<AND:$<CONFIG:Release>,$<BOOL:${HOVERDICT_ENABLE_LTCG}>>:/LTCG>
+        )
     elseif(APPLE)
         target_compile_options(hoverdict_tests PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
     endif()

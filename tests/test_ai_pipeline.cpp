@@ -65,18 +65,39 @@ OcrHit makeCjkHit(const std::string& w, const std::string& sent, bool direct = f
 } // namespace
 
 void testSmartCloudRoutingAndDecisions() {
-    // 1. Gemini Decisions API target & URL builder
+    // 1. Gemini Decisions & Bailian /systemone URLs + 4-token logprobs sense classifier parser
     EXPECT_TRUE(isGeminiDecisionsTarget("https://generativelanguage.googleapis.com/v1beta", "gemini-decision-2"));
     EXPECT_FALSE(isGeminiDecisionsTarget("https://generativelanguage.googleapis.com/v1beta", "gemini-3.5-flash-lite"));
     EXPECT_FALSE(isGeminiDecisionsTarget("https://api.openai.com/v1/chat/completions", "gemini-decision-2"));
     EXPECT_EQ(buildGeminiDecisionsUrl("https://generativelanguage.googleapis.com/v1beta/models/foo:generateContent"),
               std::string("https://generativelanguage.googleapis.com/v1beta/decisions"));
 
-    // 2. Sense extraction, target-lang isolation, pure inflection stub detection & POS display formatting
+    EXPECT_TRUE(isBailianDecisionsTarget("https://ws-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions", "decision-model"));
+    EXPECT_FALSE(isBailianDecisionsTarget("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", "decision-model"));
+    EXPECT_EQ(buildBailianDecisionsUrl("https://ws-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions"),
+              std::string("https://ws-demo.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone"));
+
+    HoverDecisionResult blLp;
+    EXPECT_TRUE(parseBailianLogprobsDecisionResponse(
+        R"({"choices":[{"message":{"content":"1 Y N Y"},"logprobs":{"content":[
+            {"token":"1","logprob":-0.04},
+            {"token":" ","logprob":-0.001},
+            {"token":"Y","logprob":-0.02},
+            {"token":" ","logprob":-0.001},
+            {"token":"N","logprob":-0.01},
+            {"token":" ","logprob":-0.001},
+            {"token":"Y","logprob":-0.03}
+        ]}}],"usage":{"prompt_tokens":142,"completion_tokens":4}})",
+        3, /*expectOcrToken=*/true, blLp));
+    EXPECT_TRUE(blLp.ok && blLp.chosenSenseIndex == 1 && blLp.senseConfidence > 0.95);
+    EXPECT_TRUE(blLp.hasInSentence && blLp.inSentence && blLp.inSentenceProb > 0.97);
+    EXPECT_TRUE(blLp.hasAlreadyTargetLang && !blLp.alreadyTargetLang && blLp.alreadyTargetProb < 0.05);
+    EXPECT_TRUE(blLp.hasOcrMatchesPixels && blLp.ocrMatchesPixels && blLp.inputTokens == 142);
+
+    // 2. Sense extraction, target-language isolation, & Decisions API wire payload/response parser
     const DictEntry playDict = makePolysemousDictEntry("Play");
     const auto playSenses = extractSenseCandidatesFromDict(playDict, "Simplified Chinese", 10);
-    EXPECT_TRUE(playSenses.size() >= 4);
-    EXPECT_EQ(playSenses[0].id, std::string("s0"));
+    EXPECT_TRUE(playSenses.size() >= 4 && playSenses[0].id == "s0");
     EXPECT_EQ(formatChosenSenseMeaning(SenseCandidate{ "s0", "a.", "破碎的" }), std::string("adj. 破碎的"));
 
     DictEntry scrDict;
@@ -86,20 +107,8 @@ void testSmartCloudRoutingAndDecisions() {
     scrDict.senses.push_back({ "n.", "屏幕截图", "plural of screenshot" });
     scrDict.enSenses.push_back({ "n.", "", "plural of screenshot" });
     const auto zhSenses = extractSenseCandidatesFromDict(scrDict, "Simplified Chinese", 8);
-    EXPECT_EQ(zhSenses.size(), static_cast<size_t>(1));
-    EXPECT_EQ(zhSenses[0].gloss, std::string("屏幕截图"));
+    EXPECT_TRUE(zhSenses.size() == 1u && zhSenses[0].gloss == "屏幕截图");
 
-    DictEntry zhStub; zhStub.found = true; zhStub.headword = "screenshots";
-    zhStub.senses.push_back({ "n.", "screenshot的复数", "" });
-    DictEntry enStub; enStub.found = true; enStub.headword = "screenshots";
-    enStub.senses.push_back({ "n.", "", "plural of screenshot" });
-    DictEntry richEntry; richEntry.found = true; richEntry.headword = "screenshots";
-    richEntry.senses.push_back({ "n.", "屏幕截图(screenshot的名词复数)", "" });
-    EXPECT_TRUE(isPureInflectionStubEntry(zhStub));
-    EXPECT_TRUE(isPureInflectionStubEntry(enStub));
-    EXPECT_FALSE(isPureInflectionStubEntry(richEntry));
-
-    // 3. Decisions API payload builder & response parser
     HoverDecisionInput din;
     din.word = "Play";
     din.targetLanguage = "Simplified Chinese";
@@ -110,397 +119,170 @@ void testSmartCloudRoutingAndDecisions() {
     EXPECT_TRUE(JsonValue::parse(buildGeminiHoverDecisionPayloadJson("gemini-decision-2", din), pj));
     EXPECT_EQ(pj.get("model").asString(), std::string("gemini-decision-2"));
     EXPECT_TRUE(pj.get("input").isArray() && pj.get("input").asArray().size() == 2);
-    EXPECT_TRUE(pj.get("questions").get("sense").isObject());
-    EXPECT_TRUE(pj.get("questions").get("in_sentence").isObject());
-    EXPECT_TRUE(pj.get("questions").get("ocr_matches_pixels").isObject());
+    EXPECT_TRUE(pj.get("questions").get("sense").isObject() &&
+                pj.get("questions").get("in_sentence").isObject() &&
+                pj.get("questions").get("ocr_matches_pixels").isObject());
 
-    HoverDecisionResult dr;
+    HoverDecisionResult dr, badDr;
     EXPECT_TRUE(parseGeminiHoverDecisionResponse(
         R"({"answers":{"sense":{"type":"choice","choice":"s1","confidence":0.96},"in_sentence":{"type":"noul","noul":0.03,"confidence":0.97},"ocr_matches_pixels":{"type":"noul","noul":0.99,"confidence":0.99}},"usage":{"total_input_tokens":1350,"total_output_tokens":0}})",
         playSenses.size(), dr));
-    EXPECT_TRUE(dr.ok && dr.chosenSenseIndex == 1 && dr.senseConfidence > 0.95);
-    EXPECT_TRUE(dr.hasInSentence && !dr.inSentence);
-    EXPECT_TRUE(dr.hasOcrMatchesPixels && dr.ocrMatchesPixels);
-    EXPECT_EQ(dr.inputTokens, 1350);
-    HoverDecisionResult badDr;
+    EXPECT_TRUE(dr.ok && dr.chosenSenseIndex == 1 && dr.senseConfidence > 0.95 && dr.hasInSentence && !dr.inSentence);
     EXPECT_FALSE(parseGeminiHoverDecisionResponse("not-json", playSenses.size(), badDr));
 
-    // 4. Unified shouldAttachVisionForCloudLookup <-> shouldUseSmartCloudHoverPipeline / shouldGateOutDecisionTrack table
-    const AppConfig cfg = makeSmartGeminiConfig();
-    AppConfig noFastCfg = cfg; noFastCfg.ai.cloudFastPipeline = false;
-    DictEntry missDict; missDict.found = false;
-    DictEntry missingPhon = scrDict; missingPhon.phonetic.clear();
-
-    const ScreenContext winCtx{ "window", "HoverDict - CMakeLists.txt", "Antigravity IDE.exe", {} };
-    const ScreenContext gameCtx{ "fullscreen", "Elden Ring", "eldenring.exe", {} };
-    const ScreenContext deskCtx{ "desktop", "Windows Desktop", "explorer.exe", {} };
-
-    OcrHit cleanHit;
-    cleanHit.found = true;
-    cleanHit.word = "screenshots";
-    cleanHit.rawToken = "screenshots";
-    cleanHit.hasSentenceContext = true;
-    cleanHit.sentence = "Inspect the Settings screenshots carefully.";
-
-    OcrHit uiBtn = cleanHit; uiBtn.hasSentenceContext = false; uiBtn.word = "Play"; uiBtn.sentence = "Play";
-    OcrHit cjkProv = cleanHit; cjkProv.isProvisionalCjkChar = true;
-    OcrHit ocrMiss; ocrMiss.found = false;
-    OcrHit brokenSent = cleanHit; brokenSent.sentence = "Slightly relaxed lower line-height clustering ratio ( o.";
-    OcrHit digitSlice1 = cleanHit; digitSlice1.word = "ene"; digitSlice1.rawToken = "3eneHcbKMii";
-    digitSlice1.sentence = "Volodymyr Zelenskyy / BonoAhMVIP 3eneHcbKMii";
-    OcrHit digitSlice2 = cleanHit; digitSlice2.word = "bar"; digitSlice2.rawToken = "3barFooBaz";
-    digitSlice2.sentence = "Some clean English words here 3barFooBaz.";
-
-    OcrHit uninstGrounded = cleanHit;
-    uninstGrounded.hasUninstalledRequestedScript = true;
-    uninstGrounded.lineWords = { { "The", {} }, { "scroll", {} }, { "bar", {} }, { "jumps", {} }, { "unexpectedly.", {} } };
-    OcrHit uninstUngrounded = cleanHit;
-    uninstUngrounded.hasUninstalledRequestedScript = true;
-
-    struct RouteRow {
-        const OcrHit* hit;
-        const DictEntry* dict;
-        const ScreenContext* ctx;
-        bool hasVisImg;
-        bool wantAttachVis;
-        bool wantSmartPipe;
-    };
-    const RouteRow kRoutes[] = {
-        { &cleanHit,         &scrDict,     &winCtx,  false, false, true  },
-        { &cleanHit,         &scrDict,     &winCtx,  true,  false, false },
-        { &cleanHit,         &missDict,    &winCtx,  false, true,  false },
-        { &cleanHit,         &missingPhon, &winCtx,  false, false, false },
-        { &cleanHit,         &zhStub,      &winCtx,  false, false, false },
-        { &cleanHit,         &enStub,      &winCtx,  false, false, false },
-        { &uiBtn,            &scrDict,     &winCtx,  false, true,  false },
-        { &cjkProv,          &scrDict,     &winCtx,  false, true,  false },
-        { &ocrMiss,          &missDict,    &winCtx,  false, true,  false },
-        { &cleanHit,         &scrDict,     &gameCtx, false, true,  true  },
-        { &cleanHit,         &scrDict,     &deskCtx, false, true,  true  },
-        { &brokenSent,       &scrDict,     &winCtx,  false, true,  false },
-        { &digitSlice1,      &scrDict,     &winCtx,  false, true,  false },
-        { &digitSlice2,      &scrDict,     &winCtx,  false, true,  false },
-        { &uninstGrounded,   &scrDict,     &winCtx,  false, false, true  },
-        { &uninstUngrounded, &scrDict,     &winCtx,  false, true,  false }
-    };
-    for (const auto& r : kRoutes) {
-        EXPECT_EQ(shouldAttachVisionForCloudLookup(*r.hit, r.dict->found, *r.ctx), r.wantAttachVis);
-        EXPECT_EQ(shouldUseSmartCloudHoverPipeline(cfg, *r.hit, r.dict, r.hasVisImg), r.wantSmartPipe);
-        if (r.wantAttachVis) {
-            EXPECT_FALSE(shouldUseSmartCloudHoverPipeline(cfg, *r.hit, r.dict, true));
-        }
-    }
-    EXPECT_FALSE(shouldUseSmartCloudHoverPipeline(noFastCfg, cleanHit, &scrDict, false));
-
-    // Kana-less zh-OCR Japanese vs DirectText / valid Simplified / Traditional / Japanese-with-Kana
-    const std::string jpByZhExact = "ShOW translation @尚題a + b + c = 10 時abc 最大求乙机数学初級者匕中級者分乇";
-    const std::string jpNoRad = "乙机数学初級者中級者分";
-    const std::string jpShinjitai = "日本経済成長議論";
-    EXPECT_TRUE(shouldAttachVisionForCloudLookup(makeCjkHit("初級", jpByZhExact), true, winCtx));
-    EXPECT_TRUE(shouldAttachVisionForCloudLookup(makeCjkHit("初級", jpNoRad), true, winCtx));
-    EXPECT_TRUE(shouldAttachVisionForCloudLookup(makeCjkHit("日本", jpShinjitai), true, winCtx));
-    EXPECT_FALSE(shouldAttachVisionForCloudLookup(makeCjkHit("初級", jpNoRad, true), true, winCtx));
-    EXPECT_FALSE(shouldAttachVisionForCloudLookup(makeCjkHit("神经网络", "深度学习中的神经网络建模大幅提升了翻译质量。"), true, winCtx));
-    EXPECT_FALSE(shouldAttachVisionForCloudLookup(makeCjkHit("神經網路", "深度學習中的神經網路建模大幅提升了翻譯品質。"), true, winCtx));
-    EXPECT_FALSE(shouldAttachVisionForCloudLookup(makeCjkHit("初級", "これが数学の初級者と中級者を分けそう"), true, winCtx));
-
-    // Decision Track A smart-gating table
-    OcrHit ambigUi = cleanHit; ambigUi.sentence = "Resilient Mode   Settings   Profiles";
-    OcrHit shortFrag = cleanHit; shortFrag.sentence = "resilient despite the setback";
-    OcrHit menuDot = cleanHit; menuDot.sentence = "File Edit View History Bookmarks.";
-    OcrHit pipeSep = cleanHit; pipeSep.sentence = "She remained resilient | Settings | General.";
-    EXPECT_TRUE(shouldGateOutDecisionTrack(cleanHit, "Simplified Chinese", false));
-    EXPECT_TRUE(shouldGateOutDecisionTrack(cleanHit, "Spanish", false));
-    EXPECT_FALSE(shouldGateOutDecisionTrack(cleanHit, "Simplified Chinese", true));
-    EXPECT_FALSE(shouldGateOutDecisionTrack(ambigUi, "Simplified Chinese", false));
-    EXPECT_FALSE(shouldGateOutDecisionTrack(shortFrag, "Simplified Chinese", false));
-    EXPECT_FALSE(shouldGateOutDecisionTrack(menuDot, "Simplified Chinese", false));
-    EXPECT_FALSE(shouldGateOutDecisionTrack(pipeSep, "Simplified Chinese", false));
-
-    // 5. Structural deferAlignments=true schema invariant (HoverExplainFast omits alignments; HoverExplain includes it)
+    // 3. Structural deferAlignments=true schema invariant (HoverExplainFast omits alignments; HoverExplain includes it)
     ChatCallRequest sReq;
     sReq.endpoint = "https://generativelanguage.googleapis.com/v1beta";
     sReq.model = "gemini-2.5-flash";
     sReq.userText = "usr";
     sReq.schema = AiJsonSchemaKind::HoverExplainFast;
-    const JsonValue pFast = buildGeminiNativePayload(sReq);
-    const auto& fastProps = pFast.get("generationConfig").get("responseSchema").get("properties");
-    EXPECT_FALSE(fastProps.has("alignments"));
+    EXPECT_FALSE(buildGeminiNativePayload(sReq).get("generationConfig").get("responseSchema").get("properties").has("alignments"));
     sReq.schema = AiJsonSchemaKind::HoverExplain;
-    const JsonValue pFull = buildGeminiNativePayload(sReq);
-    const auto& fullProps = pFull.get("generationConfig").get("responseSchema").get("properties");
-    EXPECT_TRUE(fullProps.has("alignments"));
+    EXPECT_TRUE(buildGeminiNativePayload(sReq).get("generationConfig").get("responseSchema").get("properties").has("alignments"));
 }
 
 void testSmartCloudConcurrentPipelineInvariants() {
-    const AppConfig cfg = makeSmartGeminiConfig();
+    resetEndpointCapCacheForTests();
+    resetAdaptiveHedgeStateForTests();
+    httpResetConnectionPool();
+
     DictEntry dict = makePolysemousDictEntry("resilient");
     dict.senses = {
         { "adj.", "有弹性的；能复原的", "elastic" },
         { "adj.", "坚韧的；能承受挫折的", "tough, enduring" }
     };
 
-    OcrHit sentHit;
-    sentHit.found = true; sentHit.word = "resilient"; sentHit.hasSentenceContext = true;
-    sentHit.sentence = "She remained resilient despite the setback.";
-    OcrHit ambigUiHit = sentHit; ambigUiHit.sentence = "Resilient Mode   Settings   Profiles";
-    OcrHit shortFragHit = sentHit; shortFragHit.sentence = "resilient despite the setback";
+    OcrHit proseHit;
+    proseHit.found = true;
+    proseHit.word = "resilient";
+    proseHit.rawToken = "resilient";
+    proseHit.hasSentenceContext = true;
+    proseHit.sentence = "Translated from Russian Show original She remained resilient despite the setback.";
+    proseHit.paragraphContext =
+        "Alenky @AlenkyNew \xC2\xB7 17h\nTranslated from Russian Show original\n"
+        "She remained resilient despite the setback.\nNext unrelated comment below.";
 
-    // 4a) Unambiguous prose smart-gates Track A (0 Decision calls), passes paragraphContext, streams cleaned partials
-    {
-        OcrHit noisyFeedHit = sentHit;
-        noisyFeedHit.sentence = "Translated from Russian Show original She remained resilient despite the setback.";
-        noisyFeedHit.paragraphContext =
-            "Alenky @AlenkyNew \xC2\xB7 17h\nTranslated from Russian Show original\n"
-            "She remained resilient despite the setback.\nNext unrelated comment below.";
+    OcrHit ambigUiHit = proseHit;
+    ambigUiHit.paragraphContext.clear();
+    ambigUiHit.sentence = "Resilient Mode   Settings   Profiles";
 
-        std::atomic<int> decCalls{ 0 }, fallbackCalls{ 0 };
-        std::string capturedMarkedBlock;
-        std::vector<AiExplainResult> partials;
-        RequestGate p1ConsumedGate, p2ConsumedGate;
-        SmartPipelineOps ops;
-        ops.runDecision = [&](auto&&...) { ++decCalls; return HoverDecisionResult{}; };
-        ops.runLeanTranslateStream = [&](const auto&, const auto&, const auto&, const auto&, const auto&,
-            const std::string& markedSrc, const auto*, int, const auto*, const LeanStreamProgressFn& onProg) {
-            capturedMarkedBlock = markedSrc;
-            if (onProg) {
-                LeanStreamProgress p1; p1.contextMeaning = "坚韧的（抗挫）"; onProg(p1);
-                p1ConsumedGate.enter();
-                LeanStreamProgress p2 = p1; p2.hasInSentence = true; p2.inSentence = true;
-                p2.cleanedSentence = parseHighlightMarkers("She remained [[resilient]] despite the setback.");
-                p2.partialTranslation = parseHighlightMarkers("尽管遭遇挫折，她依然[[坚韧]]");
-                onProg(p2);
-                p2ConsumedGate.enter();
+    OcrHit lowConfHit = makeCjkHit("初级", "日本大学初级学生的课程");
+    DictEntry zhDict;
+    zhDict.found = true; zhDict.headword = "初级"; zhDict.phonetic = "chu1 ji2";
+    zhDict.source = "CC-CEDICT"; zhDict.senses = { { "", "junior; primary", "" } };
+
+    std::atomic<int> decisionHits{ 0 }, translateHits{ 0 }, fullVlmHits{ 0 };
+    std::atomic<bool> sawVisionFallbackImg{ false }, fail401{ false }, holdForCancel{ false };
+    std::atomic<int> decMode{ 0 }; // 0 = UI standalone (in_sentence:false), 1 = low confidence (0.35)
+
+    TestHttpMockServer srv;
+    const bool started = srv.start([&](const RecordedHttpRequest& req) -> MockHttpReply {
+        if (req.path != "/v1/chat/completions") return MockHttpReply::text(404, "not found");
+        if (fail401.load(std::memory_order_acquire)) {
+            return MockHttpReply::json(401, R"json({"error":{"message":"Invalid API key"}})json");
+        }
+        if (holdForCancel.load(std::memory_order_acquire)) {
+            return MockHttpReply::holdUntilCancel();
+        }
+        const JsonValue body = req.json();
+        const std::string model = body.get("model").asString();
+        if (model == "classifier-fast") {
+            ++decisionHits;
+            if (decMode.load(std::memory_order_acquire) == 1) {
+                return MockHttpReply::json(200,
+                    R"json({"choices":[{"message":{"content":"{\"sense_idx\":0,\"sense_conf\":0.35,\"in_sentence\":true,\"already_target_lang\":false}"}}]})json");
             }
-            LeanTranslateResult r;
-            r.ok = true; r.hasInSentence = true; r.inSentence = true; r.contextMeaning = "坚韧的（抗挫）";
-            r.sentenceMarked = "She remained [[resilient]] despite the setback.";
-            r.translationMarked = "尽管遭遇挫折，她依然保持[[坚韧]]。";
-            r.highlightInTranslation = "坚韧";
-            return r;
-        };
-        ops.runFullExplain = [&](auto&&...) { ++fallbackCalls; return AiExplainResult{}; };
-
-        const auto out = runSmartCloudHoverPipeline(cfg, noisyFeedHit, {}, nullptr, &dict, nullptr,
-            [&](AiExplainResult p) {
-                partials.push_back(std::move(p));
-                if (partials.size() == 1u) p1ConsumedGate.release();
-                else if (partials.size() >= 2u) p2ConsumedGate.release();
-            }, &ops);
-        EXPECT_TRUE(out.usedFastPipeline && !out.usedFallbackFullPass && out.gatedOutDecision && out.needsPhase2Align);
-        EXPECT_TRUE(out.result.ok && !out.result.isPartial && decCalls.load() == 0 && fallbackCalls.load() == 0);
-        EXPECT_TRUE(capturedMarkedBlock.find('\n') != std::string::npos);
-        EXPECT_TRUE(capturedMarkedBlock.find("[[resilient]]") != std::string::npos);
-        EXPECT_TRUE(partials.size() == 2u && partials[0].sentence.text.empty());
-        EXPECT_EQ(out.result.sentence.text, std::string("She remained resilient despite the setback."));
-        EXPECT_FALSE(out.result.translation.highlights.empty());
-    }
-
-    // 4a-1b) Track B in_sentence=false suppresses UI chrome even when Track A is gated
-    {
-        SmartPipelineOps ops;
-        ops.runLeanTranslate = [](auto&&...) {
-            LeanTranslateResult r; r.ok = true; r.hasInSentence = true; r.inSentence = false;
-            r.contextMeaning = "查看原文（UI 按钮）"; return r;
-        };
-        const auto out = runSmartCloudHoverPipeline(cfg, sentHit, {}, nullptr, &dict, nullptr, nullptr, &ops);
-        EXPECT_TRUE(out.usedFastPipeline && !out.needsPhase2Align && out.result.ok);
-        EXPECT_TRUE(out.result.sentence.text.empty() && out.result.translation.text.empty());
-    }
-
-    // 4a-2) Ambiguous fragment runs Track A concurrently (latch-synchronized) without emitting redundant dict partial
-    {
-        RequestGate trackBGate;
-        std::atomic<int> decCalls{ 0 };
-        std::vector<AiExplainResult> partials;
-        SmartPipelineOps ops;
-        ops.runDecision = [&](auto&&...) {
-            ++decCalls;
-            HoverDecisionResult r; r.ok = true; r.chosenSenseIndex = 1; r.senseConfidence = 0.94;
-            r.hasInSentence = true; r.inSentence = true; r.inSentenceProb = 0.96;
-            trackBGate.release();
-            return r;
-        };
-        ops.runLeanTranslate = [&](auto&&...) {
-            trackBGate.enter();
-            LeanTranslateResult r; r.ok = true; r.contextMeaning = "坚韧的"; r.translationMarked = "面对挫折依然[[坚韧]]";
-            return r;
-        };
-        const auto out = runSmartCloudHoverPipeline(cfg, shortFragHit, {}, nullptr, &dict, nullptr,
-            [&](AiExplainResult p) { partials.push_back(std::move(p)); }, &ops);
-        EXPECT_TRUE(out.usedFastPipeline && !out.gatedOutDecision && out.result.ok);
-        EXPECT_TRUE(decCalls.load() == 1 && partials.empty());
-    }
-
-    // 4b) Standalone UI early exit: Track A in_sentence=false cancels in-flight Track B immediately
-    {
-        RequestGate trackBEntered;
-        std::atomic<bool> trackBSawCancel{ false };
-        SmartPipelineOps ops;
-        ops.runDecision = [&](auto&&...) {
-            trackBEntered.waitEntered(1, 3000);
-            HoverDecisionResult r; r.ok = true; r.chosenSenseIndex = 0; r.senseConfidence = 0.95;
-            r.hasInSentence = true; r.inSentence = false; r.inSentenceProb = 0.02;
-            return r;
-        };
-        ops.runLeanTranslate = [&](const auto&, const auto&, const auto&, const auto&, const auto&, const auto&,
-            const auto*, int, const std::atomic<bool>* c) {
-            trackBEntered.release();
-            trackBEntered.enter();
-            const uint64_t dl = platform::monotonicMs() + 2000ULL;
-            while (platform::monotonicMs() < dl) {
-                if (c && c->load(std::memory_order_acquire)) { trackBSawCancel.store(true); break; }
-                std::this_thread::yield();
+            return MockHttpReply::json(200,
+                R"json({"choices":[{"message":{"content":"{\"sense_idx\":1,\"sense_conf\":0.96,\"in_sentence\":false,\"already_target_lang\":false}"}}]})json");
+        }
+        if (model == "gemini-helium") {
+            ++translateHits;
+            if (req.body.find("Resilient Mode") != std::string::npos) {
+                return MockHttpReply::holdUntilCancel();
             }
-            return LeanTranslateResult{};
-        };
-        const auto out = runSmartCloudHoverPipeline(cfg, ambigUiHit, {}, nullptr, &dict, nullptr, nullptr, &ops);
-        EXPECT_TRUE(out.usedFastPipeline && !out.usedFallbackFullPass && !out.needsPhase2Align);
-        EXPECT_TRUE(out.result.ok && out.result.translation.text.empty() && trackBSawCancel.load());
-    }
+            return MockHttpReply::sse({
+                R"json({"choices":[{"delta":{"content":"{\"m\":\"\u575a\u97e7\u7684\uff08\u6297\u632b\uff09\","}}]})json",
+                R"json({"choices":[{"delta":{"content":"\"s\":\"She remained [[resilient]] despite the setback.\","}}]})json",
+                R"json({"choices":[{"delta":{"content":"\"t\":\"\u5c3d\u7ba1\u906d\u9047\u632b\u6298\uff0c\u5979\u4f9d\u7136\u4fdd\u6301[[\u575a\u97e7]]\u3002\"}"}}]})json"
+            });
+        }
+        ++fullVlmHits;
+        if (req.body.find("image_url") != std::string::npos) sawVisionFallbackImg.store(true);
+        return MockHttpReply::json(200,
+            R"json({"choices":[{"message":{"content":"{\"word\":\"\u521d\u7d1a\",\"phonetic\":\"\u3057\u3087\u304d\u3085\u3046\",\"dict_def\":\"n. \u521d\u5b66\u8005\",\"context_meaning\":\"\u521d\u7ea7\u5b66\u751f\",\"in_sentence\":true,\"sentence\":\"\u65e5\u672c\u5927\u5b66[[\u521d\u7d1a]]\u5b66\u751f\u306e\u8ab2\u7a0b\",\"translation\":\"\u65e5\u672c\u5927\u5b66[[\u521d\u7ea7]]\u5b66\u751f\u7684\u8bfe\u7a0b\",\"highlight_in_translation\":\"\u521d\u7ea7\"}"}}]})json");
+    });
+    EXPECT_TRUE(started);
 
-    // 4c & 4c-2) Track A 500 -> Track B delivers; low sense confidence -> lazy Vision JPEG fallback
-    {
-        SmartPipelineOps opsA500;
-        opsA500.runDecision = [](auto&&...) { HoverDecisionResult r; r.ok = false; r.error = "HTTP 500"; return r; };
-        opsA500.runLeanTranslate = [](auto&&...) {
-            LeanTranslateResult r; r.ok = true; r.translationMarked = "她依然[[坚韧]]。"; return r;
-        };
-        const auto outA500 = runSmartCloudHoverPipeline(cfg, shortFragHit, {}, nullptr, &dict, nullptr, nullptr, &opsA500);
-        EXPECT_TRUE(outA500.usedFastPipeline && !outA500.usedFallbackFullPass && outA500.result.ok);
-        EXPECT_EQ(outA500.result.contextMeaning, std::string("坚韧"));
+    AppConfig cfg = makeSmartGeminiConfig();
+    cfg.ai.cloudEndpoint = srv.baseUrl() + "/v1/chat/completions";
+    cfg.ai.cloudModel = "vlm-fallback";
+    cfg.ai.cloudTranslateModel = "gemini-helium";
+    cfg.ai.cloudDecisionModel = "classifier-fast";
 
-        OcrHit sameLangSuspect = makeCjkHit("初级", "日本大学初级学生的课程");
-        DictEntry zhDict; zhDict.found = true; zhDict.headword = "初级"; zhDict.phonetic = "chu1 ji2";
-        zhDict.source = "CC-CEDICT"; zhDict.senses = { { "", "junior; primary", "" } };
-        std::atomic<int> visionEncCalls{ 0 };
-        size_t fbJpegSize = 0;
-        SmartPipelineOps lowConfOps;
-        lowConfOps.runDecision = [](auto&&...) {
-            HoverDecisionResult r; r.ok = true; r.chosenSenseIndex = 0; r.senseConfidence = 0.42;
-            r.hasInSentence = true; r.inSentenceProb = 0.51; return r;
-        };
-        lowConfOps.encodeFallbackVisionJpeg = [&]() -> std::vector<uint8_t> {
-            ++visionEncCalls; return { 0xFF, 0xD8, 0xFF, 0xE0 };
-        };
-        lowConfOps.runFullExplain = [&](const auto&, const auto&, const std::vector<uint8_t>& jpg,
-            const auto*, const auto*, const auto*) {
-            fbJpegSize = jpg.size();
-            AiExplainResult r; r.ok = true; r.word = "初級";
-            r.sentence.text = "これが数学の初級者"; r.translation.text = "这是数学的初学者";
-            return r;
-        };
-        const auto outEsc = runSmartCloudHoverPipeline(cfg, sameLangSuspect, {}, nullptr, &zhDict, nullptr, nullptr, &lowConfOps);
-        EXPECT_TRUE(outEsc.usedFallbackFullPass && !outEsc.usedFastPipeline && outEsc.result.ok);
-        EXPECT_TRUE(visionEncCalls.load() == 1 && fbJpegSize == 4u);
-    }
+    // 1. Unambiguous prose streams over real HTTP SSE without calling classifier-fast (0 decision HTTP calls)
+    std::vector<AiExplainResult> partials;
+    const auto outProse = runSmartCloudHoverPipeline(
+        cfg, proseHit, {}, nullptr, &dict, nullptr,
+        [&](AiExplainResult p) { partials.push_back(std::move(p)); });
+    EXPECT_TRUE(outProse.usedFastPipeline && outProse.gatedOutDecision && outProse.result.ok && !outProse.result.isPartial);
+    EXPECT_EQ(decisionHits.load(), 0);
+    EXPECT_EQ(translateHits.load(), 1);
+    EXPECT_EQ(fullVlmHits.load(), 0);
+    EXPECT_FALSE(partials.empty());
+    EXPECT_EQ(outProse.result.sentence.text, std::string("She remained resilient despite the setback."));
+    EXPECT_FALSE(outProse.result.translation.highlights.empty());
 
-    // 4d, 4d-2 & 4e) Vision direct bypass, deferred-alignment needsPhase2Align=true, and Track A sense backup on 429
-    {
-        SmartPipelineOps visOps;
-        visOps.runFullExplain = [](const auto&, const OcrHit& h, const auto&, const auto*, const auto*, const auto*) {
-            AiExplainResult r;
-            parseAiExplainJson(
-                R"({"word":"現在地","phonetic":"げんざいち","dict_def":"n. 当前位置","context_meaning":"当前位置","in_sentence":true,"sentence":"「[[現在地]]」の英訳が「You are here」と見かける「現在地」表示。","translation":"把“[[当前位置]]”译成“You are here”的标识。","highlight_in_translation":"当前位置"})",
-                h, r);
-            return r;
-        };
-        OcrHit jaHit = makeCjkHit("現在", "「現在地」の英訳");
-        DictEntry cedict; cedict.found = true; cedict.headword = "現在"; cedict.phonetic = "xi\xC3\xA0n z\xC3\xA0i";
-        cedict.source = "CC-CEDICT"; cedict.senses.push_back({ "", "", "now; at present" });
-        const auto outJa = runSmartCloudHoverPipeline(cfg, jaHit, { 0xFF, 0xD8 }, nullptr, &cedict, nullptr, nullptr, &visOps);
-        EXPECT_TRUE(outJa.usedFallbackFullPass && outJa.result.ok && !outJa.result.hasLlmAlignments && outJa.needsPhase2Align);
+    // 2. Ambiguous UI row runs classifier-fast + translator concurrently; in_sentence=false cancels in-flight translator & suppresses translation
+    decisionHits.store(0); translateHits.store(0);
+    decMode.store(0, std::memory_order_release);
+    const auto outUi = runSmartCloudHoverPipeline(cfg, ambigUiHit, {}, nullptr, &dict, nullptr, nullptr);
+    EXPECT_TRUE(outUi.usedFastPipeline && !outUi.gatedOutDecision && outUi.result.ok);
+    EXPECT_EQ(decisionHits.load(), 1);
+    EXPECT_TRUE(outUi.result.translation.text.empty() && !outUi.result.contextMeaning.empty());
 
-        RequestGate gate429;
-        SmartPipelineOps backupOps;
-        backupOps.runDecision = [&](auto&&...) {
-            HoverDecisionResult r; r.ok = true; r.chosenSenseIndex = 1; r.senseConfidence = 0.91;
-            r.hasInSentence = true; r.inSentence = true; r.inSentenceProb = 0.96;
-            gate429.release();
-            return r;
-        };
-        backupOps.runLeanTranslate = [&](auto&&...) {
-            gate429.enter();
-            LeanTranslateResult r; r.ok = false; r.error = "HTTP 429"; return r;
-        };
-        backupOps.runFullExplain = [](auto&&...) { AiExplainResult r; r.ok = false; r.errorMessage = "HTTP 429"; return r; };
-        const auto outBk = runSmartCloudHoverPipeline(cfg, shortFragHit, {}, nullptr, &dict, nullptr, nullptr, &backupOps);
-        EXPECT_TRUE(outBk.result.ok && !outBk.result.isPartial && !outBk.result.contextMeaning.empty());
-    }
+    // 3. Low classifier confidence escalates lazily to full VLM pass with encoded fallback Vision JPEG over HTTP
+    decMode.store(1, std::memory_order_release);
+    SmartPipelineOps lazyVisOps;
+    lazyVisOps.runDecision = runHoverDecision;
+    lazyVisOps.runLeanTranslate = [](const std::string& ep, const std::string& md, const std::string& key,
+                                     const std::string& tgt, const std::string& w, const std::string& sent,
+                                     const ScreenContext* sctx, int timeoutMs, const std::atomic<bool>* cancel) {
+        return runLeanHoverSentenceTranslate(ep, md, key, tgt, w, sent, sctx, timeoutMs, cancel, nullptr);
+    };
+    lazyVisOps.runFullExplain = [](const AppConfig& c, const OcrHit& h, const std::vector<uint8_t>& jpg,
+                                   const std::atomic<bool>* cancel, const ScreenContext* sctx, const DictEntry* d) {
+        return AiClient::explainAndTranslate(c, h, jpg, cancel, sctx, d, true);
+    };
+    lazyVisOps.encodeFallbackVisionJpeg = []() -> std::vector<uint8_t> { return { 0xFF, 0xD8, 0xFF, 0xD9 }; };
+    const auto outEsc = runSmartCloudHoverPipeline(cfg, lowConfHit, {}, nullptr, &zhDict, nullptr, nullptr, &lazyVisOps);
+    EXPECT_TRUE(outEsc.usedFallbackFullPass && outEsc.result.ok && sawVisionFallbackImg.load());
+    EXPECT_EQ(fullVlmHits.load(), 1);
 
-    // 4f, 4g & richOps) Cooperative cancellation, fatal-401 fallback skip + remaining budget, and noisy long-prose prob
-    {
-        std::atomic<bool> parentCancel{ false };
-        std::mutex cvMu;
-        std::condition_variable cv;
-        int entered = 0;
-        SmartPipelineOps cancelOps;
-        auto waitCancel = [&](const std::atomic<bool>* c) {
-            { std::lock_guard<std::mutex> lk(cvMu); ++entered; cv.notify_all(); }
-            std::unique_lock<std::mutex> lk(cvMu);
-            cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return c && c->load(); });
-        };
-        cancelOps.runDecision = [&](const auto&, const auto&, const auto&, const auto&, int, const std::atomic<bool>* c) {
-            waitCancel(c); HoverDecisionResult r; r.error = "Cancelled"; return r;
-        };
-        cancelOps.runLeanTranslate = [&](const auto&, const auto&, const auto&, const auto&, const auto&, const auto&,
-            const auto*, int, const std::atomic<bool>* c) {
-            waitCancel(c); LeanTranslateResult r; r.error = "Cancelled"; return r;
-        };
-        std::thread killer([&]() {
-            {
-                std::unique_lock<std::mutex> lk(cvMu);
-                cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return entered >= 2; });
-            }
-            parentCancel.store(true, std::memory_order_release);
-            cv.notify_all();
-        });
-        const auto canOut = runSmartCloudHoverPipeline(cfg, shortFragHit, {}, nullptr, &dict, &parentCancel, nullptr, &cancelOps);
-        killer.join();
-        EXPECT_TRUE(!canOut.result.ok && canOut.result.errorMessage == "Cancelled");
+    // 4. Fatal HTTP 401 fails fast with zero fallback retries, and mid-flight cancel aborts HTTP sockets cleanly
+    srv.clearHistory();
+    fullVlmHits.store(0); translateHits.store(0);
+    fail401.store(true, std::memory_order_release);
+    const auto out401 = runSmartCloudHoverPipeline(cfg, proseHit, {}, nullptr, &dict, nullptr, nullptr);
+    EXPECT_TRUE(!out401.result.ok && fullVlmHits.load() == 0);
+    EXPECT_EQ(srv.requestCount(), static_cast<size_t>(1));
+    fail401.store(false, std::memory_order_release);
 
-        std::atomic<int> fbCalls{ 0 };
-        SmartPipelineOps fatalOps;
-        fatalOps.runLeanTranslate = [](auto&&...) { LeanTranslateResult r; r.ok = false; r.error = "HTTP 401: Invalid API key"; return r; };
-        fatalOps.runFullExplain = [&](auto&&...) { ++fbCalls; return AiExplainResult{}; };
-        const auto fatalOut = runSmartCloudHoverPipeline(cfg, sentHit, {}, nullptr, &dict, nullptr, nullptr, &fatalOps);
-        EXPECT_TRUE(!fatalOut.result.ok && fbCalls.load() == 0);
+    srv.clearHistory();
+    holdForCancel.store(true, std::memory_order_release);
+    std::atomic<bool> cancelFlag{ false };
+    std::thread cancelThread([&]() {
+        if (srv.waitForRequests(1, 2500)) {
+            cancelFlag.store(true, std::memory_order_release);
+        }
+    });
+    const auto outCan = runSmartCloudHoverPipeline(cfg, proseHit, {}, nullptr, &dict, &cancelFlag, nullptr);
+    cancelThread.join();
+    EXPECT_FALSE(outCan.result.ok);
 
-        int capturedFbTimeout = 0;
-        AppConfig timedCfg = cfg;
-        timedCfg.ai.timeoutMs = 8000;
-        SmartPipelineOps remOps;
-        remOps.runLeanTranslate = [](auto&&...) {
-            const uint64_t t0 = platform::monotonicMs();
-            while (platform::monotonicMs() - t0 < 5ULL) std::this_thread::yield();
-            LeanTranslateResult r; r.ok = false; r.error = "Empty translation from lean translator"; return r;
-        };
-        remOps.runFullExplain = [&](const AppConfig& fbC, const auto&, const auto&, const auto*, const auto*, const auto*) {
-            ++fbCalls; capturedFbTimeout = fbC.ai.timeoutMs;
-            AiExplainResult r; r.ok = true; r.word = "resilient"; r.contextMeaning = "tough"; return r;
-        };
-        const auto remOut = runSmartCloudHoverPipeline(timedCfg, sentHit, {}, nullptr, &dict, nullptr, nullptr, &remOps);
-        EXPECT_TRUE(remOut.result.ok && remOut.usedFallbackFullPass && fbCalls.load() == 1);
-        EXPECT_TRUE(capturedFbTimeout > 0 && capturedFbTimeout < timedCfg.ai.timeoutMs);
-
-        DictEntry shatDict; shatDict.found = true; shatDict.headword = "shattered"; shatDict.phonetic = "\xCB\x88\xCA\x83\xC3\xA6t\xC9\x99" "d";
-        shatDict.senses.push_back({ "a.", "破碎的", "broken into pieces" });
-        OcrHit shatHit = sentHit; shatHit.word = "shattered";
-        shatHit.sentence = "Readers in academic PDFs constantly pull mojibake, broken ligatures, shattered characters, or mangled math tokens out of LaTeX papers";
-        SmartPipelineOps richOps;
-        richOps.runDecision = [](auto&&...) {
-            HoverDecisionResult r; r.ok = true; r.chosenSenseIndex = 0; r.senseConfidence = 0.95;
-            r.hasInSentence = true; r.inSentence = true; r.inSentenceProb = 0.34; return r;
-        };
-        richOps.runLeanTranslate = [](auto&&...) {
-            LeanTranslateResult r; r.ok = true; r.contextMeaning = "破碎的（指断裂的字符）";
-            r.translationMarked = "传统工具总是抓取到[[破碎的]]字符。";
-            r.highlightInTranslation = "破碎的"; return r;
-        };
-        const auto richOut = runSmartCloudHoverPipeline(cfg, shatHit, {}, nullptr, &shatDict, nullptr, nullptr, &richOps);
-        EXPECT_TRUE(richOut.usedFastPipeline && richOut.result.ok);
-        EXPECT_EQ(richOut.result.contextMeaning, std::string("破碎的（指断裂的字符）"));
-    }
+    srv.stop();
+    resetEndpointCapCacheForTests();
+    resetAdaptiveHedgeStateForTests();
+    httpResetConnectionPool();
 }
 
 void testAiClientSingleSplitAndMtContracts() {
@@ -694,6 +476,52 @@ void testAiClientSingleSplitAndMtContracts() {
         returnEmptyVision.store(true);
         const AiExplainResult rEmpty = AiClient::explainAndTranslate(cfg, OcrHit{}, {});
         EXPECT_TRUE(rEmpty.ok && rEmpty.word.empty() && rEmpty.errorMessage.empty());
+    }
+
+    // 3. Bailian logprobs decision + Arrearage fatal 400 fast-fail (zero capability-downgrade retries)
+    {
+        resetEndpointCapCacheForTests();
+        httpResetConnectionPool();
+        std::atomic<bool> failArrearage{ false };
+        std::atomic<bool> sawLogprobs{ false };
+        srv.clearHistory();
+        srv.setHandler([&](const RecordedHttpRequest& req) -> MockHttpReply {
+            if (failArrearage.load()) {
+                return MockHttpReply::json(400,
+                    R"json({"error":{"code":"Arrearage","type":"Arrearage","message":"Access denied, please make sure your account is in good standing (#overdue-payment)"}})json");
+            }
+            const JsonValue b = req.json();
+            if (b.get("logprobs").asBool(false) && !b.get("enable_thinking").asBool(true)) {
+                sawLogprobs.store(true);
+                return MockHttpReply::json(200,
+                    R"({"choices":[{"message":{"content":"1 Y N"},"logprobs":{"content":[{"token":"1","logprob":-0.05},{"token":"Y","logprob":-0.02},{"token":"N","logprob":-0.01}]}}],"usage":{"prompt_tokens":95}})");
+            }
+            return MockHttpReply::text(400, "unexpected");
+        });
+
+        HoverDecisionInput din;
+        din.word = "Play";
+        din.sentence = "They will play the finals tonight.";
+        din.hasSentenceContext = true;
+        din.targetLanguage = "Simplified Chinese";
+        din.senses = { { "s0", "n.", "戏剧" }, { "s1", "v.", "参加比赛" } };
+        const std::string blUrl = srv.baseUrl() + "/compatible-mode/v1/chat/completions";
+        const HoverDecisionResult dOk = runHoverDecision(blUrl, "qwen4-35b-a3b", "sk-ws-test", din, 5000);
+        EXPECT_TRUE(dOk.ok && sawLogprobs.load() && dOk.chosenSenseIndex == 1 && dOk.inSentence);
+
+        srv.clearHistory();
+        failArrearage.store(true);
+        AppConfig blCfg;
+        blCfg.ai.enabled = true;
+        blCfg.ai.provider = "cloud_api";
+        blCfg.ai.cloudEndpoint = blUrl;
+        blCfg.ai.cloudModel = "qwen4-35b-a3b";
+        blCfg.ai.cloudApiKey = "sk-ws-overdue";
+        blCfg.ai.cloudFastPipeline = false;
+        OcrHit h; h.found = true; h.word = "glyph"; h.sentence = "Add glyph."; h.hasSentenceContext = true;
+        const AiExplainResult rArr = AiClient::explainAndTranslate(blCfg, h, {});
+        EXPECT_TRUE(!rArr.ok && rArr.errorMessage.find("good standing") != std::string::npos);
+        EXPECT_EQ(srv.requestCountForPath("/compatible-mode/v1/chat/completions"), static_cast<size_t>(1));
     }
 
     srv.stop();

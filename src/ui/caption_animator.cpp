@@ -383,7 +383,7 @@ bool CaptionTextAnimator::advanceLine(LineState& st, float dtSec, bool isTransla
         st.budget = 0.0;
         return true;
     }
-    if (dtSec <= 0.0f) return false;
+    if (dtSec <= 0.0f && st.budget < 1.0) return false;
 
     const size_t remClusters = countGraphemeClustersInRange(st.target, st.shown.size(), st.target.size());
     if (remClusters == 0) {
@@ -652,7 +652,7 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
     };
 
     auto updateTarget = [&](uint64_t segId, LineState& line, const std::string& nextText, bool animateTrack,
-                            bool& changedFlag, const std::vector<EvictedTrack>& evictedList) {
+                            bool isTrans, bool& changedFlag, const std::vector<EvictedTrack>& evictedList) {
         if (!animateTrack) {
             if (line.shown != nextText || line.target != nextText) {
                 snapLineState(line, nextText);
@@ -668,11 +668,16 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
             line.budget = 0.0;
             immediateVisualChanged = true;
         } else {
+            const size_t prevShownBytes = line.shown.size();
             carryMergedShown(segId, line, nextText, evictedList);
-            if (wasCaughtUp && nextText.size() > line.shown.size() &&
+            if (wasCaughtUp && line.shown.size() == prevShownBytes &&
+                nextText.size() > line.shown.size() &&
                 nextText.compare(0, line.shown.size(), line.shown) == 0) {
-                // Prime 1 unit so waking from idle reveals the first newly arrived unit on the next VBlank.
+                // Reveal the first newly arrived unit on Frame 0 so waking from idle has zero extra VBlank lag.
                 line.budget = std::max(line.budget, 1.0);
+                if (advanceLine(line, 0.0f, isTrans)) {
+                    immediateVisualChanged = true;
+                }
             }
         }
     };
@@ -718,7 +723,7 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                     ? (!sa.trans.shown.empty() ? sa.trans.shown
                                                : (prevLatestOrigSegId == seg.id ? sa.orig.shown : std::string{}))
                     : std::string{};
-            updateTarget(seg.id, sa.orig, seg.original, animOrig, anyOrigChanged, evictedOrigShown);
+            updateTarget(seg.id, sa.orig, seg.original, animOrig, false, anyOrigChanged, evictedOrigShown);
             sa.orig.targetDone = !seg.streaming;
             if (!heldMidTurnTrans.empty()) {
                 if (sa.trans.shown != heldMidTurnTrans || sa.trans.target != heldMidTurnTrans) {
@@ -726,7 +731,7 @@ bool CaptionTextAnimator::syncFromSegments(const std::vector<CaptionSegment>& se
                     immediateVisualChanged = true;
                 }
             } else {
-                updateTarget(seg.id, sa.trans, seg.translation, animTrans, anyTransChanged, evictedTransShown);
+                updateTarget(seg.id, sa.trans, seg.translation, animTrans, true, anyTransChanged, evictedTransShown);
             }
             sa.trans.targetDone = !seg.streaming;
             if (snapImmediate) {

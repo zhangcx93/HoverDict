@@ -19,6 +19,9 @@ struct TtsCloudConfig {
     std::string apiKey;         // Resolved API key
     std::string voice;          // Resolved voice name (e.g. "Kore", "coral", "af_heart", "alloy")
     std::string accent = "us";  // "us" or "uk"
+    double speed = 1.0;         // Speaking speed multiplier (0.5..2.0)
+    double pitch = 1.0;         // Voice pitch multiplier (0.5..2.0; Bailian SpeechSynthesizer)
+    std::string style;          // Delivery style key ("", "clear", "warm", "calm", "cheerful"; Gemini & OpenAI)
 
     bool isUsable() const {
         return enabled && !endpoint.empty() && !model.empty() && (allowEmptyApiKey || !apiKey.empty());
@@ -67,11 +70,18 @@ std::string buildGeminiInteractionsTtsPayloadJson(const TtsCloudConfig& cfg,
                                                   const std::string& text,
                                                   bool stream,
                                                   const std::string& langHint = {});
+std::string buildBailianTtsUrl(const std::string& endpoint, const std::string& model = {});
+std::string buildBailianTtsPayloadJson(const TtsCloudConfig& cfg,
+                                       const std::string& text,
+                                       const std::string& langHint = {});
 std::string buildOpenAiTtsUrl(const std::string& endpoint);
 bool extractGeminiTtsAudioFromSseLine(const std::string& rawLine,
                                       std::vector<uint8_t>& outAudioBytes,
                                       uint32_t& ioSampleRate,
                                       bool& outIsWavContainer);
+bool extractBailianTtsAudioFromSseLine(const std::string& rawLine,
+                                       std::vector<uint8_t>& outAudioBytes,
+                                       uint32_t& ioSampleRate);
 
 // Streams Cloud Neural TTS audio as 16-bit mono PCM chunks (with automatic disk LRU WAV caching
 // and Gemini Interactions -> streamGenerateContent fallback). Thread-safe and cooperatively cancellable.

@@ -5,6 +5,11 @@
 - Before building, copying to `release/HoverDict.exe`, or running QA tests, always kill any running `HoverDict.exe` process instead of leaving `release/HoverDict.exe` outdated due to a file lock.
 - Keep shared `src/` code OS-neutral (route Win32/macOS calls through `src/platform/`). Never edit shared header signatures without checking all `src/**/*.mm` callers.
 - Prefer deleting dead code and reusing existing primitives over introducing parallel helpers.
+- **First-Principles Verification (`pstack`: Test Behavior, Prove It Works, Subtract Before You Add)**:
+  - **Ask whether the test can catch the real failure**: Before writing any test, ask: *"If the wiring in the real app is broken—or if internals are refactored while user-facing behavior stays intact—does this test do the right thing?"* Never extract trivial struct-copy/getter/plumbing helpers into `hoverdict_core` just to unit-test them in isolation (a test asserting `sync(a, b)` copies `a.x = b.x` passes even when `SettingsWindow` forgets to call `sync`), and never mock the boundary where the bug actually lives.
+  - **Verify at the boundary where the behavior lives**:
+    - **UI, window lifecycle, Settings/Onboarding state, overlays, OCR, and app wiring**: Prove end-to-end in the real desktop binary via `.\build.ps1 -RunQaSmoke` or `.\build.ps1 -QaFilter "<section>"` (`.agents/skills/verify-hoverdict/SKILL.md`) and inspect rendered PNGs in `build/qa_out/`. When live QA exercises the real behavior, do **not** add a redundant unit test.
+    - **Pure cross-platform algorithms, parsers, wire protocols, and state machines** (where combinatorial framing, malformed input, or timing/rollover edge cases cannot be practically driven through UI): Test observable input -> output contracts at the module's public boundary using real data / loopback I/O, never hardcoded catalog counts or internal call order. Update or replace superseded assertions instead of appending per-bug regression blocks.
 - **Empirical Streaming Debugging**: Never guess causes of streaming/ASR/AI bugs from high-level app logs or patch over them with content-based filters or downstream reconciler band-aids. Capture raw wire frames (`RealtimeCaptionCallbacks::onWireTrace`) on the exact failing media, isolate variables with controlled parallel A/B runs (one factor per arm), fix the upstream protocol/state-machine cause, and verify over the real failure horizon (`> 4–5` minutes of real audio including music interludes, plus 60-FPS UI & low-volume BGM QA) — never rely solely on 15-second TTS/mock clips.
 - **Gemini Live (`gemini-transcribe-live-1`) Protocol Invariants (Do Not Regress)**:
   - `usageMetadata.totalTokenCount` is **per-turn**, not cumulative; always sum (`+=`) per socket.
@@ -16,9 +21,13 @@
 
 ## Build, Test & Live QA
 
-- **Windows build + unit tests** (PowerShell 5.1; use `;`, not `&&`):
+- **Windows fast live Win32 GUI smoke QA (~4s on isolated hidden desktop — primary check for UI/app/config fixes)**:
+  `Get-Process HoverDict -ErrorAction SilentlyContinue | Stop-Process -Force; .\build.ps1 -RunQaSmoke`
+  (Target specific live QA sections with `-QaFilter "hover,settings,caption"`; read `.agents/skills/verify-hoverdict/SKILL.md` before verifying bug fixes.)
+- **Windows fast build + core protocol/parser unit tests** (Ninja + PCH; PowerShell 5.1; use `;`, not `&&`):
   `Get-Process HoverDict -ErrorAction SilentlyContinue | Stop-Process -Force; .\build.ps1 -RunTests`
-- **Windows full verification + 51-check live UI/OCR/leak QA**:
+  (Target specific suites in `< 0.2s` with `-TestFilter "SuiteA|SuiteB"`.)
+- **Windows full verification + 53-check live UI/VLM/OCR/Caption/leak QA**:
   `Get-Process HoverDict -ErrorAction SilentlyContinue | Stop-Process -Force; .\build.ps1 -RunTests -RunQa`
 - **macOS build + unit tests**: `./build.sh --test` (or `./build.sh --core-only --test`)
 
@@ -39,9 +48,9 @@
 
 | Invariant | Enforced By |
 | --- | --- |
-| No blocking Win32 calls or hardware D3D/D2D devices in `src/ui/win/` | `testNonBlockingUiSourceInvariants()` in `tests/test_ui_core.cpp` |
-| No Windows/MSVC headers or APIs in shared `src/` layer | `testCrossPlatformSourceInvariants()` in `tests/test_ui_core.cpp` |
-| Non-macOS `.cpp` files stay `<= 1,050` lines (keep modules split cleanly) | `testStructuralCodebaseInvariants()` in `tests/test_ui_core.cpp` |
-| Zero unused `StrId` keys in `src/common/i18n_en.inc` | `testStructuralCodebaseInvariants()` in `tests/test_ui_core.cpp` |
-| Locale tables sorted strictly by `StrId` enum order | `testI18nAndDefaults()` in `tests/test_common.cpp` |
+| No blocking Win32 calls or hardware D3D/D2D devices in `src/ui/win/` | `testNonBlockingUiSourceInvariants()` in `tests/test_codebase_invariants.cpp` |
+| No Windows/MSVC headers or APIs in shared `src/` layer | `testCrossPlatformSourceInvariants()` in `tests/test_codebase_invariants.cpp` |
+| Non-macOS `.cpp` files stay `<= 1,050` lines (keep modules split cleanly) | `testStructuralCodebaseInvariants()` in `tests/test_codebase_invariants.cpp` |
+| Zero unused `StrId` keys in `src/common/i18n_en.inc` | `testStructuralCodebaseInvariants()` in `tests/test_codebase_invariants.cpp` |
+| Locale tables sorted strictly by `StrId` enum order | `testI18nFullCatalogInvariants()` in `tests/test_common.cpp` |
 | Settings top-level ownership, `WM_PRINT`, UI latency `< 120ms`, GDI/USER/handle/mem budgets | `release/HoverDict.exe --qa-test` (`src/qa/win/qa_ui_runner.cpp`) |
