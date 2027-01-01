@@ -130,11 +130,14 @@ struct MacWordHighlightPresenter::Impl {
     uint64_t activeReqId = 0;
     std::function<void()> onHidden;
 
-    NaturalStrokeSpec spec{};
+    struct SegmentPaths {
+        CGPathRef body = nullptr;
+        CGPathRef outer = nullptr;
+        CGPathRef underline = nullptr;
+    };
+    MultiStrokeLayout layout{};
     WordBackdropStyle backdrop{};
-    CGPathRef bodyPath = nullptr;
-    CGPathRef outerPath = nullptr;
-    CGPathRef underlinePath = nullptr;
+    std::vector<SegmentPaths> segPaths;
 
     enum class Phase { Hidden, FadingIn, Steady, FadingOut };
     Phase phase = Phase::Hidden;
@@ -151,9 +154,12 @@ struct MacWordHighlightPresenter::Impl {
     }
 
     void releasePaths() {
-        if (bodyPath) { CGPathRelease(bodyPath); bodyPath = nullptr; }
-        if (outerPath) { CGPathRelease(outerPath); outerPath = nullptr; }
-        if (underlinePath) { CGPathRelease(underlinePath); underlinePath = nullptr; }
+        for (auto& sp : segPaths) {
+            if (sp.body) CGPathRelease(sp.body);
+            if (sp.outer) CGPathRelease(sp.outer);
+            if (sp.underline) CGPathRelease(sp.underline);
+        }
+        segPaths.clear();
     }
 
     void ensureWindow() {
@@ -243,82 +249,97 @@ struct MacWordHighlightPresenter::Impl {
     }
 
     void draw(CGContextRef ctx) {
-        if (!visible || !spec.valid || !bodyPath) return;
+        if (!visible || !layout.valid || layout.segments.size() != segPaths.size()) return;
         const HighlightInkPalette ink = resolveInkPalette(backdrop);
-        const CGFloat inkL = spec.inkLeftDip;
-        const CGFloat inkR = std::max<CGFloat>(inkL + 8.0, spec.inkRightDip);
-
-        CGContextSaveGState(ctx);
-        // Left-to-right marker sweep reveal
-        if (phase == Phase::FadingIn && sweepProgress < 0.995f) {
-            CGFloat span = inkR - inkL;
-            CGFloat clipRight = inkL + (span + 10.0) * sweepProgress;
-            CGContextClipToRect(ctx, CGRectMake(0.0, 0.0, clipRight, spec.surfaceHeightDip));
-        }
-
-        // 1) Soft outer ink-bleed halo
-        if (outerPath) {
-            CGContextSetRGBFillColor(ctx, ink.bleed.r, ink.bleed.g, ink.bleed.b, ink.bleed.a);
-            CGContextAddPath(ctx, outerPath);
-            CGContextFillPath(ctx);
-        }
-
-        // 2) Chisel-tip highlighter body with horizontal & vertical ink density gradients
         static CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        if (!cs) { CGContextRestoreGState(ctx); return; }
-        {
+        if (!cs) return;
+
+        float totalSpan = 0.0f;
+        for (const auto& seg : layout.segments) totalSpan += std::max(8.0f, seg.inkRightDip - seg.inkLeftDip);
+        totalSpan = std::max(8.0f, totalSpan);
+
+        float accumSpan = 0.0f;
+        for (size_t i = 0; i < layout.segments.size(); ++i) {
+            const auto& seg = layout.segments[i];
+            const auto& sp = segPaths[i];
+            if (!sp.body) continue;
+            const CGFloat inkL = seg.inkLeftDip;
+            const CGFloat inkR = std::max<CGFloat>(inkL + 8.0, seg.inkRightDip);
+            const float segSpan = static_cast<float>(inkR - inkL);
+
+            float segSweep = 1.0f;
+            if (phase == Phase::FadingIn && sweepProgress < 0.995f) {
+                const float startFrac = accumSpan / totalSpan;
+                const float endFrac = (accumSpan + segSpan) / totalSpan;
+                segSweep = std::clamp((sweepProgress - startFrac) / std::max(1e-4f, endFrac - startFrac), 0.0f, 1.0f);
+            }
+            accumSpan += segSpan;
+            if (phase == Phase::FadingIn && segSweep <= 0.001f) continue;
+
             CGContextSaveGState(ctx);
-            CGContextAddPath(ctx, bodyPath);
-            CGContextClip(ctx);
+            if (phase == Phase::FadingIn && segSweep < 0.995f) {
+                CGFloat clipRight = inkL + (inkR - inkL + 10.0) * segSweep;
+                CGContextClipToRect(ctx, CGRectMake(0.0, 0.0, clipRight, layout.surfaceHeightDip));
+            }
 
-            CGFloat hComps[16] = {
-                ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 1.24f),
-                ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 0.92f),
-                ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 0.96f),
-                ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 1.18f)
-            };
-            CGFloat hLocs[4] = { 0.0, 0.18, 0.82, 1.0 };
-            CGGradientRef hGrad = CGGradientCreateWithColorComponents(cs, hComps, hLocs, 4);
-            CGContextDrawLinearGradient(ctx, hGrad, CGPointMake(inkL, 0.0), CGPointMake(inkR, 0.0),
-                                        kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
-            CGGradientRelease(hGrad);
+            if (sp.outer) {
+                CGContextSetRGBFillColor(ctx, ink.bleed.r, ink.bleed.g, ink.bleed.b, ink.bleed.a);
+                CGContextAddPath(ctx, sp.outer);
+                CGContextFillPath(ctx);
+            }
 
-            CGFloat vComps[12] = {
-                ink.fill.r, ink.fill.g, ink.fill.b, 0.0,
-                ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 0.24f),
-                ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 0.36f)
-            };
-            CGFloat vLocs[3] = { 0.0, 0.62, 1.0 };
-            CGGradientRef vGrad = CGGradientCreateWithColorComponents(cs, vComps, vLocs, 3);
-            CGContextDrawLinearGradient(ctx, vGrad,
-                                        CGPointMake(0.0, spec.topStart.y),
-                                        CGPointMake(0.0, spec.botStart.y),
-                                        kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
-            CGGradientRelease(vGrad);
+            {
+                CGContextSaveGState(ctx);
+                CGContextAddPath(ctx, sp.body);
+                CGContextClip(ctx);
+
+                CGFloat hComps[16] = {
+                    ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 1.24f),
+                    ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 0.92f),
+                    ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 0.96f),
+                    ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 1.18f)
+                };
+                CGFloat hLocs[4] = { 0.0, 0.18, 0.82, 1.0 };
+                CGGradientRef hGrad = CGGradientCreateWithColorComponents(cs, hComps, hLocs, 4);
+                CGContextDrawLinearGradient(ctx, hGrad, CGPointMake(inkL, 0.0), CGPointMake(inkR, 0.0),
+                                            kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+                CGGradientRelease(hGrad);
+
+                CGFloat vComps[12] = {
+                    ink.fill.r, ink.fill.g, ink.fill.b, 0.0,
+                    ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 0.24f),
+                    ink.fill.r, ink.fill.g, ink.fill.b, std::min(1.0f, ink.fill.a * 0.36f)
+                };
+                CGFloat vLocs[3] = { 0.0, 0.62, 1.0 };
+                CGGradientRef vGrad = CGGradientCreateWithColorComponents(cs, vComps, vLocs, 3);
+                CGContextDrawLinearGradient(ctx, vGrad,
+                                            CGPointMake(0.0, seg.topStart.y),
+                                            CGPointMake(0.0, seg.botStart.y),
+                                            kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+                CGGradientRelease(vGrad);
+                CGContextRestoreGState(ctx);
+            }
+
+            if (sp.underline) {
+                CGContextSaveGState(ctx);
+                CGContextAddPath(ctx, sp.underline);
+                CGContextClip(ctx);
+                CGFloat uComps[12] = {
+                    ink.underline.r, ink.underline.g, ink.underline.b, std::min(1.0f, ink.underline.a * 0.82f),
+                    ink.underline.r, ink.underline.g, ink.underline.b, std::min(1.0f, ink.underline.a * 1.00f),
+                    ink.underline.r, ink.underline.g, ink.underline.b, std::min(1.0f, ink.underline.a * 0.72f)
+                };
+                CGFloat uLocs[3] = { 0.0, 0.45, 1.0 };
+                CGGradientRef uGrad = CGGradientCreateWithColorComponents(cs, uComps, uLocs, 3);
+                CGContextDrawLinearGradient(ctx, uGrad,
+                                            CGPointMake(seg.underlineStart.x, 0.0),
+                                            CGPointMake(seg.underlineEnd.x, 0.0),
+                                            kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+                CGGradientRelease(uGrad);
+                CGContextRestoreGState(ctx);
+            }
             CGContextRestoreGState(ctx);
         }
-
-        // 3) Tapered hand-drawn baseline underline ribbon
-        if (underlinePath) {
-            CGContextSaveGState(ctx);
-            CGContextAddPath(ctx, underlinePath);
-            CGContextClip(ctx);
-            CGFloat uComps[12] = {
-                ink.underline.r, ink.underline.g, ink.underline.b, std::min(1.0f, ink.underline.a * 0.82f),
-                ink.underline.r, ink.underline.g, ink.underline.b, std::min(1.0f, ink.underline.a * 1.00f),
-                ink.underline.r, ink.underline.g, ink.underline.b, std::min(1.0f, ink.underline.a * 0.72f)
-            };
-            CGFloat uLocs[3] = { 0.0, 0.45, 1.0 };
-            CGGradientRef uGrad = CGGradientCreateWithColorComponents(cs, uComps, uLocs, 3);
-            CGContextDrawLinearGradient(ctx, uGrad,
-                                        CGPointMake(spec.underlineStart.x, 0.0),
-                                        CGPointMake(spec.underlineEnd.x, 0.0),
-                                        kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
-            CGGradientRelease(uGrad);
-            CGContextRestoreGState(ctx);
-        }
-
-        CGContextRestoreGState(ctx);
     }
 };
 
@@ -354,10 +375,17 @@ void MacWordHighlightPresenter::showWord(uint64_t requestId,
                                          const WordContentSignature& /*signature*/,
                                          const WordHighlightAnchor& /*anchor*/,
                                          float fadeInMs,
-                                         bool armed) {
+                                         bool armed,
+                                         const std::vector<RectI>& extraWordRects) {
     @autoreleasepool {
-        NaturalStrokeSpec spec = buildNaturalStrokeSpec(wordRect, monitorRect, dpi);
-        if (!spec.valid) {
+        std::vector<RectI> allRects;
+        allRects.reserve(1 + extraWordRects.size());
+        if (!wordRect.empty()) allRects.push_back(wordRect);
+        for (const auto& er : extraWordRects) {
+            if (!er.empty()) allRects.push_back(er);
+        }
+        MultiStrokeLayout layout = buildMultiStrokeLayout(allRects, monitorRect, dpi);
+        if (!layout.valid) {
             hideImmediate();
             return;
         }
@@ -366,11 +394,16 @@ void MacWordHighlightPresenter::showWord(uint64_t requestId,
                                         impl_->phase != Impl::Phase::FadingOut);
         impl_->ensureWindow();
         impl_->releasePaths();
-        impl_->spec = spec;
+        impl_->layout = layout;
         impl_->backdrop = backdrop;
-        impl_->bodyPath = createOrganicBodyPath(spec, 0.0f);
-        impl_->outerPath = createOrganicBodyPath(spec, 0.65f);
-        impl_->underlinePath = createTaperedUnderlinePath(spec);
+        impl_->segPaths.reserve(layout.segments.size());
+        for (const auto& seg : layout.segments) {
+            Impl::SegmentPaths sp;
+            sp.body = createOrganicBodyPath(seg, 0.0f);
+            sp.outer = createOrganicBodyPath(seg, 0.65f);
+            sp.underline = createTaperedUnderlinePath(seg);
+            impl_->segPaths.push_back(sp);
+        }
 
         impl_->activeReqId = requestId;
         impl_->armed = sameRequestUpdate ? (impl_->armed || armed) : armed;
@@ -383,9 +416,9 @@ void MacWordHighlightPresenter::showWord(uint64_t requestId,
             impl_->animStartSec = CACurrentMediaTime();
         }
 
-        RectI surfRect{ spec.surfaceLeftPx, spec.surfaceTopPx,
-                        spec.surfaceLeftPx + spec.surfaceWidthPx,
-                        spec.surfaceTopPx + spec.surfaceHeightPx };
+        RectI surfRect{ layout.surfaceLeftPx, layout.surfaceTopPx,
+                        layout.surfaceLeftPx + layout.surfaceWidthPx,
+                        layout.surfaceTopPx + layout.surfaceHeightPx };
         NSRect frame = macui::quartzRectToAppKit(surfRect);
         impl_->window.level = NSPopUpMenuWindowLevel;
         [impl_->window setFrame:frame display:YES];

@@ -179,6 +179,7 @@ set(HOVERDICT_CORE_SHARED_SOURCES
     src/ocr/ocr_game_preprocess.cpp
     src/ocr/ocr_sentence_boundary.cpp
     src/ocr/ocr_paragraph.cpp
+    src/ocr/ocr_box_align.cpp
     src/ocr/sentence_extractor.cpp
     src/ocr/selectable_text_picker.cpp
     src/ocr/cjk_glyph_matcher.cpp

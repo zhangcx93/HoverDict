@@ -132,7 +132,9 @@ struct OcrHit {
     bool found = false;
     std::string word;            // Cleaned lookup token (any prioritized script)
     std::string rawToken;        // Exact OCR token under cursor
-    RectI wordRect;              // Screen rect of hovered word
+    std::string hoveredWordPart; // Non-empty when `word` spans multiple lines and `wordRect` covers only the hovered half
+    RectI wordRect;              // Screen rect of hovered word (or hovered half when cross-line)
+    std::vector<RectI> extraWordRects; // Additional screen rects for cross-line hyphenated/wrapped words
     RectI paragraphRect;         // Screen rect of clustered paragraph containing hovered word
     std::string sentence;        // Extracted containing sentence (or local line text when not in a sentence)
     std::string sentenceLines;   // Optional \n-separated line-preserving draft when sentence spans >= 2 OCR lines
@@ -153,6 +155,8 @@ struct OcrHit {
     int lineSubstantiveWords = 0;      // Count of substantive word/segment units on the hovered OCR line
     int lineKnownWords = 0;            // Count of offline-dictionary-recognized multi-char words on the hovered OCR line
     std::vector<OcrWordBox> lineWords; // OCR word boxes from the hovered line (for LLM highlight refinement)
+    std::vector<OcrWordBox> prevLineWords; // Boundary word boxes from preceding line (cross-line LLM refinement)
+    std::vector<OcrWordBox> nextLineWords; // Boundary word boxes from following line (cross-line LLM refinement)
     std::vector<std::string> nearbyUiTexts; // Concise nearby OCR labels outside hovered paragraph
     std::string visualGlyphHint;       // Optional high-confidence local pixel-stroke CJK match hint
     bool ocrContradictedByGlyphMatch = false; // True when pixel-stroke geometry decisively contradicts provisional OCR char

@@ -73,10 +73,16 @@ void WordHighlightOverlay::destroy() {
 void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, uint32_t dpi,
                                     const RectI& monitorRect, const WordBackdropStyle& backdrop,
                                     const WordContentSignature& signature, const WordHighlightAnchor& anchor,
-                                    float fadeInMs, bool armed) {
+                                    float fadeInMs, bool armed, const std::vector<RectI>& extraWordRects) {
     if (!hwnd_) return;
-    NaturalStrokeSpec nextSpec = buildNaturalStrokeSpec(wordRect, monitorRect, dpi);
-    if (!nextSpec.valid) { hideImmediate(); return; }
+    std::vector<RectI> allRects;
+    allRects.reserve(1 + extraWordRects.size());
+    if (!wordRect.empty()) allRects.push_back(wordRect);
+    for (const auto& er : extraWordRects) {
+        if (!er.empty()) allRects.push_back(er);
+    }
+    MultiStrokeLayout nextLayout = buildMultiStrokeLayout(allRects, monitorRect, dpi);
+    if (!nextLayout.valid) { hideImmediate(); return; }
 
     stopPostDismissHoldTimer();
     const bool sameRequestUpdate = (requestId != 0 && activeReqId_ == requestId &&
@@ -88,10 +94,11 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
     contentLost_ = false;
     localFallbackMisses_ = 0;
     wordRect_ = wordRect;
+    extraWordRects_ = extraWordRects;
     backdrop_ = backdrop;
     refSig_ = signature;
     anchor_ = anchor;
-    spec_ = nextSpec;
+    layout_ = std::move(nextLayout);
 
     if (sameRequestUpdate) {
         if (phase_ == AnimPhase::PostDismissHold) phase_ = AnimPhase::Steady;
@@ -105,12 +112,12 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
         alpha_ = sweepProgress_ = 0.04f;
     }
 
-    renderer_.rebuildGeometries(spec_);
-    if (!renderer_.ensureReady(spec_.surfaceWidthPx, spec_.surfaceHeightPx)) return;
+    renderer_.rebuildGeometries(layout_);
+    if (!renderer_.ensureReady(layout_.surfaceWidthPx, layout_.surfaceHeightPx)) return;
 
-    vsyncPacer_.updateTargetMonitorAt({ spec_.surfaceLeftPx, spec_.surfaceTopPx });
-    SetWindowPos(hwnd_, HWND_TOPMOST, spec_.surfaceLeftPx, spec_.surfaceTopPx,
-                 spec_.surfaceWidthPx, spec_.surfaceHeightPx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    vsyncPacer_.updateTargetMonitorAt({ layout_.surfaceLeftPx, layout_.surfaceTopPx });
+    SetWindowPos(hwnd_, HWND_TOPMOST, layout_.surfaceLeftPx, layout_.surfaceTopPx,
+                 layout_.surfaceWidthPx, layout_.surfaceHeightPx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     renderFrame();
     if (phase_ == AnimPhase::FadingIn) startAnimTimer();
 
@@ -196,7 +203,7 @@ bool WordHighlightOverlay::saveSnapshotPng(const std::wstring& path, uint32_t ba
 }
 
 bool WordHighlightOverlay::saveCompositeOnImagePng(const std::wstring& path, const CapturedImage& bgImg) const {
-    return (phase_ != AnimPhase::Hidden) && renderer_.saveCompositeOnImagePng(path, spec_, bgImg, alpha_);
+    return (phase_ != AnimPhase::Hidden) && renderer_.saveCompositeOnImagePng(path, layout_, bgImg, alpha_);
 }
 
 void WordHighlightOverlay::startAnimTimer() {
@@ -389,8 +396,8 @@ void WordHighlightOverlay::tickAnimation() {
 }
 
 void WordHighlightOverlay::renderFrame() {
-    if (!hwnd_ || phase_ == AnimPhase::Hidden || !spec_.valid) return;
-    renderer_.render(hwnd_, spec_, backdrop_, alpha_, phase_ == AnimPhase::FadingIn, sweepProgress_);
+    if (!hwnd_ || phase_ == AnimPhase::Hidden || !layout_.valid) return;
+    renderer_.render(hwnd_, layout_, backdrop_, alpha_, phase_ == AnimPhase::FadingIn, sweepProgress_);
 }
 
 LRESULT WordHighlightOverlay::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {

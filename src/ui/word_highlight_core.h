@@ -192,6 +192,24 @@ NaturalStrokeSpec buildNaturalStrokeSpec(const RectI& wordRect,
                                          const RectI& monitorRect,
                                          uint32_t dpi);
 
+// Unioned multi-segment highlighter layout for cross-line hyphenated words (e.g. "dual-" + "color").
+// All segment coordinates are shifted into the union surface's local DIP space.
+struct MultiStrokeLayout {
+    bool valid = false;
+    float dpiScale = 1.0f;
+    int surfaceLeftPx = 0;
+    int surfaceTopPx = 0;
+    int surfaceWidthPx = 0;
+    int surfaceHeightPx = 0;
+    float surfaceWidthDip = 0.0f;
+    float surfaceHeightDip = 0.0f;
+    std::vector<NaturalStrokeSpec> segments;
+};
+
+MultiStrokeLayout buildMultiStrokeLayout(const std::vector<RectI>& wordRects,
+                                         const RectI& monitorRect,
+                                         uint32_t dpi);
+
 // Hints passed to `locateWordRectAtCursor` when offline OCR missed or returned a partial fragment
 // and the Vision LLM identified the actual hovered word.
 struct WordLocateHint {
@@ -212,7 +230,8 @@ float estimateWordVisualEmWidth(const std::string& word);
 bool shouldRefineHighlightRectForCorrection(const std::string& ocrWord,
                                             const std::string& correctedWord,
                                             const RectI& ocrWordRect,
-                                            bool isProvisionalCjkChar = false);
+                                            bool isProvisionalCjkChar = false,
+                                            bool hadExtraWordRects = false);
 
 // Extracts left/right sentence context around the highlighted `targetWord` span into `hint`.
 void attachSentenceContextToLocateHint(const HighlightedText& sentence,

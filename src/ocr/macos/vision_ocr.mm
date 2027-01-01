@@ -1,5 +1,6 @@
 #include "ocr/macos/vision_ocr.h"
 #include "ocr/macos/ax_word_picker.h"
+#include "ocr/ocr_box_align.h"
 #include "ocr/ocr_game_preprocess.h"
 #include "ocr/ocr_internal.h"
 #include "common/log.h"
@@ -26,112 +27,6 @@ inline uint8_t bgrLum(uint8_t b, uint8_t g, uint8_t r) {
     return static_cast<uint8_t>((static_cast<uint32_t>(r) * 77u +
                                  static_cast<uint32_t>(g) * 150u +
                                  static_cast<uint32_t>(b) * 29u) >> 8);
-}
-
-uint8_t medianOf(std::vector<uint8_t>& v) {
-    if (v.empty()) return 128;
-    size_t mid = v.size() / 2;
-    std::nth_element(v.begin(), v.begin() + static_cast<ptrdiff_t>(mid), v.end());
-    return v[mid];
-}
-
-// Tightens an OCR or Accessibility word bounding box to the actual rendered glyph ink
-// in the Retina BGRA capture buffer (<0.1ms). Eliminates Apple Vision / CoreText vertical
-// line-height padding and trailing punctuation whitespace so the word highlight hugs the word crisply.
-RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRect, int cursorX, int cursorY) {
-    if (!img.valid() || wordRect.empty()) return wordRect;
-    const double pxScale = std::max(1.0, static_cast<double>(img.pixelScale));
-
-    const int x0 = std::clamp(static_cast<int>(std::floor((wordRect.left - img.screenX) * pxScale)), 0, img.width - 1);
-    const int y0 = std::clamp(static_cast<int>(std::floor((wordRect.top - img.screenY) * pxScale)), 0, img.height - 1);
-    const int x1 = std::clamp(static_cast<int>(std::ceil((wordRect.right - img.screenX) * pxScale)), x0 + 1, img.width);
-    const int y1 = std::clamp(static_cast<int>(std::ceil((wordRect.bottom - img.screenY) * pxScale)), y0 + 1, img.height);
-
-    const int bw = x1 - x0;
-    const int bh = y1 - y0;
-    if (bw < 6 || bh < 8 || bw > 1400 || bh > 260) return wordRect;
-
-    // Sample 1px perimeter ring just outside (or on edge of) the box to get local background color.
-    const int rx0 = std::max(0, x0 - 1);
-    const int ry0 = std::max(0, y0 - 1);
-    const int rx1 = std::min(img.width - 1, x1);
-    const int ry1 = std::min(img.height - 1, y1);
-
-    std::vector<uint8_t> bgRs, bgGs, bgBs, bgLums;
-    bgRs.reserve(96); bgGs.reserve(96); bgBs.reserve(96); bgLums.reserve(96);
-    auto sampleBg = [&](int px, int py) {
-        const size_t idx = (static_cast<size_t>(py) * img.width + px) * 4;
-        uint8_t b = img.bgra[idx + 0], g = img.bgra[idx + 1], r = img.bgra[idx + 2];
-        bgBs.push_back(b); bgGs.push_back(g); bgRs.push_back(r);
-        bgLums.push_back(bgrLum(b, g, r));
-    };
-    const int sx = std::max(1, (rx1 - rx0) / 24);
-    const int sy = std::max(1, (ry1 - ry0) / 10);
-    for (int x = rx0; x <= rx1; x += sx) { sampleBg(x, ry0); sampleBg(x, ry1); }
-    for (int y = ry0 + sy; y < ry1; y += sy) { sampleBg(rx0, y); sampleBg(rx1, y); }
-    if (bgLums.empty()) return wordRect;
-
-    const int bgR = medianOf(bgRs);
-    const int bgG = medianOf(bgGs);
-    const int bgB = medianOf(bgBs);
-    const int bgL = medianOf(bgLums);
-
-    // Reject noisy photographic/textured backgrounds where border variance is high.
-    int borderVarAcc = 0;
-    for (uint8_t l : bgLums) borderVarAcc += std::abs(static_cast<int>(l) - bgL);
-    if (borderVarAcc / static_cast<int>(bgLums.size()) > 24) return wordRect;
-
-    auto isInk = [&](int px, int py) -> bool {
-        const size_t idx = (static_cast<size_t>(py) * img.width + px) * 4;
-        int b = img.bgra[idx + 0], g = img.bgra[idx + 1], r = img.bgra[idx + 2];
-        int l = bgrLum(static_cast<uint8_t>(b), static_cast<uint8_t>(g), static_cast<uint8_t>(r));
-        int maxCh = std::max({ std::abs(r - bgR), std::abs(g - bgG), std::abs(b - bgB) });
-        return std::abs(l - bgL) >= 24 || maxCh >= 32;
-    };
-
-    std::vector<int> rowCounts(static_cast<size_t>(bh), 0);
-    std::vector<int> colCounts(static_cast<size_t>(bw), 0);
-    for (int y = y0; y < y1; ++y) {
-        for (int x = x0; x < x1; ++x) {
-            if (isInk(x, y)) {
-                ++rowCounts[static_cast<size_t>(y - y0)];
-                ++colCounts[static_cast<size_t>(x - x0)];
-            }
-        }
-    }
-
-    const int minRowInk = (bw >= 12) ? 2 : 1;
-    const int minColInk = (bh >= 12) ? 2 : 1;
-    int topPx = -1, botPx = -1, leftPx = -1, rightPx = -1;
-    for (int r = 0; r < bh; ++r) {
-        if (rowCounts[static_cast<size_t>(r)] >= minRowInk) {
-            if (topPx < 0) topPx = y0 + r;
-            botPx = y0 + r + 1;
-        }
-    }
-    for (int c = 0; c < bw; ++c) {
-        if (colCounts[static_cast<size_t>(c)] >= minColInk) {
-            if (leftPx < 0) leftPx = x0 + c;
-            rightPx = x0 + c + 1;
-        }
-    }
-    if (topPx < 0 || leftPx < 0) return wordRect;
-
-    const int inkW = rightPx - leftPx;
-    const int inkH = botPx - topPx;
-    // Guardrails: never over-shrink to a tiny noise speck or reject partial thin glyphs
-    if (inkW < std::max(4, bw / 4) || inkH < std::max(6, bh / 4)) return wordRect;
-
-    // Convert tight ink pixels back to screen points with 1pt breathing margin, clamped to original wordRect.
-    int newL = std::max(wordRect.left,   img.screenX + static_cast<int>(std::floor(leftPx  / pxScale)) - 1);
-    int newT = std::max(wordRect.top,    img.screenY + static_cast<int>(std::floor(topPx   / pxScale)) - 1);
-    int newR = std::min(wordRect.right,  img.screenX + static_cast<int>(std::ceil(rightPx  / pxScale)) + 1);
-    int newB = std::min(wordRect.bottom, img.screenY + static_cast<int>(std::ceil(botPx    / pxScale)) + 1);
-    if (newR <= newL + 3 || newB <= newT + 5) return wordRect;
-
-    RectI tightened{ newL, newT, newR, newB };
-    if (!tightened.contains(cursorX, cursorY, 10, 8)) return wordRect;
-    return tightened;
 }
 
 CGImageRef createCgImageFromBgraRect(const CapturedImage& img,
@@ -342,7 +237,8 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
                                        bool useFastLevel,
                                        int bandHalfHeightPt,
                                        bool extractWordBoxes = true,
-                                       int bandHalfWidthPt = 0) {
+                                       int bandHalfWidthPt = 0,
+                                       const RectI* explicitPxRect = nullptr) {
     std::vector<OcrLineBox> lines;
     if (!img.valid()) return lines;
     if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return lines;
@@ -356,7 +252,16 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
     int rowCount = img.height;
     int bandScreenY = img.screenY;
 
-    if (bandHalfWidthPt > 0) {
+    if (explicitPxRect && !explicitPxRect->empty()) {
+        colStart = std::clamp(explicitPxRect->left, 0, img.width - 1);
+        rowStart = std::clamp(explicitPxRect->top, 0, img.height - 1);
+        const int colEnd = std::clamp(explicitPxRect->right, colStart + 1, img.width);
+        const int rowEnd = std::clamp(explicitPxRect->bottom, rowStart + 1, img.height);
+        colCount = colEnd - colStart;
+        rowCount = rowEnd - rowStart;
+        bandScreenX = img.screenX + static_cast<int>(std::lround(static_cast<double>(colStart) / pxScale));
+        bandScreenY = img.screenY + static_cast<int>(std::lround(static_cast<double>(rowStart) / pxScale));
+    } else if (bandHalfWidthPt > 0) {
         const int cursorRelX = static_cast<int>(std::lround((img.cursorX - img.screenX) * pxScale));
         const int halfWpx = static_cast<int>(std::lround(bandHalfWidthPt * pxScale));
         const int desiredW = std::min(img.width, std::max(96, halfWpx * 2));
@@ -366,7 +271,7 @@ std::vector<OcrLineBox> runVisionLines(const CapturedImage& img,
         bandScreenX = img.screenX + static_cast<int>(std::lround(static_cast<double>(colStart) / pxScale));
     }
 
-    if (bandHalfHeightPt > 0) {
+    if (!(explicitPxRect && !explicitPxRect->empty()) && bandHalfHeightPt > 0) {
         const int cursorRelY = static_cast<int>(std::lround((img.cursorY - img.screenY) * pxScale));
         const int halfPx = static_cast<int>(std::lround(bandHalfHeightPt * pxScale));
         const int desiredH = std::min(img.height, std::max(48, halfPx * 2));
@@ -660,7 +565,7 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
 
     if (axHit.found) {
         if (img.valid()) {
-            axHit.wordRect = tightenWordRectToInk(img, axHit.wordRect, img.cursorX, img.cursorY);
+            refineDirectTextHitWithOcr(*this, img, axHit, opts);
         }
         axHit.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return axHit;
@@ -682,11 +587,16 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
 #endif
 
     // Tier-1: Focused cursor-band Apple Vision OCR + Retina pixel ink-tightening.
+    const RectI ocrClipBounds{
+        img.screenX, img.screenY,
+        img.screenX + static_cast<int>(std::lround(static_cast<double>(img.width) / std::max(1.0f, img.pixelScale))),
+        img.screenY + static_cast<int>(std::lround(static_cast<double>(img.height) / std::max(1.0f, img.pixelScale)))
+    };
     const bool preferFast = areLanguagesFastOcrSupported(opts.sourceLanguages);
     OcrHit hit;
     if (preferFast) {
         std::vector<OcrLineBox> lines = runVisionLines(img, opts, /*useFastLevel=*/true, /*bandHalfHeightPt=*/105);
-        hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+        hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts, ocrClipBounds);
     } else {
         // Mixed Latin + CJK setup (e.g. {"en", "zh"}): try the ~25ms Fast Latin pass first so English
         // words resolve in ~25ms; fall through to Accurate for CJK or unknown non-dictionary tokens.
@@ -695,7 +605,7 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
             OcrPickupOptions fastOpts = opts;
             fastOpts.sourceLanguages = fastLatin;
             std::vector<OcrLineBox> fastLines = runVisionLines(img, fastOpts, /*useFastLevel=*/true, /*bandHalfHeightPt=*/90);
-            OcrHit fastHit = extractHoveredWordAndSentence(fastLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, fastOpts);
+            OcrHit fastHit = extractHoveredWordAndSentence(fastLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, fastOpts, ocrClipBounds);
             if (fastHit.found && fastHit.word.size() >= 2 &&
                 !looksLikeMojibakeToken(fastHit.word) && isKnownWord(fastHit.word)) {
                 hit = std::move(fastHit);
@@ -704,7 +614,7 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
         if (!hit.found && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
             std::vector<OcrLineBox> accLines = runVisionLines(
                 img, opts, /*useFastLevel=*/false, kAccPrimaryHalfH, /*extractWordBoxes=*/true, kAccPrimaryHalfW);
-            hit = extractHoveredWordAndSentence(accLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+            hit = extractHoveredWordAndSentence(accLines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts, ocrClipBounds);
         }
     }
 
@@ -733,10 +643,23 @@ OcrHit VisionOcrEngine::recognizeAtCursor(const CapturedImage& img,
     }
 
     if (hit.found && img.valid()) {
-        hit.wordRect = tightenWordRectToInk(img, hit.wordRect, img.cursorX, img.cursorY);
+        hit.wordRect = ocr_detail::tightenWordRectToInk(img, hit.wordRect, img.cursorX, img.cursorY);
     }
     hit.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return hit;
+}
+
+std::vector<OcrLineBox> VisionOcrEngine::recognizeLinesInRegion(const CapturedImage& img,
+                                                                const RectI& imgPixelSubRect,
+                                                                bool /*upscale2x*/,
+                                                                const OcrPickupOptions& opts) {
+    if (!img.valid() || imgPixelSubRect.empty()) return {};
+    const bool useFast = areLanguagesFastOcrSupported(opts.sourceLanguages);
+    auto lines = runVisionLines(img, opts, useFast, 0, /*extractWordBoxes=*/true, 0, &imgPixelSubRect);
+    if (lines.empty() && useFast && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+        lines = runVisionLines(img, opts, /*useFastLevel=*/false, 0, /*extractWordBoxes=*/true, 0, &imgPixelSubRect);
+    }
+    return lines;
 }
 
 std::string VisionOcrEngine::recognizeRegionText(const CapturedImage& img,

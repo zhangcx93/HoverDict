@@ -236,9 +236,49 @@ inline bool hasPlausibleGlyphContrastNearCursor(const CapturedImage& img) {
     return (maxL - minL) >= 14 && edgeSteps >= 3;
 }
 
-// Tightens an OCR or Accessibility/UIA word bounding box to the actual rendered glyph ink
-// in the captured BGRA buffer (<0.1ms), trimming vertical line-height ascent/descent padding.
-inline RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRect, int cursorX, int cursorY) {
+struct CursorLocalStats {
+    double avgLum = 255.0;
+    int contrast = 0;
+};
+
+inline CursorLocalStats estimateCursorLocalStats(const CapturedImage& img) {
+    CursorLocalStats st;
+    if (!img.valid()) return st;
+    const int cx = img.cursorX - img.screenX;
+    const int cy = img.cursorY - img.screenY;
+    const int x0 = std::max(0, cx - 90), y0 = std::max(0, cy - 45);
+    const int x1 = std::min(img.width, cx + 90), y1 = std::min(img.height, cy + 45);
+    if (x1 <= x0 || y1 <= y0) return st;
+    uint64_t sum = 0, count = 0;
+    int minL = 255, maxL = 0;
+    for (int y = y0; y < y1; y += 2) {
+        const uint8_t* row = img.bgra.data() + static_cast<size_t>(y) * img.width * 4;
+        for (int x = x0; x < x1; x += 2) {
+            const int lum = bgrLumU8(row[x * 4 + 0], row[x * 4 + 1], row[x * 4 + 2]);
+            sum += static_cast<uint64_t>(lum);
+            minL = std::min(minL, lum);
+            maxL = std::max(maxL, lum);
+            ++count;
+        }
+    }
+    if (count > 0) {
+        st.avgLum = static_cast<double>(sum) / static_cast<double>(count);
+        st.contrast = maxL - minL;
+    }
+    return st;
+}
+
+// Purely geometric, script-agnostic ink trimmer (<0.05ms): tightens an OCR or Accessibility/UIA
+// bounding box strictly within `wordRect` to actual rendered glyph ink, trimming vertical line-height
+// ascent/descent padding and empty horizontal margins. When `outEdgeClipped` is provided, sets it to
+// true if `wordRect` has no ink or its left/right boundary bisects rendered ink (e.g. PDF.js CSS drift),
+// signaling the caller to align the box geometrically using real OS OCR (`alignWordToOcrLines`).
+inline RectI tightenWordRectToInk(const CapturedImage& img,
+                                  const RectI& wordRect,
+                                  int cursorX,
+                                  int cursorY,
+                                  bool* outEdgeClipped = nullptr) {
+    if (outEdgeClipped) *outEdgeClipped = false;
     if (!img.valid() || wordRect.empty()) return wordRect;
     const double pxScale = std::max(1.0, static_cast<double>(img.pixelScale));
     const double dpiScale = std::max(1.0, static_cast<double>(img.dpi > 0 ? img.dpi : 96u) / 96.0);
@@ -259,6 +299,8 @@ inline RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRec
     const int rx1 = std::min(img.width - 1, x1);
     const int ry1 = std::min(img.height - 1, y1);
 
+    // Sample background from top/bottom inter-line margins so horizontally drifted left/right edges
+    // intersecting glyph ink never corrupt background estimation.
     std::vector<uint8_t> bgRs, bgGs, bgBs, bgLums;
     bgRs.reserve(96); bgGs.reserve(96); bgBs.reserve(96); bgLums.reserve(96);
     auto sampleBg = [&](int px, int py) {
@@ -267,10 +309,8 @@ inline RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRec
         bgBs.push_back(b); bgGs.push_back(g); bgRs.push_back(r);
         bgLums.push_back(bgrLumU8(b, g, r));
     };
-    const int sx = std::max(1, (rx1 - rx0) / 24);
-    const int sy = std::max(1, (ry1 - ry0) / 10);
+    const int sx = std::max(1, (rx1 - rx0) / 28);
     for (int x = rx0; x <= rx1; x += sx) { sampleBg(x, ry0); sampleBg(x, ry1); }
-    for (int y = ry0 + sy; y < ry1; y += sy) { sampleBg(rx0, y); sampleBg(rx1, y); }
     if (bgLums.empty()) return wordRect;
 
     const int bgR = medianOfU8(bgRs);
@@ -278,9 +318,10 @@ inline RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRec
     const int bgB = medianOfU8(bgBs);
     const int bgL = medianOfU8(bgLums);
 
-    int borderVarAcc = 0;
-    for (uint8_t l : bgLums) borderVarAcc += std::abs(static_cast<int>(l) - bgL);
-    if (borderVarAcc / static_cast<int>(bgLums.size()) > 24) return wordRect;
+    std::vector<uint8_t> bgDevs;
+    bgDevs.reserve(bgLums.size());
+    for (uint8_t l : bgLums) bgDevs.push_back(static_cast<uint8_t>(std::abs(static_cast<int>(l) - bgL)));
+    if (medianOfU8(bgDevs) > 22) return wordRect;
 
     auto isInk = [&](int px, int py) -> bool {
         const size_t idx = (static_cast<size_t>(py) * img.width + px) * 4;
@@ -316,22 +357,52 @@ inline RectI tightenWordRectToInk(const CapturedImage& img, const RectI& wordRec
             rightPx = x0 + c + 1;
         }
     }
-    if (topPx < 0 || leftPx < 0) return wordRect;
+    if (topPx < 0 || leftPx < 0) {
+        if (outEdgeClipped) *outEdgeClipped = true;
+        return wordRect;
+    }
+
+    // Purely geometric boundary-clip check: did the left or right edge of `wordRect` bisect ink?
+    if (outEdgeClipped) {
+        auto anyInkInCols = [&](int cx0, int cx1) -> bool {
+            cx0 = std::max(0, cx0);
+            cx1 = std::min(img.width - 1, cx1);
+            for (int y = topPx; y < botPx; ++y) {
+                for (int x = cx0; x <= cx1; ++x) {
+                    if (isInk(x, y)) return true;
+                }
+            }
+            return false;
+        };
+        const bool leftBisects = (x0 > 0) &&
+            anyInkInCols(x0, std::min(x1 - 1, x0 + 1)) &&
+            anyInkInCols(x0 - 2, x0 - 1);
+        const bool rightBisects = (x1 < img.width) &&
+            anyInkInCols(std::max(x0, x1 - 2), x1 - 1) &&
+            anyInkInCols(x1, x1 + 1);
+        if (leftBisects || rightBisects) *outEdgeClipped = true;
+    }
 
     const int inkW = rightPx - leftPx;
     const int inkH = botPx - topPx;
-    if (inkW < std::max(4, bw / 4) || inkH < std::max(6, bh / 4)) return wordRect;
+    if (inkW < std::max(4, bw / 4) || inkH < std::max(6, bh / 4)) {
+        if (outEdgeClipped) *outEdgeClipped = true;
+        return wordRect;
+    }
 
-    int newL = std::max(wordRect.left,   img.screenX + static_cast<int>(std::floor(leftPx  / pxScale)) - 1);
-    int newT = std::max(wordRect.top,    img.screenY + static_cast<int>(std::floor(topPx   / pxScale)) - 1);
-    int newR = std::min(wordRect.right,  img.screenX + static_cast<int>(std::ceil(rightPx  / pxScale)) + 1);
-    int newB = std::min(wordRect.bottom, img.screenY + static_cast<int>(std::ceil(botPx    / pxScale)) + 1);
+    const int newL = std::max(wordRect.left,   img.screenX + static_cast<int>(std::floor(leftPx / pxScale)) - 1);
+    const int newT = std::max(wordRect.top,    img.screenY + static_cast<int>(std::floor(topPx  / pxScale)) - 1);
+    const int newR = std::min(wordRect.right,  img.screenX + static_cast<int>(std::ceil(rightPx / pxScale)) + 1);
+    const int newB = std::min(wordRect.bottom, img.screenY + static_cast<int>(std::ceil(botPx   / pxScale)) + 1);
     if (newR <= newL + 3 || newB <= newT + 5) return wordRect;
 
     const int padX = static_cast<int>(std::lround(10.0 * dpiScale));
     const int padY = static_cast<int>(std::lround(8.0 * dpiScale));
     RectI tightened{ newL, newT, newR, newB };
-    if (!tightened.contains(cursorX, cursorY, padX, padY)) return wordRect;
+    if (!tightened.contains(cursorX, cursorY, padX, padY)) {
+        if (outEdgeClipped) *outEdgeClipped = true;
+        return wordRect;
+    }
     return tightened;
 }
 
@@ -475,6 +546,7 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                                  int bestLine, int bestWord, int cjkSpanStart, int cjkSpanEnd,
                                  bool groupedCjk, size_t targetByteHintInStartBox,
                                  int cursorX, int cursorY,
-                                 const WordExistsFn& isKnownWord, OcrHit& hit);
+                                 const WordExistsFn& isKnownWord, OcrHit& hit,
+                                 const RectI& ocrBounds = {});
 
 } // namespace hoverdict::ocr_detail

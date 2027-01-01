@@ -814,12 +814,17 @@ float estimateWordVisualEmWidth(const std::string& word) {
 bool shouldRefineHighlightRectForCorrection(const std::string& ocrWord,
                                             const std::string& correctedWord,
                                             const RectI& ocrWordRect,
-                                            bool isProvisionalCjkChar) {
+                                            bool isProvisionalCjkChar,
+                                            bool hadExtraWordRects) {
     if (correctedWord.empty()) return false;
     if (ocrWordRect.empty() || ocrWord.empty()) return true;
 
     const bool trMode = hasTurkishSpecificChars(ocrWord) || hasTurkishSpecificChars(correctedWord);
     if (toLowerUtf8(ocrWord, trMode) == toLowerUtf8(correctedWord, trMode)) return false;
+
+    // Cross-line picks (`extraWordRects` non-empty) must always re-resolve when the LLM alters the word
+    // so stale second-line highlights are cleared or updated to the true wrapped half.
+    if (hadExtraWordRects) return true;
 
     // Cross-script OCR corrections (e.g. Latin misread "YKpaiH1" -> Cyrillic "України") frequently
     // originate from truncated or mis-segmented OCR sub-boxes; always refine highlight bounds.
@@ -847,6 +852,26 @@ bool shouldRefineHighlightRectForCorrection(const std::string& ocrWord,
         size_t suf = 0;
         while (suf < minLen && fOld[fOld.size() - 1 - suf] == fNew[fNew.size() - 1 - suf]) ++suf;
         if ((pref >= 3 || suf >= 3) && absDiff >= 0.45f) return true;
+
+        // Distinct word replacements of similar width (e.g. neighbor mispick "dual"->"color" or
+        // corrupted cross-line join "branch-urons"->"branch-specific") have edit distance >= 2;
+        // single-character OCR typos on the same box ("reader"->"render", "闫"->"闻") have dist <= 1.
+        const size_t maxLen = std::max(fOld.size(), fNew.size());
+        if (maxLen >= 2 && maxLen <= 48) {
+            std::vector<size_t> dp(fNew.size() + 1);
+            for (size_t j = 0; j <= fNew.size(); ++j) dp[j] = j;
+            for (size_t i = 1; i <= fOld.size(); ++i) {
+                size_t prev = dp[0];
+                dp[0] = i;
+                for (size_t j = 1; j <= fNew.size(); ++j) {
+                    const size_t cur = dp[j];
+                    const size_t cost = (fOld[i - 1] == fNew[j - 1]) ? 0u : 1u;
+                    dp[j] = std::min({ dp[j] + 1, dp[j - 1] + 1, prev + cost });
+                    prev = cur;
+                }
+            }
+            if (dp[fNew.size()] >= 2) return true;
+        }
     }
 
     if (absDiff < 0.65f) return false;

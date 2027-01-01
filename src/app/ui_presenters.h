@@ -57,7 +57,8 @@ public:
                           const WordContentSignature& signature,
                           const WordHighlightAnchor& anchor,
                           float fadeInMs,
-                          bool armed) = 0;
+                          bool armed,
+                          const std::vector<RectI>& extraWordRects = {}) = 0;
 
     virtual bool promoteOrAcknowledgeArmed(uint64_t requestId) = 0;
     virtual void cancelUnarmed(uint64_t requestId = 0) = 0;

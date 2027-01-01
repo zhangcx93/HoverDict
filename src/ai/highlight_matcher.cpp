@@ -716,6 +716,17 @@ bool shouldReplaceOcrWordWithAiWord(const std::string& ocrWord,
             !ai_detail::containsWholeWordUnicode(aiSentence, cleanAi)) {
             return false;
         }
+    } else if (cleanOcr.find('-') != std::string::npos && !aiSentence.empty() &&
+               ai_detail::containsWholeWordUnicode(aiSentence, cleanOcr)) {
+        // Protect intact hyphenated compounds (e.g. cross-line "branch-specific") confirmed in the
+        // sentence from being truncated to one half ("branch") by a partial-width VLM crop.
+        const bool isLeftHalf = (lowOcr.size() > lowAi.size() + 1 &&
+                                 lowOcr.compare(0, lowAi.size(), lowAi) == 0 &&
+                                 lowOcr[lowAi.size()] == '-');
+        const bool isRightHalf = (lowOcr.size() > lowAi.size() + 1 &&
+                                  lowOcr.compare(lowOcr.size() - lowAi.size(), lowAi.size(), lowAi) == 0 &&
+                                  lowOcr[lowOcr.size() - lowAi.size() - 1] == '-');
+        if (isLeftHalf || isRightHalf) return false;
     }
 
     // Guard against neighbor-word hijacking (e.g. hovering out-of-dictionary "gguf" / "iGluSnFR3" and VLM

@@ -93,6 +93,7 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                                      int cursorY,
                                      uint32_t dpi = 96,
                                      const WordExistsFn& isKnownWord = nullptr,
-                                     const OcrPickupOptions& opts = {});
+                                     const OcrPickupOptions& opts = {},
+                                     const RectI& ocrBounds = {});
 
 } // namespace hoverdict

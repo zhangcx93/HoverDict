@@ -78,7 +78,8 @@ public:
                   const WordContentSignature& signature,
                   const WordHighlightAnchor& anchor,
                   float fadeInMs,
-                  bool armed) override;
+                  bool armed,
+                  const std::vector<RectI>& extraWordRects = {}) override;
 
     bool promoteOrAcknowledgeArmed(uint64_t requestId) override;
     void cancelUnarmed(uint64_t requestId = 0) override;

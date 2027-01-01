@@ -39,7 +39,8 @@ public:
                   const WordContentSignature& signature,
                   const WordHighlightAnchor& anchor,
                   float fadeInMs,
-                  bool armed) override;
+                  bool armed,
+                  const std::vector<RectI>& extraWordRects = {}) override;
 
     bool promoteOrAcknowledgeArmed(uint64_t requestId) override;
     void cancelUnarmed(uint64_t requestId = 0) override;
@@ -54,6 +55,7 @@ public:
     bool wasContentLost() const { return contentLost_; }
     float currentAlpha() const { return alpha_; }
     RectI activeWordRectForQa() const { return wordRect_; }
+    const std::vector<RectI>& activeExtraWordRectsForQa() const { return extraWordRects_; }
     uint64_t activeRequestId() const override { return activeReqId_; }
     HWND hwnd() const { return hwnd_; }
     void finishAnimationsNow();
@@ -98,10 +100,11 @@ private:
     int localFallbackMisses_ = 0;
 
     RectI wordRect_{};
+    std::vector<RectI> extraWordRects_;
     WordBackdropStyle backdrop_{};
     WordContentSignature refSig_{};
     WordHighlightAnchor anchor_{};
-    NaturalStrokeSpec spec_{};
+    MultiStrokeLayout layout_{};
 
     AnimPhase phase_ = AnimPhase::Hidden;
     std::chrono::steady_clock::time_point phaseStart_;

@@ -169,8 +169,8 @@ bool tryClaimBrowserAxWakeSlot(DWORD pid, uint64_t nowTickMs) {
     return true;
 }
 
-bool extractRectFromSafeArray(SAFEARRAY* psa, int cursorY, RectI& outRect) {
-    outRect = {};
+bool extractRowRectsFromSafeArray(SAFEARRAY* psa, std::vector<RectI>& outRows) {
+    outRows.clear();
     if (!psa || SafeArrayGetDim(psa) != 1) return false;
     LONG lb = 0, ub = -1;
     if (FAILED(SafeArrayGetLBound(psa, 1, &lb)) || FAILED(SafeArrayGetUBound(psa, 1, &ub))) return false;
@@ -193,37 +193,52 @@ bool extractRectFromSafeArray(SAFEARRAY* psa, int cursorY, RectI& outRect) {
     }
     SafeArrayUnaccessData(psa);
     if (rects.empty()) return false;
-    if (rects.size() == 1) {
-        outRect = rects[0];
-        return true;
-    }
 
-    // For multi-rect ranges (e.g. a soft-wrapped token), prefer rects on the cursor's Y row.
-    RectI rowUnion{};
+    // Group raw rectangles into distinct visual Y-rows so inline superscripts/subscripts
+    // (e.g. "Ca2+", "neurons47") stay merged on one row while soft-wrapped lines separate cleanly.
     for (const auto& r : rects) {
-        const int pad = std::max(4, r.height() / 2);
-        if (cursorY >= r.top - pad && cursorY <= r.bottom + pad) {
-            if (rowUnion.empty()) rowUnion = r;
-            else {
-                rowUnion.left = std::min(rowUnion.left, r.left);
-                rowUnion.top = std::min(rowUnion.top, r.top);
-                rowUnion.right = std::max(rowUnion.right, r.right);
-                rowUnion.bottom = std::max(rowUnion.bottom, r.bottom);
+        bool merged = false;
+        for (auto& row : outRows) {
+            const int minH = std::max(4, std::min(row.height(), r.height()));
+            const int ovY = std::min(row.bottom, r.bottom) - std::max(row.top, r.top);
+            const int cyDiff2 = std::abs((row.top + row.bottom) - (r.top + r.bottom));
+            if (ovY * 100 >= minH * 35 || cyDiff2 <= std::max(10, minH)) {
+                row.left = std::min(row.left, r.left);
+                row.top = std::min(row.top, r.top);
+                row.right = std::max(row.right, r.right);
+                row.bottom = std::max(row.bottom, r.bottom);
+                merged = true;
+                break;
             }
         }
+        if (!merged) outRows.push_back(r);
     }
-    if (!rowUnion.empty()) {
-        outRect = rowUnion;
+    std::sort(outRows.begin(), outRows.end(), [](const RectI& a, const RectI& b) {
+        if (a.top != b.top) return a.top < b.top;
+        return a.left < b.left;
+    });
+    return !outRows.empty();
+}
+
+bool pickRowRectForCursorY(const std::vector<RectI>& rows, int cursorY, RectI& outRect) {
+    outRect = {};
+    if (rows.empty()) return false;
+    if (rows.size() == 1) {
+        outRect = rows[0];
         return true;
     }
-    outRect = rects[0];
-    for (size_t i = 1; i < rects.size(); ++i) {
-        outRect.left = std::min(outRect.left, rects[i].left);
-        outRect.top = std::min(outRect.top, rects[i].top);
-        outRect.right = std::max(outRect.right, rects[i].right);
-        outRect.bottom = std::max(outRect.bottom, rects[i].bottom);
+    int bestIdx = -1;
+    int bestDy = 1000000;
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+        const auto& r = rows[static_cast<size_t>(i)];
+        const int dy = (cursorY < r.top) ? (r.top - cursorY) : (cursorY > r.bottom ? (cursorY - r.bottom) : 0);
+        if (dy < bestDy) {
+            bestDy = dy;
+            bestIdx = i;
+        }
     }
-    return true;
+    outRect = rows[static_cast<size_t>(std::max(0, bestIdx))];
+    return !outRect.empty();
 }
 
 bool tryUiaTextPatternPickup(UiaThreadContext& ctx,
@@ -392,14 +407,20 @@ bool tryUiaTextPatternPickup(UiaThreadContext& ctx,
     };
 
     size_t boundQueryCount = 0;
-    auto queryBounds = [&](size_t cpStart, size_t cpEnd, RectI& outRect) -> bool {
-        outRect = {};
+    const auto tQuery0 = std::chrono::steady_clock::now();
+    bool hasLastBase = false;
+    size_t lastBaseCp = 0;
+    ComPtr<IUIAutomationTextRange> lastBaseRange;
+
+    auto queryRowRects = [&](size_t cpStart, size_t cpEnd, std::vector<RectI>& outRows) -> bool {
+        outRows.clear();
         if (isCancelled() || cpStart >= cpEnd || cpEnd > chars.size()) return false;
         // Always allow initial disambiguation + primary wordRect queries; cap optional
-        // neighbor-box UIA IPCs to 35ms total so sluggish Chromium/Electron hosts never stall hovers.
+        // neighbor-box & line-wrap repair UIA IPCs to 35ms of query time (excluding cold
+        // ElementFromPoint/GetText startup) so sluggish hosts never stall hovers or starve splits.
         if (boundQueryCount >= 3) {
             const double elapsedMs = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - t0).count();
+                std::chrono::steady_clock::now() - tQuery0).count();
             if (elapsedMs > 35.0) return false;
         }
         ++boundQueryCount;
@@ -409,9 +430,10 @@ bool tryUiaTextPatternPickup(UiaThreadContext& ctx,
         const int cpDelta = static_cast<int>(cpStart) - static_cast<int>(pointCpIdx);
         const int cpLen = static_cast<int>(cpEnd - cpStart);
 
-        auto buildAtDelta = [&](int delta, int lenUnits, ComPtr<IUIAutomationTextRange>& outRng, std::wstring& outGot) -> bool {
+        auto buildFromBase = [&](IUIAutomationTextRange* baseRng, int delta, int lenUnits,
+                                 ComPtr<IUIAutomationTextRange>& outRng, std::wstring& outGot) -> bool {
             outRng.Reset();
-            if (FAILED(ptRange->Clone(outRng.GetAddressOf())) || !outRng) return false;
+            if (!baseRng || FAILED(baseRng->Clone(outRng.GetAddressOf())) || !outRng) return false;
             outRng->MoveEndpointByRange(TextPatternRangeEndpoint_End, outRng.Get(), TextPatternRangeEndpoint_Start);
             int mv = 0;
             if (delta < 0) {
@@ -433,58 +455,100 @@ bool tryUiaTextPatternPickup(UiaThreadContext& ctx,
 
         ComPtr<IUIAutomationTextRange> subRange;
         std::wstring got;
-        if (!buildAtDelta(graphemeDelta, graphemeLen, subRange, got)) return false;
-        bool matchedExpected = expected.empty() || got == expected;
-        if (!matchedExpected && (cpDelta != graphemeDelta || cpLen != graphemeLen)) {
-            ComPtr<IUIAutomationTextRange> cand;
-            std::wstring candTxt;
-            if (buildAtDelta(cpDelta, cpLen, cand, candTxt) && candTxt == expected) {
-                subRange = std::move(cand);
+        bool matchedExpected = false;
+
+        // Fast path 0: prefix/subspan anchored on the last matched range (O(1) zero-drift binary search!)
+        if (hasLastBase && lastBaseRange && cpStart == lastBaseCp) {
+            if (buildFromBase(lastBaseRange.Get(), 0, graphemeLen, subRange, got) &&
+                (expected.empty() || got == expected)) {
+                matchedExpected = true;
+            } else if (cpLen != graphemeLen &&
+                       buildFromBase(lastBaseRange.Get(), 0, cpLen, subRange, got) &&
+                       got == expected) {
                 matchedExpected = true;
             }
         }
+
+        // Fast path 1: distant multi-char tokens (e.g. surrounding sentence line-wrap repair)
+        // jump straight to directional FindText instead of burning 12 character-move nudges across spans.
+        auto tryDirectionalFindText = [&]() -> bool {
+            if (expected.empty()) return false;
+            ComPtr<IUIAutomationTextRange> searchBox;
+            if (FAILED(ptRange->Clone(searchBox.GetAddressOf())) || !searchBox) return false;
+            int mv0 = 0, mv1 = 0;
+            const int rad = std::max(28, std::abs(cpDelta) + cpLen + 28);
+            if (cpDelta < 0) {
+                searchBox->MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -rad, &mv0);
+                searchBox->MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, std::max(6, cpLen + 4), &mv1);
+            } else {
+                searchBox->MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -6, &mv0);
+                searchBox->MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, rad, &mv1);
+            }
+            ScopedBstr bExp;
+            bExp.b = SysAllocStringLen(expected.data(), static_cast<UINT>(expected.size()));
+            ComPtr<IUIAutomationTextRange> foundRng;
+            if (bExp.b &&
+                SUCCEEDED(searchBox->FindText(bExp.b, cpDelta < 0 ? TRUE : FALSE, FALSE, foundRng.GetAddressOf())) &&
+                foundRng) {
+                subRange = std::move(foundRng);
+                return true;
+            }
+            return false;
+        };
+
+        if (!matchedExpected && std::abs(cpDelta) > 16 && expected.size() >= 3) {
+            matchedExpected = tryDirectionalFindText();
+        }
+
         if (!matchedExpected) {
-            static constexpr int kNudges[] = { -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6 };
-            for (int nd : kNudges) {
+            if (!buildFromBase(ptRange.Get(), graphemeDelta, graphemeLen, subRange, got)) return false;
+            matchedExpected = expected.empty() || got == expected;
+            if (!matchedExpected && (cpDelta != graphemeDelta || cpLen != graphemeLen)) {
                 ComPtr<IUIAutomationTextRange> cand;
                 std::wstring candTxt;
-                if (buildAtDelta(graphemeDelta + nd, graphemeLen, cand, candTxt) && candTxt == expected) {
+                if (buildFromBase(ptRange.Get(), cpDelta, cpLen, cand, candTxt) && candTxt == expected) {
                     subRange = std::move(cand);
-                    matchedExpected = true;
-                    break;
-                }
-                if (cpLen != graphemeLen &&
-                    buildAtDelta(cpDelta + nd, cpLen, cand, candTxt) && candTxt == expected) {
-                    subRange = std::move(cand);
-                    matchedExpected = true;
-                    break;
-                }
-            }
-        }
-        if (!matchedExpected) {
-            ComPtr<IUIAutomationTextRange> searchBox;
-            if (SUCCEEDED(ptRange->Clone(searchBox.GetAddressOf())) && searchBox) {
-                int mv0 = 0, mv1 = 0;
-                const int rad = std::max(24, std::abs(cpDelta) + cpLen + 12);
-                searchBox->MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -rad, &mv0);
-                searchBox->MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, rad, &mv1);
-                ScopedBstr bExp;
-                bExp.b = SysAllocStringLen(expected.data(), static_cast<UINT>(expected.size()));
-                ComPtr<IUIAutomationTextRange> foundRng;
-                if (bExp.b && SUCCEEDED(searchBox->FindText(bExp.b, cpDelta < 0 ? TRUE : FALSE, FALSE, foundRng.GetAddressOf())) && foundRng) {
-                    subRange = std::move(foundRng);
                     matchedExpected = true;
                 }
             }
+            if (!matchedExpected) {
+                static constexpr int kNudges[] = { -1, 1, -2, 2, -3, 3 };
+                for (int nd : kNudges) {
+                    ComPtr<IUIAutomationTextRange> cand;
+                    std::wstring candTxt;
+                    if (buildFromBase(ptRange.Get(), graphemeDelta + nd, graphemeLen, cand, candTxt) && candTxt == expected) {
+                        subRange = std::move(cand);
+                        matchedExpected = true;
+                        break;
+                    }
+                    if (cpLen != graphemeLen &&
+                        buildFromBase(ptRange.Get(), cpDelta + nd, cpLen, cand, candTxt) && candTxt == expected) {
+                        subRange = std::move(cand);
+                        matchedExpected = true;
+                        break;
+                    }
+                }
+            }
+            if (!matchedExpected) {
+                matchedExpected = tryDirectionalFindText();
+            }
         }
-        if (!matchedExpected) return false;
+        if (!matchedExpected || !subRange) return false;
+
+        lastBaseCp = cpStart;
+        lastBaseRange = subRange;
+        hasLastBase = true;
 
         ScopedSafeArray sa;
         if (FAILED(subRange->GetBoundingRectangles(&sa.psa)) || !sa.psa) return false;
-        return extractRectFromSafeArray(sa.psa, cursorY, outRect);
+        return extractRowRectsFromSafeArray(sa.psa, outRows);
+    };
+    auto queryBounds = [&](size_t cpStart, size_t cpEnd, RectI& outRect) -> bool {
+        std::vector<RectI> rows;
+        return queryRowRects(cpStart, cpEnd, rows) && pickRowRectForCursorY(rows, cursorY, outRect);
     };
 
-    outHit = resolveSelectableTextHit(cps, pointCpIdx, cursorX, cursorY, dpi, isKnownWord, opts, queryBounds);
+    outHit = resolveSelectableTextHit(cps, pointCpIdx, cursorX, cursorY, dpi, isKnownWord, opts, queryBounds, queryRowRects);
     if (outHit.found && isStandaloneUiControl) {
         outHit.hasSentenceContext = false;
         outHit.sentence.clear();

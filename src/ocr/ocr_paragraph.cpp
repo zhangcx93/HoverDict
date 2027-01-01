@@ -398,9 +398,11 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                                  int bestLine, int bestWord, int cjkSpanStart, int cjkSpanEnd,
                                  bool groupedCjk, size_t targetByteHintInStartBox,
                                  int cursorX, int cursorY,
-                                 const WordExistsFn& isKnownWord, OcrHit& hit) {
+                                 const WordExistsFn& isKnownWord, OcrHit& hit,
+                                 const RectI& ocrBounds) {
     const std::vector<int> cluster = buildPositionInvariantParagraphCluster(lines, bestLine);
     const int baseH = std::max(10, lines[bestLine].screenRect.height());
+    const int edgeTol = std::max(6, static_cast<int>(std::lround(baseH * 0.45)));
 
     RectI paraBounds = lines[bestLine].screenRect;
     for (int idx : cluster) {
@@ -413,6 +415,25 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
     }
     hit.paragraphRect = paraBounds;
 
+    // Retain immediate boundary words on the lines above & below `bestLine` so downstream
+    // LLM cross-line corrections can locate both halves cleanly.
+    hit.prevLineWords.clear();
+    hit.nextLineWords.clear();
+    for (size_t ci = 0; ci < cluster.size(); ++ci) {
+        if (cluster[ci] != bestLine) continue;
+        if (ci > 0) {
+            const auto& pw = lines[cluster[ci - 1]].words;
+            const size_t from = (pw.size() > 3) ? (pw.size() - 3) : 0;
+            hit.prevLineWords.assign(pw.begin() + static_cast<std::ptrdiff_t>(from), pw.end());
+        }
+        if (ci + 1 < cluster.size()) {
+            const auto& nw = lines[cluster[ci + 1]].words;
+            const size_t cnt = std::min<size_t>(3, nw.size());
+            hit.nextLineWords.assign(nw.begin(), nw.begin() + static_cast<std::ptrdiff_t>(cnt));
+        }
+        break;
+    }
+
     struct LineJoin {
         bool active = false, keepHyphen = false, isMultiPartCompound = false;
         int prevWordIdx = -1, standaloneHyphenIdx = -1;
@@ -423,6 +444,12 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         const auto& prevLine = lines[cluster[ci - 1]];
         const auto& curLine = lines[cluster[ci]];
         if (prevLine.words.empty() || curLine.words.empty()) continue;
+        if (!ocrBounds.empty() &&
+            (curLine.words.front().screenRect.left <= ocrBounds.left + edgeTol ||
+             prevLine.words.back().screenRect.right >= ocrBounds.right - edgeTol)) {
+            // Never dehyphenate across a horizontally clipped OCR crop boundary (e.g. `branch-` + clipped `urons`).
+            continue;
+        }
         const std::string& nextFirst = curLine.words.front().text;
         if (nextFirst.empty() || !isLatinLetterCp(firstCodepoint(nextFirst))) continue;
 
@@ -470,6 +497,7 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
     int lastEmittedLine = -1;
     struct LineBreakMark { size_t pos; bool replacesSpace; };
     std::vector<LineBreakMark> lineBreakMarks;
+    std::vector<std::pair<size_t, size_t>> clusterParaSpans(cluster.size(), { std::string::npos, 0 });
 
     auto setTargetSpanNearHint = [&](size_t baseOff, const std::string& container, size_t hintInContainer) {
         if (!hit.word.empty()) {
@@ -498,6 +526,7 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
         int li = cluster[ci];
         const auto& line = lines[li];
         if (line.words.empty()) continue;
+        const size_t lineParaStart = paragraph.size();
         const int lineH = std::max(8, line.screenRect.height());
         const bool curJoinsFromPrev = joins[ci].active;
         const bool nextJoins = (ci + 1 < cluster.size() && joins[ci + 1].active);
@@ -523,8 +552,33 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                     } else {
                         std::string combinedClean = cleanLookupToken(combinedRaw);
                         if (!combinedClean.empty()) {
+                            const auto& prevLine = lines[cluster[ci - 1]];
+                            RectI leftRect = prevLine.words[joins[ci].prevWordIdx].screenRect;
+                            if (joins[ci].standaloneHyphenIdx >= 0) {
+                                const RectI& hr = prevLine.words[joins[ci].standaloneHyphenIdx].screenRect;
+                                if (!hr.empty()) {
+                                    leftRect.left = std::min(leftRect.left, hr.left);
+                                    leftRect.top = std::min(leftRect.top, hr.top);
+                                    leftRect.right = std::max(leftRect.right, hr.right);
+                                    leftRect.bottom = std::max(leftRect.bottom, hr.bottom);
+                                }
+                            }
+                            RectI rightRect = line.words[0].screenRect;
+                            auto rightSubs = splitBoxSubTokens(line.words[0].text, rightRect, isKnownWord);
+                            if (!rightSubs.empty() && !rightSubs.front().estRect.empty()) {
+                                rightRect = rightSubs.front().estRect;
+                            }
                             hit.rawToken = combinedRaw;
                             hit.word = combinedClean;
+                            if (targetWasOnRight) {
+                                hit.hoveredWordPart = !rightSubs.empty() ? rightSubs.front().text : cleanLookupToken(line.words[0].text);
+                                hit.wordRect = rightRect;
+                                if (!leftRect.empty()) hit.extraWordRects = { leftRect };
+                            } else {
+                                hit.hoveredWordPart = prevLine.words[joins[ci].prevWordIdx].text;
+                                hit.wordRect = leftRect;
+                                if (!rightRect.empty()) hit.extraWordRects = { rightRect };
+                            }
                             setTargetSpanNearHint(joinedTokStart, combinedRaw, 0);
                         }
                     }
@@ -535,7 +589,8 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
             }
 
             const std::string* nextPtr = (wi + 1 < static_cast<int>(line.words.size())) ? &line.words[wi + 1].text : nullptr;
-            std::string emitTok = (nextJoins && wi == joins[ci + 1].prevWordIdx) ? joins[ci + 1].prevStem : line.words[wi].text;
+            const bool isJoinStem = (nextJoins && wi == joins[ci + 1].prevWordIdx);
+            std::string emitTok = isJoinStem ? joins[ci + 1].prevStem : line.words[wi].text;
             const bool isDecimalDot = (emitTok == "\xEF\xBC\x8E" && !lastEmittedText.empty() && nextPtr && !nextPtr->empty() &&
                                        isAsciiDigit(lastEmittedText.back()) && isAsciiDigit(nextPtr->front()));
             if (isDecimalDot) emitTok = ".";
@@ -550,7 +605,7 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                 paragraph.push_back(' ');
                 insertedSpace = true;
             }
-            size_t tokStart = paragraph.size();
+            const size_t tokStart = paragraph.size();
             if (crossedLine && !paragraph.empty()) {
                 lineBreakMarks.push_back({ insertedSpace ? spacePos : tokStart, insertedSpace });
             }
@@ -558,9 +613,10 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
             lastEmittedText = emitTok; lastEmittedRect = line.words[wi].screenRect;
             lastEmittedLine = li; lastWasDecimalDot = isDecimalDot;
 
-            if (nextJoins && wi == joins[ci + 1].prevWordIdx) {
+            if (isJoinStem) {
                 joinedTokStart = tokStart;
-                joinedContainsTarget = (li == bestLine && (wi == bestWord || bestWord == joins[ci + 1].standaloneHyphenIdx));
+                joinedContainsTarget = (li == bestLine &&
+                                        (wi == bestWord || bestWord == joins[ci + 1].standaloneHyphenIdx));
                 continue;
             }
             if (li == bestLine) {
@@ -574,6 +630,7 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
                 }
             }
         }
+        clusterParaSpans[ci] = { lineParaStart, paragraph.size() };
     }
 
     if (paragraph.empty() || targetStart == std::string::npos) {
@@ -627,6 +684,19 @@ void extractParagraphAndSentence(const std::vector<OcrLineBox>& lines,
     };
 
     hit.sentenceTruncated = clampParagraphSpanByVisualUnits(paragraph, targetStart, targetLen, sentStart, sentEnd, 280, 115);
+    if (!ocrBounds.empty() && !hit.sentenceTruncated) {
+        for (size_t ci = 0; ci < cluster.size(); ++ci) {
+            const auto [lS, lE] = clusterParaSpans[ci];
+            if (lS == std::string::npos || lE <= sentStart || lS >= sentEnd) continue;
+            const RectI& lr = lines[cluster[ci]].screenRect;
+            if (lr.empty()) continue;
+            if ((lr.left <= ocrBounds.left + edgeTol && lS > sentStart) ||
+                (lr.right >= ocrBounds.right - edgeTol && lE < sentEnd)) {
+                hit.sentenceTruncated = true;
+                break;
+            }
+        }
+    }
     hit.sentence = paragraph.substr(sentStart, sentEnd - sentStart);
     hit.paragraphContext.clear();
     hit.wordOffsetInParagraph = std::string::npos;

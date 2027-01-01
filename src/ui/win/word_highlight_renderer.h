@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace hoverdict {
 
@@ -19,11 +20,11 @@ public:
     void resetDeviceResources();
     void releaseAll();
 
-    void rebuildGeometries(const NaturalStrokeSpec& spec);
+    void rebuildGeometries(const MultiStrokeLayout& layout);
     bool ensureReady(int widthPx, int heightPx);
 
     void render(HWND hwnd,
-                const NaturalStrokeSpec& spec,
+                const MultiStrokeLayout& layout,
                 const WordBackdropStyle& backdrop,
                 float alpha,
                 bool fadingIn,
@@ -31,15 +32,19 @@ public:
                 bool isRetry = false);
 
     bool saveSnapshotPng(const std::wstring& path, uint32_t backdropRgb, float alpha) const;
-    bool saveCompositeOnImagePng(const std::wstring& path, const NaturalStrokeSpec& spec,
+    bool saveCompositeOnImagePng(const std::wstring& path, const MultiStrokeLayout& layout,
                                  const CapturedImage& bgImg, float alpha) const;
 
 private:
+    struct SegmentGeos {
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> body;
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> outer;
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> underline;
+    };
+
     ui::D2DSurface surf_;
     Microsoft::WRL::ComPtr<ID2D1Layer> sweepLayer_;
-    Microsoft::WRL::ComPtr<ID2D1PathGeometry> strokeBodyGeo_;
-    Microsoft::WRL::ComPtr<ID2D1PathGeometry> strokeOuterGeo_;
-    Microsoft::WRL::ComPtr<ID2D1PathGeometry> underlineRibbonGeo_;
+    std::vector<SegmentGeos> segGeos_;
 };
 
 } // namespace hoverdict

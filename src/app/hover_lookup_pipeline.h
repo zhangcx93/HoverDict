@@ -3,6 +3,7 @@
 #include "common/types.h"
 #include "dict/dict_manager.h"
 #include "ocr/cjk_glyph_matcher.h"
+#include "ocr/ocr_engine.h"
 
 #include <atomic>
 #include <functional>
@@ -22,6 +23,7 @@ DictEntry lookupDictOrPlaceholder(DictManager& mgr, const std::string& word);
 struct HoverLookupEnv {
     DictManager* dictMgr = nullptr;
     CjkGlyphMatcher* cjkGlyphMatcher = nullptr;
+    IOcrEngine* ocrEngine = nullptr;
 };
 
 struct HoverLookupHooks {
@@ -35,7 +37,8 @@ struct HoverLookupHooks {
                        bool headwordReplaced)> onPartialAi;
     // Invoked when Stage-1 AI + post-processing finishes (before Phase-2 alignments).
     std::function<void(const AiExplainResult& ai, const DictEntry* correctedDict,
-                       bool headwordReplaced, const RectI& refinedWordRect)> onStage1Ready;
+                       bool headwordReplaced, const RectI& refinedWordRect,
+                       const std::vector<RectI>& refinedExtraWordRects)> onStage1Ready;
     // Invoked when Phase-2 word alignments finish (optional).
     std::function<void(const std::vector<WordAlignment>& alignments)> onAlignmentsReady;
 };
@@ -54,7 +57,9 @@ struct HoverLookupOutcome {
     DictEntry initialDict;             // Offline dict lookup before AI
     DictEntry finalDict;               // Final dict after typo/word replacement or gap-fill
     AiExplainResult ai;                // Final AI result (including Phase-2 alignments if run)
+    bool hasRefinedHighlight = false;  // True when Vision/AI refined primary or extra cross-line highlight rects
     RectI refinedWordRect;             // Non-empty when Vision/AI refined the on-screen highlight rect
+    std::vector<RectI> refinedExtraWordRects;
     std::string aiAbortError;
 };
 

@@ -747,10 +747,20 @@ bool ScreenCapture::captureMonitorRoi(HMONITOR hMon, int focusX, int focusY,
         };
         if (roi.empty()) return false;
     } else {
+        RectI capBounds = outImg.monitorRect;
+        const RectI& winR = outImg.context.targetWindowRect;
+        const int minWinW = static_cast<int>(std::round(480.0f * dpiScale));
+        if (outImg.context.surfaceKind == "window" && !winR.empty() &&
+            winR.contains(focusX, focusY) && winR.width() >= minWinW) {
+            capBounds.left = std::max(capBounds.left, winR.left);
+            capBounds.right = std::min(capBounds.right, winR.right);
+        }
+        // Wide horizontal capture (up to 2560 DIPs) ensures fit-width PDFs and wide documents
+        // on 4K/ultrawide displays never chop off the left half of lines when hovering the right edge.
         roi = clampAndRebalanceRect(focusX, focusY,
-                                    static_cast<int>(std::round(640.0f * dpiScale)),
+                                    static_cast<int>(std::round(1280.0f * dpiScale)),
                                     static_cast<int>(std::round(360.0f * dpiScale)),
-                                    outImg.monitorRect);
+                                    capBounds);
     }
 
     auto markGpu = [&](CapturedImage& img) {

@@ -45,6 +45,7 @@ struct AiPayload {
     // the word into a meaningfully different span so the on-screen word highlight updates accordingly.
     bool hasWordHighlightUpdate = false;
     RectI wordRect{};
+    std::vector<RectI> extraWordRects;
     uint32_t dpi = 96;
     RectI monitorRect{};
     WordBackdropStyle wordBackdrop{};

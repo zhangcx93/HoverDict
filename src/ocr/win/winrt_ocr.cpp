@@ -1,5 +1,6 @@
 #include "ocr/win/winrt_ocr.h"
 #include "ocr/win/uia_word_picker.h"
+#include "ocr/ocr_box_align.h"
 #include "ocr/ocr_game_preprocess.h"
 #include "ocr/ocr_internal.h"
 #include "ocr/sentence_extractor.h"
@@ -302,12 +303,22 @@ struct WinrtOcrEngine::Impl {
         ~ScopeClose() { if (obj) { try { obj.Close(); } catch (...) {} } }
     };
 
-    static RectI computeOcrSubRect(const CapturedImage& img) {
+    static RectI computeOcrSubRect(const CapturedImage& img, int maxDim) {
         const float dpiScale = std::max(1.0f, static_cast<float>(img.dpi) / 96.0f);
-        const int halfW = static_cast<int>(std::round(540.0f * dpiScale));
+        const int halfW = std::min(std::max(512, maxDim / 2),
+                                   static_cast<int>(std::round(1280.0f * dpiScale)));
         const int halfH = static_cast<int>(std::round(160.0f * dpiScale));
+        RectI bounds{ 0, 0, img.width, img.height };
+        const RectI& winR = img.context.targetWindowRect;
+        const int minWinW = static_cast<int>(std::round(480.0f * dpiScale));
+        if (img.context.surfaceKind == "window" && !winR.empty() &&
+            winR.contains(img.cursorX, img.cursorY) && winR.width() >= minWinW) {
+            const int wl = std::clamp(winR.left - img.screenX, 0, img.width - 1);
+            const int wr = std::clamp(winR.right - img.screenX, wl + 1, img.width);
+            if (wr - wl >= minWinW) { bounds.left = wl; bounds.right = wr; }
+        }
         return clampAndRebalanceRect(img.cursorX - img.screenX, img.cursorY - img.screenY,
-                                     halfW, halfH, { 0, 0, img.width, img.height });
+                                     halfW, halfH, bounds);
     }
 
     static SoftwareBitmap buildSoftwareBitmap(const CapturedImage& img,
@@ -538,7 +549,11 @@ struct WinrtOcrEngine::Impl {
             std::vector<OcrLineBox> lines = extractLines(
                 res, img.screenX + subRect.left, img.screenY + subRect.top, scaleX, scaleY);
             mergeTightSplitAsciiWords(lines, isKnownWord);
-            hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts);
+            const RectI ocrScreenBounds{
+                img.screenX + subRect.left, img.screenY + subRect.top,
+                img.screenX + subRect.right, img.screenY + subRect.bottom
+            };
+            hit = extractHoveredWordAndSentence(lines, img.cursorX, img.cursorY, img.dpi, isKnownWord, opts, ocrScreenBounds);
             if (outLines) *outLines = std::move(lines);
         } catch (const hresult_error& e) {
             logWarn("WinRT OCR pass exception (" + engineTag + "): " + wideToUtf8(std::wstring(e.message().c_str())));
@@ -596,7 +611,8 @@ struct WinrtOcrEngine::Impl {
                    const WordExistsFn& isKnownWord,
                    const OcrPickupOptions& opts,
                    const std::vector<size_t>& order,
-                   PassDiagnostics* outDiag = nullptr) {
+                   PassDiagnostics* outDiag = nullptr,
+                   std::vector<OcrLineBox>* outWinLines = nullptr) {
         OcrHit hit;
         PassDiagnostics diag;
         if (order.empty()) {
@@ -618,9 +634,10 @@ struct WinrtOcrEngine::Impl {
                 return hit;
             }
 
-            std::vector<OcrLineBox> primaryLines;
+            std::vector<OcrLineBox> primaryLines, winLines;
             size_t activeEngIdx = order[startPos];
             hit = runEngineOnBitmap(primaryEng, engList[activeEngIdx].tag, bmp, img, subRect, sx, sy, isKnownWord, opts, &primaryLines);
+            if (outWinLines) winLines = primaryLines;
             if (!primaryLines.empty()) diag.sawAnyLines = true;
             const bool primarySawGarbled = hasGarbledLineNearCursor(primaryLines, img.cursorX, img.cursorY, img.dpi);
             bool activeSawGarbled = primarySawGarbled;
@@ -695,55 +712,15 @@ struct WinrtOcrEngine::Impl {
                 if (nextHit.found && (!wasFound || hit.word != prevWord || hit.sentence != prevSent)) {
                     activeEngIdx = order[k];
                     activeSawGarbled = nextSawGarbled;
+                    if (outWinLines) winLines = std::move(nextLines);
                 }
             }
+            if (outWinLines) *outWinLines = std::move(winLines);
         } catch (const hresult_error& e) {
             logWarn("WinRT OCR pass exception: " + wideToUtf8(std::wstring(e.message().c_str())));
         }
         if (outDiag) *outDiag = diag;
         return hit;
-    }
-
-    struct CursorLocalStats {
-        double avgLum = 255.0;
-        int contrast = 0;
-    };
-
-    static CursorLocalStats estimateCursorLocalStats(const CapturedImage& img) {
-        CursorLocalStats st;
-        if (!img.valid()) return st;
-        const int cx = img.cursorX - img.screenX;
-        const int cy = img.cursorY - img.screenY;
-        const int halfW = 90;
-        const int halfH = 45;
-        const int x0 = std::max(0, cx - halfW);
-        const int y0 = std::max(0, cy - halfH);
-        const int x1 = std::min(img.width, cx + halfW);
-        const int y1 = std::min(img.height, cy + halfH);
-        if (x1 <= x0 || y1 <= y0) return st;
-
-        uint64_t sum = 0;
-        uint64_t count = 0;
-        int minL = 255;
-        int maxL = 0;
-        for (int y = y0; y < y1; y += 2) {
-            const uint8_t* row = img.bgra.data() + static_cast<size_t>(y) * img.width * 4;
-            for (int x = x0; x < x1; x += 2) {
-                const uint8_t* p = row + x * 4;
-                int lum = static_cast<int>((static_cast<uint64_t>(p[2]) * 77 +
-                                            static_cast<uint64_t>(p[1]) * 150 +
-                                            static_cast<uint64_t>(p[0]) * 29) >> 8);
-                sum += static_cast<uint64_t>(lum);
-                if (lum < minL) minL = lum;
-                if (lum > maxL) maxL = lum;
-                ++count;
-            }
-        }
-        if (count > 0) {
-            st.avgLum = static_cast<double>(sum) / static_cast<double>(count);
-            st.contrast = maxL - minL;
-        }
-        return st;
     }
 };
 
@@ -835,8 +812,7 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
                 img.cursorX, img.cursorY, img.dpi, isKnownWord, opts, img.targetRootHwnd);
         }
         if (uiaHit.found) {
-            uiaHit.wordRect = ocr_detail::tightenWordRectToInk(
-                img, uiaHit.wordRect, img.cursorX, img.cursorY);
+            refineDirectTextHitWithOcr(*this, img, uiaHit, opts);
             uiaHit.elapsedMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
             return uiaHit;
@@ -860,10 +836,28 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
     }
 
     std::vector<size_t> order = Impl::selectEngineOrderFor(engSnap, opts);
-    const RectI subRect = Impl::computeOcrSubRect(img);
-    const int scale = (img.dpi < 120 && subRect.width() <= 1920 && subRect.height() <= 900) ? 2 : 1;
+    const RectI subRect = Impl::computeOcrSubRect(img, maxDim);
+    const int scale = (img.dpi < 120 && subRect.width() * 2 <= maxDim && subRect.height() <= 900) ? 2 : 1;
     Impl::PassDiagnostics pass1Diag;
-    hit = impl_->runPass(engSnap, maxDim, img, subRect, scale, false, isKnownWord, opts, order, &pass1Diag);
+    std::vector<OcrLineBox> pass1Lines;
+    hit = impl_->runPass(engSnap, maxDim, img, subRect, scale, false, isKnownWord, opts, order, &pass1Diag, &pass1Lines);
+
+    // If 1x wide-crop OCR produced an unknown token (e.g. tight spacing merged two words like
+    // "ofbranch-"), re-read the affected single-line strip at 2x (~3.5ms) and re-extract cleanly.
+    if (scale == 1 && hit.found && isKnownWord && !isKnownWord(hit.word) && !pass1Lines.empty() &&
+        !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
+        bool spliced = refineMergedOcrLineBoxAt2x(*this, img, hit.wordRect, opts, pass1Lines);
+        for (const auto& er : hit.extraWordRects) {
+            if (refineMergedOcrLineBoxAt2x(*this, img, er, opts, pass1Lines)) spliced = true;
+        }
+        if (spliced) {
+            const RectI ocrBounds{ img.screenX + subRect.left, img.screenY + subRect.top,
+                                   img.screenX + subRect.right, img.screenY + subRect.bottom };
+            OcrHit reHit = extractHoveredWordAndSentence(pass1Lines, img.cursorX, img.cursorY,
+                                                         img.dpi, isKnownWord, opts, ocrBounds);
+            if (reHit.found) hit = chooseBetterOcrHit(reHit, hit, isKnownWord);
+        }
+    }
 
     // On HiDPI screens (scale == 1, including 120 DPI / 125% and 144 DPI / 150% 4K), small fonts
     // (<=18 DIPs) can suffer interior-stroke collapse on CJK glyphs (e.g. 闻->闫) or miss entirely at 1x.
@@ -913,7 +907,7 @@ OcrHit WinrtOcrEngine::recognizeAtCursor(const CapturedImage& img,
     }
 
     if (!hit.found && !(opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire))) {
-        const Impl::CursorLocalStats localStats = Impl::estimateCursorLocalStats(img);
+        const ocr_detail::CursorLocalStats localStats = ocr_detail::estimateCursorLocalStats(img);
         const bool rejectedHighContrastScript =
             ((pass1Diag.sawBoxAtCursor || pass1Diag.sawGarbledNearCursor) && localStats.contrast >= 110) ||
             (pass1Diag.sawAnyLines && localStats.contrast >= 140);
@@ -995,6 +989,47 @@ std::string WinrtOcrEngine::recognizeRegionText(const CapturedImage& img,
         }
     }
     return text;
+}
+
+std::vector<OcrLineBox> WinrtOcrEngine::recognizeLinesInRegion(const CapturedImage& img,
+                                                               const RectI& imgPixelSubRect,
+                                                               bool upscale2x,
+                                                               const OcrPickupOptions& opts) {
+    if (!img.valid() || imgPixelSubRect.empty()) return {};
+    if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) return {};
+    const RectI sub{
+        std::clamp(imgPixelSubRect.left, 0, img.width - 1),
+        std::clamp(imgPixelSubRect.top, 0, img.height - 1),
+        std::clamp(imgPixelSubRect.right, 1, img.width),
+        std::clamp(imgPixelSubRect.bottom, 1, img.height)
+    };
+    if (sub.width() < 4 || sub.height() < 4) return {};
+    std::vector<Impl::CachedEngine> engSnap;
+    int maxDim = 4096;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        if (!impl_->ensureCatalogLocked()) return {};
+        engSnap = impl_->engines;
+        maxDim = impl_->maxImageDim;
+    }
+    const std::vector<size_t> order = Impl::selectEngineOrderFor(engSnap, opts);
+    if (order.empty()) return {};
+    try {
+        double sx = 1.0, sy = 1.0;
+        SoftwareBitmap bmp = Impl::buildSoftwareBitmap(img, sub, upscale2x ? 2 : 1, false, maxDim, sx, sy);
+        Impl::ScopeClose<SoftwareBitmap> bmpGuard{ bmp };
+        for (size_t idx : order) {
+            if (opts.cancelFlag && opts.cancelFlag->load(std::memory_order_acquire)) break;
+            OcrEngine engine = impl_->getOrCreateEngine(idx);
+            if (!engine) continue;
+            OcrResult res = engine.RecognizeAsync(bmp).get();
+            auto lines = Impl::extractLines(res, img.screenX + sub.left, img.screenY + sub.top, sx, sy);
+            if (!lines.empty()) return lines;
+        }
+    } catch (const hresult_error& e) {
+        logWarn("WinRT strip OCR exception: " + wideToUtf8(std::wstring(e.message().c_str())));
+    }
+    return {};
 }
 
 } // namespace hoverdict

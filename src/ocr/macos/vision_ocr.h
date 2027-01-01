@@ -34,6 +34,11 @@ public:
     std::string recognizeRegionText(const CapturedImage& img,
                                     const OcrPickupOptions& opts = {}) override;
 
+    std::vector<OcrLineBox> recognizeLinesInRegion(const CapturedImage& img,
+                                                   const RectI& imgPixelSubRect,
+                                                   bool upscale2x,
+                                                   const OcrPickupOptions& opts = {}) override;
+
 private:
     struct PendingAxPickup;
     std::mutex pendingMu_;

@@ -17,10 +17,12 @@ namespace {
 
 void populateAiWordHighlightUpdate(AiPayload& aip,
                                    const CapturedImage& img,
-                                   const RectI& wordRect) {
+                                   const RectI& wordRect,
+                                   const std::vector<RectI>& extraWordRects) {
     if (wordRect.empty()) return;
     aip.hasWordHighlightUpdate = true;
     aip.wordRect = wordRect;
+    aip.extraWordRects = extraWordRects;
     aip.dpi = img.dpi;
     aip.monitorRect = img.monitorRect;
     aip.wordBackdrop = analyzeWordBackdrop(img, wordRect);
@@ -188,6 +190,7 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
                 }
                 if (ai && ai->hasWordHighlightUpdate && !ai->wordRect.empty()) {
                     off->ocrHit.wordRect = ai->wordRect;
+                    off->ocrHit.extraWordRects = ai->extraWordRects;
                     off->wordBackdrop = ai->wordBackdrop;
                     off->wordSignature = ai->wordSignature;
                     off->wordAnchor = ai->wordAnchor;
@@ -257,7 +260,8 @@ void LookupOrchestrator::handleOfflineReady(std::unique_ptr<OfflinePayload> off)
         deps_.wordHighlight->showWord(
             off->requestId, off->ocrHit.wordRect, off->capInfo.dpi, off->capInfo.monitorRect,
             off->wordBackdrop, off->wordSignature, off->wordAnchor,
-            computeHighlightFadeInMs(deps_.cfg->holdMs, elapsedMs, true), false);
+            computeHighlightFadeInMs(deps_.cfg->holdMs, elapsedMs, true), false,
+            off->ocrHit.extraWordRects);
     }
     bufferedOffline_ = std::move(off);
 }
@@ -329,7 +333,8 @@ void LookupOrchestrator::presentOfflinePayload(const OfflinePayload& p) {
             deps_.wordHighlight->showWord(
                 p.requestId, p.ocrHit.wordRect, p.capInfo.dpi, p.capInfo.monitorRect,
                 p.wordBackdrop, p.wordSignature, p.wordAnchor,
-                computeHighlightFadeInMs(cfg.holdMs, 0.0f, false), true);
+                computeHighlightFadeInMs(cfg.holdMs, 0.0f, false), true,
+                p.ocrHit.extraWordRects);
         }
     } else if (!cfg.highlightPickedWord) {
         deps_.wordHighlight->hideImmediate();
@@ -348,7 +353,8 @@ void LookupOrchestrator::applyAiPayload(const AiPayload& p) {
             deps_.wordHighlight->showWord(
                 p.requestId, p.wordRect, p.dpi, p.monitorRect,
                 p.wordBackdrop, p.wordSignature, p.wordAnchor,
-                computeHighlightFadeInMs(deps_.cfg->holdMs, 0.0f, false), true);
+                computeHighlightFadeInMs(deps_.cfg->holdMs, 0.0f, false), true,
+                p.extraWordRects);
         }
     }
     deps_.popup->applyAiResult(p.requestId, p.result, p.hasCorrectedDict ? &p.correctedDict : nullptr);
@@ -435,7 +441,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
     bool stage1Published = false;
     const bool hadOcrHit = hit.found;
 
-    HoverLookupEnv env{ deps_.dictMgr, deps_.cjkGlyphMatcher };
+    HoverLookupEnv env{ deps_.dictMgr, deps_.cjkGlyphMatcher, deps_.ocr };
     HoverLookupHooks hooks;
     hooks.onOfflineReady = [&](const DictEntry& offlineEntry, const OcrHit& refinedHit, bool isVisionFallbackPending) {
         if (cancelFlag->load(std::memory_order_acquire)) return;
@@ -453,6 +459,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             off->entry = offlineEntry;
             off->ocrHit = refinedHit;
             off->ocrHit.lineWords.clear();
+            off->ocrHit.prevLineWords.clear();
+            off->ocrHit.nextLineWords.clear();
             off->ocrHit.hoveredLine.clear();
             off->ocrHit.spatialLinesContext.clear();
             if (!refinedHit.wordRect.empty()) {
@@ -503,7 +511,8 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
         deps_.postUiEvent(std::move(ev));
     };
     hooks.onStage1Ready = [&](const AiExplainResult& ai, const DictEntry* correctedDict,
-                              bool headwordReplaced, const RectI& refinedWordRect) {
+                              bool headwordReplaced, const RectI& refinedWordRect,
+                              const std::vector<RectI>& refinedExtraWordRects) {
         if (cancelFlag->load(std::memory_order_acquire)) return;
         stage1Published = true;
         auto aip = std::make_unique<AiPayload>();
@@ -515,7 +524,7 @@ void LookupOrchestrator::executeLookupJob(const LookupJob& job) {
             aip->correctedDict = *correctedDict;
         }
         if (!refinedWordRect.empty()) {
-            populateAiWordHighlightUpdate(*aip, img, refinedWordRect);
+            populateAiWordHighlightUpdate(*aip, img, refinedWordRect, refinedExtraWordRects);
         }
         UiEvent ev;
         ev.kind = UiEvent::Kind::AiResult;

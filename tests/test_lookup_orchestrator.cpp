@@ -133,7 +133,8 @@ struct OrchestratorTestEnv {
         RectI lastRect{};
         bool lastArmed = false, visible = false;
         void showWord(uint64_t rId, const RectI& wordRect, uint32_t, const RectI&,
-                const WordBackdropStyle&, const WordContentSignature&, const WordHighlightAnchor&, float, bool armed) override {
+                const WordBackdropStyle&, const WordContentSignature&, const WordHighlightAnchor&, float, bool armed,
+                const std::vector<RectI>& = {}) override {
             ++showCount; lastReqId = rId; lastRect = wordRect; lastArmed = armed; visible = !wordRect.empty();
         }
         bool promoteOrAcknowledgeArmed(uint64_t rId) override {

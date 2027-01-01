@@ -5,6 +5,7 @@
 #include "common/log.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
+#include "ocr/ocr_box_align.h"
 #include "ocr/selectable_text_picker.h"
 #include "ui/word_highlight_core.h"
 
@@ -65,6 +66,219 @@ void runPhase2AlignIfNeeded(const AppConfig& cfg,
             hooks->onAlignmentsReady(aiRes.alignments);
         }
     }
+}
+
+RectI tightenStandaloneBoxToInk(const CapturedImage& img, const RectI& box) {
+    if (!img.valid() || box.empty()) return box;
+    OcrHit tmp;
+    tmp.found = true;
+    tmp.word = "x";
+    tmp.rawToken = "x";
+    tmp.wordRect = box;
+    return refineOcrWordRectToInk(img, tmp);
+}
+
+bool rectListsDiffer(const std::vector<RectI>& a, const std::vector<RectI>& b) {
+    if (a.size() != b.size()) return true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::abs(a[i].left - b[i].left) >= 3 || std::abs(a[i].right - b[i].right) >= 3 ||
+            std::abs(a[i].top - b[i].top) >= 3 || std::abs(a[i].bottom - b[i].bottom) >= 3) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Language-agnostic cross-line word resolver (handles hyphenated scripts, unspaced CJK/JP/KR
+// compounds wrapped across lines, and 1x OCR merged boxes like "ofbranch-" + "specific").
+// When a matched half came from a merged box or drifted DirectText, refines it via 2x OCR strip.
+bool resolveCrossLineWordRects(const OcrHit& hit,
+                               const std::string& screenWord,
+                               const CapturedImage& img,
+                               IOcrEngine* ocrEngine,
+                               const OcrPickupOptions& ocrOpts,
+                               RectI& outPrimary,
+                               std::vector<RectI>& outExtra) {
+    const std::string wantKey = foldOcrAlignKey(screenWord);
+    if (wantKey.size() < 2 || hit.lineWords.empty()) return false;
+
+    auto alignHalfWith2x = [&](const std::vector<OcrWordBox>& fallbackWords,
+                               const RectI& hintR,
+                               const std::string& halfTok,
+                               bool exactCur,
+                               bool forceOcr2x) -> RectI {
+        const int ax = exactCur ? img.cursorX : (hintR.left + hintR.right) / 2;
+        const int ay = exactCur ? img.cursorY : (hintR.top + hintR.bottom) / 2;
+        if (forceOcr2x && ocrEngine && img.valid() && !hintR.empty()) {
+            const RectI stripPx = computeSingleLineOcrStripPx(img, hintR, ax, ay);
+            const auto sharp = ocrEngine->recognizeLinesInRegion(
+                img, stripPx, /*upscale2x=*/true, prioritizeOcrOptionsForTextScript(ocrOpts, halfTok));
+            const RectI aligned = alignWordToOcrLines(img, sharp, halfTok, ax, ay, hintR, exactCur);
+            if (!aligned.empty()) return aligned;
+        }
+        OcrLineBox synthetic;
+        synthetic.words = fallbackWords;
+        for (const auto& wb : fallbackWords) {
+            if (wb.screenRect.empty()) continue;
+            if (synthetic.screenRect.empty()) synthetic.screenRect = wb.screenRect;
+            else {
+                synthetic.screenRect.left   = std::min(synthetic.screenRect.left,   wb.screenRect.left);
+                synthetic.screenRect.top    = std::min(synthetic.screenRect.top,    wb.screenRect.top);
+                synthetic.screenRect.right  = std::max(synthetic.screenRect.right,  wb.screenRect.right);
+                synthetic.screenRect.bottom = std::max(synthetic.screenRect.bottom, wb.screenRect.bottom);
+            }
+        }
+        const RectI aligned = alignWordToOcrLines(img, { synthetic }, halfTok, ax, ay, hintR, exactCur);
+        return !aligned.empty() ? aligned : tightenStandaloneBoxToInk(img, hintR);
+    };
+
+    auto matchAcrossPair = [&](const std::vector<OcrWordBox>& leftWs,
+                               const std::vector<OcrWordBox>& rightWs,
+                               bool leftIsHoveredLine,
+                               RectI& outL,
+                               RectI& outR) -> bool {
+        if (leftWs.empty() || rightWs.empty()) return false;
+
+        // Build candidate tail spans from `leftWs` (1..4 boxes, folding standalone trailing hyphen)
+        struct SpanCand { std::string key, raw; RectI rect; };
+        std::vector<SpanCand> tails;
+        {
+            int endIdx = static_cast<int>(leftWs.size()) - 1;
+            std::string trailHyphen;
+            RectI trailHyphenR{};
+            if (endIdx > 0 && foldOcrAlignKey(leftWs[static_cast<size_t>(endIdx)].text).empty() &&
+                (leftWs[static_cast<size_t>(endIdx)].text == "-" ||
+                 leftWs[static_cast<size_t>(endIdx)].text == "\xE2\x80\x90" ||
+                 leftWs[static_cast<size_t>(endIdx)].text == "\xE2\x80\x91" ||
+                 leftWs[static_cast<size_t>(endIdx)].text == "\xC2\xAD")) {
+                trailHyphen = leftWs[static_cast<size_t>(endIdx)].text;
+                trailHyphenR = leftWs[static_cast<size_t>(endIdx)].screenRect;
+                --endIdx;
+            }
+            std::string accKey, accRaw;
+            RectI u = trailHyphenR;
+            for (int i = endIdx; i >= std::max(0, endIdx - 3); --i) {
+                const auto& wb = leftWs[static_cast<size_t>(i)];
+                if (wb.screenRect.empty()) break;
+                const std::string k = foldOcrAlignKey(wb.text);
+                if (k.empty()) break;
+                accKey = k + accKey;
+                accRaw = wb.text + accRaw;
+                u = u.empty() ? wb.screenRect : RectI{
+                    std::min(u.left, wb.screenRect.left), std::min(u.top, wb.screenRect.top),
+                    std::max(u.right, wb.screenRect.right), std::max(u.bottom, wb.screenRect.bottom)
+                };
+                tails.push_back({ accKey, accRaw + trailHyphen, u });
+            }
+        }
+
+        // Build candidate head spans from `rightWs` (skipping leading pure-digit margin line numbers)
+        std::vector<SpanCand> heads;
+        {
+            size_t startIdx = 0;
+            while (startIdx < rightWs.size()) {
+                const std::string k = foldOcrAlignKey(rightWs[startIdx].text);
+                bool hasLetter = false;
+                for (size_t p = 0; p < k.size(); ) {
+                    if (isUnicodeLetterCp(decodeUtf8Codepoint(k, p))) { hasLetter = true; break; }
+                }
+                if (!rightWs[startIdx].screenRect.empty() && hasLetter) break;
+                ++startIdx;
+            }
+            std::string accKey, accRaw;
+            RectI u{};
+            for (size_t i = startIdx; i < std::min(rightWs.size(), startIdx + 4); ++i) {
+                const auto& wb = rightWs[i];
+                if (wb.screenRect.empty()) break;
+                const std::string k = foldOcrAlignKey(wb.text);
+                if (k.empty()) break;
+                accKey += k;
+                accRaw += wb.text;
+                u = u.empty() ? wb.screenRect : RectI{
+                    std::min(u.left, wb.screenRect.left), std::min(u.top, wb.screenRect.top),
+                    std::max(u.right, wb.screenRect.right), std::max(u.bottom, wb.screenRect.bottom)
+                };
+                heads.push_back({ accKey, accRaw, u });
+            }
+        }
+        if (tails.empty() || heads.empty()) return false;
+
+        auto nearCursorOrHit = [&](const RectI& r) -> bool {
+            const int h = std::max(12, r.height());
+            if (r.contains(img.cursorX, img.cursorY, std::max(28, h * 2), std::max(16, h))) return true;
+            if (!hit.wordRect.empty() &&
+                r.right >= hit.wordRect.left - h && r.left <= hit.wordRect.right + h &&
+                r.bottom >= hit.wordRect.top - h && r.top <= hit.wordRect.bottom + h) {
+                return true;
+            }
+            return false;
+        };
+        if (!nearCursorOrHit(leftIsHoveredLine ? tails.front().rect : heads.front().rect)) return false;
+
+        // 1) Exact cross-line span join (e.g. "branch-" + "specific", or CJK "神经" + "网络")
+        for (const auto& t : tails) {
+            for (const auto& h : heads) {
+                if (t.key + h.key == wantKey) {
+                    const bool lTrailingHy = !t.raw.empty() && (t.raw.back() == '-' || t.raw.back() == '\xAD');
+                    const std::string lTok = lTrailingHy ? (t.key + "-") : t.key;
+                    outL = hit.fromDirectText
+                        ? alignHalfWith2x(leftWs, t.rect, lTok, leftIsHoveredLine, true)
+                        : tightenStandaloneBoxToInk(img, t.rect);
+                    outR = hit.fromDirectText
+                        ? alignHalfWith2x(rightWs, h.rect, h.key, !leftIsHoveredLine, true)
+                        : tightenStandaloneBoxToInk(img, h.rect);
+                    return !outL.empty() && !outR.empty();
+                }
+            }
+        }
+
+        // 2) Merged-box cross-line join (e.g. 1x OCR merged "ofbranch-" + "specific" -> "branch-specific")
+        const auto& t0 = tails.front();
+        const auto& h0 = heads.front();
+        if (wantKey.size() > h0.key.size() + 1 &&
+            wantKey.compare(wantKey.size() - h0.key.size(), h0.key.size(), h0.key) == 0) {
+            const std::string lWant = wantKey.substr(0, wantKey.size() - h0.key.size());
+            if (t0.key.size() > lWant.size() &&
+                t0.key.compare(t0.key.size() - lWant.size(), lWant.size(), lWant) == 0) {
+                const bool lTrailingHy = !t0.raw.empty() && (t0.raw.back() == '-' || t0.raw.back() == '\xAD');
+                const std::string lTok = lTrailingHy ? (lWant + "-") : lWant;
+                outL = alignHalfWith2x(leftWs, t0.rect, lTok, leftIsHoveredLine, true);
+                outR = alignHalfWith2x(rightWs, h0.rect, h0.key, !leftIsHoveredLine, hit.fromDirectText);
+                return !outL.empty() && !outR.empty();
+            }
+        }
+        if (wantKey.size() > t0.key.size() + 1 &&
+            wantKey.compare(0, t0.key.size(), t0.key) == 0) {
+            const std::string rWant = wantKey.substr(t0.key.size());
+            if (h0.key.size() > rWant.size() &&
+                h0.key.compare(0, rWant.size(), rWant) == 0) {
+                const bool lTrailingHy = !t0.raw.empty() && (t0.raw.back() == '-' || t0.raw.back() == '\xAD');
+                const std::string lTok = lTrailingHy ? (t0.key + "-") : t0.key;
+                outL = alignHalfWith2x(leftWs, t0.rect, lTok, leftIsHoveredLine, hit.fromDirectText);
+                outR = alignHalfWith2x(rightWs, h0.rect, rWant, !leftIsHoveredLine, true);
+                return !outL.empty() && !outR.empty();
+            }
+        }
+        return false;
+    };
+
+    if (!hit.nextLineWords.empty()) {
+        RectI outL{}, outR{};
+        if (matchAcrossPair(hit.lineWords, hit.nextLineWords, /*leftIsHoveredLine=*/true, outL, outR)) {
+            outPrimary = outL;
+            outExtra = { outR };
+            return true;
+        }
+    }
+    if (!hit.prevLineWords.empty()) {
+        RectI outL{}, outR{};
+        if (matchAcrossPair(hit.prevLineWords, hit.lineWords, /*leftIsHoveredLine=*/false, outL, outR)) {
+            outPrimary = outR;
+            outExtra = { outL };
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -225,9 +439,11 @@ HoverLookupOutcome runHoverLookupPipeline(
             attachSentenceContextToLocateHint(aiRes.sentence, locateWord, locHint);
             locHint.allowSyntheticFallback = true;
             out.refinedWordRect = locateWordRectAtCursor(img, locateWord, locHint);
+            out.hasRefinedHighlight = !out.refinedWordRect.empty();
 
             if (hooks && hooks->onStage1Ready) {
-                hooks->onStage1Ready(aiRes, &out.finalDict, /*headwordReplaced=*/true, out.refinedWordRect);
+                hooks->onStage1Ready(aiRes, &out.finalDict, /*headwordReplaced=*/true,
+                                     out.refinedWordRect, out.refinedExtraWordRects);
             }
             runPhase2AlignIfNeeded(cfg, /*runPhase2Align=*/true, cancelFlag, hooks, aiRes);
         }
@@ -242,6 +458,9 @@ HoverLookupOutcome runHoverLookupPipeline(
     stripMismatchedChineseDictForContext(initialDict, !hit.paragraphContext.empty() ? hit.paragraphContext : hit.sentence);
     if (!fromDirectHit && !hit.fromDirectText && img.valid() && !hit.wordRect.empty()) {
         hit.wordRect = refineOcrWordRectToInk(img, hit);
+        for (auto& er : hit.extraWordRects) {
+            if (!er.empty()) er = tightenStandaloneBoxToInk(img, er);
+        }
     }
     out.hit = hit;
     out.initialDict = initialDict;
@@ -354,18 +573,61 @@ HoverLookupOutcome runHoverLookupPipeline(
 
     auto tryRefineHighlightRect = [&](const std::string& screenWord) {
         if (screenWord.empty() ||
-            !shouldRefineHighlightRectForCorrection(hit.word, screenWord, hit.wordRect, hit.isProvisionalCjkChar)) {
+            !shouldRefineHighlightRectForCorrection(hit.word, screenWord, hit.wordRect,
+                                                    hit.isProvisionalCjkChar, !hit.extraWordRects.empty())) {
             return;
         }
-        RectI refinedRect = hit.fromDirectText
-            ? resolveDirectTextWordRect(hit.lineWords, screenWord, img.cursorX)
-            : RectI{};
+        OcrPickupOptions alignOpts;
+        alignOpts.sourceLanguages = cfg.sourceLanguages;
+        alignOpts.cancelFlag = cancelFlag;
+
+        RectI refinedRect{};
+        std::vector<RectI> refinedExtra;
+        bool matchedCrossLine = resolveCrossLineWordRects(
+            hit, screenWord, img, env.ocrEngine, alignOpts, refinedRect, refinedExtra);
+        if (!matchedCrossLine && !hit.fromDirectText && !hit.lineWords.empty() && img.valid()) {
+            OcrLineBox curLine;
+            curLine.words = hit.lineWords;
+            for (const auto& wb : hit.lineWords) {
+                if (wb.screenRect.empty()) continue;
+                if (curLine.screenRect.empty()) curLine.screenRect = wb.screenRect;
+                else {
+                    curLine.screenRect.left   = std::min(curLine.screenRect.left,   wb.screenRect.left);
+                    curLine.screenRect.top    = std::min(curLine.screenRect.top,    wb.screenRect.top);
+                    curLine.screenRect.right  = std::max(curLine.screenRect.right,  wb.screenRect.right);
+                    curLine.screenRect.bottom = std::max(curLine.screenRect.bottom, wb.screenRect.bottom);
+                }
+            }
+            refinedRect = alignWordToOcrLines(img, { curLine }, screenWord,
+                                              img.cursorX, img.cursorY, hit.wordRect, true);
+        }
+        if (refinedRect.empty() && env.ocrEngine && img.valid()) {
+            const RectI stripPx = computeSingleLineOcrStripPx(img, hit.wordRect, img.cursorX, img.cursorY);
+            const auto sharpLines = env.ocrEngine->recognizeLinesInRegion(
+                img, stripPx, /*upscale2x=*/true, prioritizeOcrOptionsForTextScript(alignOpts, screenWord));
+            refinedRect = alignWordToOcrLines(img, sharpLines, screenWord,
+                                              img.cursorX, img.cursorY, hit.wordRect, true);
+        }
+        if (refinedRect.empty() && !matchedCrossLine && hit.fromDirectText) {
+            refinedRect = resolveDirectTextWordRect(hit.lineWords, screenWord, img.cursorX);
+            if (!refinedRect.empty() && img.valid()) {
+                refinedRect = tightenStandaloneBoxToInk(img, refinedRect);
+            }
+        }
         if (refinedRect.empty() && img.valid()) {
             WordLocateHint locHint;
+            const std::string knownText = (hit.ocrContradictedByGlyphMatch && cjkMatch.valid && cjkMatch.isStrong)
+                ? cjkMatch.topCharUtf8
+                : (!hit.hoveredWordPart.empty() ? hit.hoveredWordPart : hit.word);
             if (!hit.wordRect.empty()) {
-                locHint.knownCharRect = hit.wordRect;
-                locHint.knownText = (hit.ocrContradictedByGlyphMatch && cjkMatch.valid && cjkMatch.isStrong)
-                    ? cjkMatch.topCharUtf8 : hit.word;
+                const std::string kSc = foldOcrAlignKey(screenWord);
+                const std::string kAnc = foldOcrAlignKey(knownText);
+                const bool anchorCompatible = !kSc.empty() && !kAnc.empty() &&
+                    (kSc == kAnc || kSc.find(kAnc) != std::string::npos || kAnc.find(kSc) != std::string::npos);
+                if (hit.wordRect.contains(img.cursorX, img.cursorY, 8, 8) || anchorCompatible) {
+                    locHint.knownCharRect = hit.wordRect;
+                    locHint.knownText = knownText;
+                }
             } else if (cjkMatch.valid && !cjkMatch.glyphScreenRect.empty()) {
                 locHint.knownCharRect = cjkMatch.glyphScreenRect;
                 if (cjkMatch.isStrong) locHint.knownText = cjkMatch.topCharUtf8;
@@ -380,12 +642,16 @@ HoverLookupOutcome runHoverLookupPipeline(
             locHint.allowSyntheticFallback = hit.wordRect.empty();
             refinedRect = locateWordRectAtCursor(img, screenWord, locHint);
         }
-        if (!refinedRect.empty() &&
+        const bool primaryChanged = !refinedRect.empty() &&
             (hit.wordRect.empty() || std::abs(refinedRect.left - hit.wordRect.left) >= 3 ||
              std::abs(refinedRect.right - hit.wordRect.right) >= 3 ||
              std::abs(refinedRect.top - hit.wordRect.top) >= 3 ||
-             std::abs(refinedRect.bottom - hit.wordRect.bottom) >= 3)) {
+             std::abs(refinedRect.bottom - hit.wordRect.bottom) >= 3);
+        const bool extraChanged = !refinedRect.empty() && rectListsDiffer(refinedExtra, hit.extraWordRects);
+        if (primaryChanged || extraChanged) {
+            out.hasRefinedHighlight = true;
             out.refinedWordRect = refinedRect;
+            out.refinedExtraWordRects = std::move(refinedExtra);
         }
     };
 
@@ -458,7 +724,7 @@ HoverLookupOutcome runHoverLookupPipeline(
 
     if (hooks && hooks->onStage1Ready) {
         hooks->onStage1Ready(aiRes, out.hasCorrectedDict ? &out.finalDict : nullptr,
-                             out.headwordReplaced, out.refinedWordRect);
+                             out.headwordReplaced, out.refinedWordRect, out.refinedExtraWordRects);
     }
     runPhase2AlignIfNeeded(cfg, runPhase2Align, cancelFlag, hooks, aiRes);
     out.ai = std::move(aiRes);

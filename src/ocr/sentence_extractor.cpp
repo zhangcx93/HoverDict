@@ -344,7 +344,8 @@ bool resolveUnspacedCursorSpan(const std::string& utf8,
 OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
                                      int cursorX, int cursorY, uint32_t dpi,
                                      const WordExistsFn& isKnownWord,
-                                     const OcrPickupOptions& opts) {
+                                     const OcrPickupOptions& opts,
+                                     const RectI& ocrBounds) {
     using namespace ocr_detail;
     OcrHit hit;
     if (lines.empty()) return hit;
@@ -665,7 +666,7 @@ OcrHit extractHoveredWordAndSentence(const std::vector<OcrLineBox>& lines,
     hit.wordRect = bestPick.wordRect;
     hit.lineWords = mergedLines[bestLine].words;
     extractParagraphAndSentence(mergedLines, bestLine, bestWord, cjkSpanStart, cjkSpanEnd,
-                                groupedCjk, targetByteHintInStartBox, cursorX, cursorY, isKnownWord, hit);
+                                groupedCjk, targetByteHintInStartBox, cursorX, cursorY, isKnownWord, hit, ocrBounds);
     return hit;
 }
 

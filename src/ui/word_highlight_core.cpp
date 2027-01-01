@@ -530,8 +530,55 @@ NaturalStrokeSpec buildNaturalStrokeSpec(const RectI& wordRect,
     return spec;
 }
 
+MultiStrokeLayout buildMultiStrokeLayout(const std::vector<RectI>& wordRects,
+                                         const RectI& monitorRect,
+                                         uint32_t dpi) {
+    MultiStrokeLayout out;
+    for (const auto& r : wordRects) {
+        if (r.empty()) continue;
+        NaturalStrokeSpec s = buildNaturalStrokeSpec(r, monitorRect, dpi);
+        if (s.valid) out.segments.push_back(std::move(s));
+    }
+    if (out.segments.empty()) return out;
+    std::sort(out.segments.begin(), out.segments.end(), [](const NaturalStrokeSpec& a, const NaturalStrokeSpec& b) {
+        return (a.surfaceTopPx != b.surfaceTopPx) ? (a.surfaceTopPx < b.surfaceTopPx) : (a.surfaceLeftPx < b.surfaceLeftPx);
+    });
+    int minL = out.segments[0].surfaceLeftPx, minT = out.segments[0].surfaceTopPx;
+    int maxR = minL + out.segments[0].surfaceWidthPx, maxB = minT + out.segments[0].surfaceHeightPx;
+    for (size_t i = 1; i < out.segments.size(); ++i) {
+        minL = std::min(minL, out.segments[i].surfaceLeftPx);
+        minT = std::min(minT, out.segments[i].surfaceTopPx);
+        maxR = std::max(maxR, out.segments[i].surfaceLeftPx + out.segments[i].surfaceWidthPx);
+        maxB = std::max(maxB, out.segments[i].surfaceTopPx + out.segments[i].surfaceHeightPx);
+    }
+    out.dpiScale = out.segments[0].dpiScale;
+    out.surfaceLeftPx = minL;
+    out.surfaceTopPx = minT;
+    out.surfaceWidthPx = std::max(1, maxR - minL);
+    out.surfaceHeightPx = std::max(1, maxB - minT);
+    out.surfaceWidthDip = static_cast<float>(out.surfaceWidthPx) / out.dpiScale;
+    out.surfaceHeightDip = static_cast<float>(out.surfaceHeightPx) / out.dpiScale;
+    for (auto& s : out.segments) {
+        const float dx = static_cast<float>(s.surfaceLeftPx - minL) / out.dpiScale;
+        const float dy = static_cast<float>(s.surfaceTopPx - minT) / out.dpiScale;
+        auto sh = [&](PointF& p) { p.x += dx; p.y += dy; };
+        sh(s.topStart); sh(s.topCtrl1); sh(s.topCtrl2); sh(s.topEnd); sh(s.rightCtrl);
+        sh(s.botEnd); sh(s.botCtrl1); sh(s.botCtrl2); sh(s.botStart); sh(s.leftCtrl);
+        sh(s.underlineStart); sh(s.underlineCtrl1); sh(s.underlineCtrl2); sh(s.underlineEnd);
+        s.wordLocalDip.left += dx; s.wordLocalDip.right += dx;
+        s.wordLocalDip.top += dy; s.wordLocalDip.bottom += dy;
+        s.inkLeftDip += dx; s.inkRightDip += dx;
+        s.surfaceLeftPx = minL; s.surfaceTopPx = minT;
+        s.surfaceWidthPx = out.surfaceWidthPx; s.surfaceHeightPx = out.surfaceHeightPx;
+        s.surfaceWidthDip = out.surfaceWidthDip; s.surfaceHeightDip = out.surfaceHeightDip;
+    }
+    out.valid = true;
+    return out;
+}
+
 RectI refineOcrWordRectToInk(const CapturedImage& img, const OcrHit& hit) {
-    if (!img.valid() || hit.wordRect.empty() || hit.word.empty()) return hit.wordRect;
+    const std::string& boxWord = !hit.hoveredWordPart.empty() ? hit.hoveredWordPart : hit.word;
+    if (!img.valid() || hit.wordRect.empty() || boxWord.empty()) return hit.wordRect;
 
     const float pxScale = std::max(1.0f, img.pixelScale);
     auto toPxRect = [&](const RectI& sr) -> RectI {
@@ -563,7 +610,7 @@ RectI refineOcrWordRectToInk(const CapturedImage& img, const OcrHit& hit) {
         if (wb.screenRect.contains(hitMidX, hitMidY, 2, 2) &&
             wb.screenRect.left <= hit.wordRect.left + 2 &&
             wb.screenRect.right >= hit.wordRect.right - 2) {
-            if (wb.text != hit.word) {
+            if (wb.text != boxWord) {
                 parentText = wb.text;
                 parentScreenRect = wb.screenRect;
                 isSubToken = true;
@@ -571,7 +618,7 @@ RectI refineOcrWordRectToInk(const CapturedImage& img, const OcrHit& hit) {
             break;
         }
     }
-    if (!isSubToken && !hit.rawToken.empty() && hit.rawToken != hit.word) {
+    if (!isSubToken && hit.hoveredWordPart.empty() && !hit.rawToken.empty() && hit.rawToken != hit.word) {
         parentText = hit.rawToken;
         isSubToken = true;
     }
@@ -682,7 +729,7 @@ RectI refineOcrWordRectToInk(const CapturedImage& img, const OcrHit& hit) {
 
     if (isSubToken && !parentText.empty()) {
         const std::string normParent = normalizeQuotesAndHyphens(parentText);
-        const std::string normWord = normalizeQuotesAndHyphens(hit.word);
+        const std::string normWord = normalizeQuotesAndHyphens(boxWord);
         const bool trMode = hasTurkishSpecificChars(normParent) || hasTurkishSpecificChars(normWord);
 
         // Compute cumulative calibrated em-width along `normParent`
