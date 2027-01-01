@@ -16,7 +16,7 @@ void SettingsWindow::setTtsPreviewCallbacks(PreviewTtsCallback onPreview,
 
 void SettingsWindow::openVoiceDropdownForQa() {
     if (!hwnd_) return;
-    scrollY_ = targetScrollY_ = maxScrollY_;
+    scroll_.reset(scroll_.maxScroll);
     positionNativeEdits();
     const VoiceBarLayout& vb = (activeTab_ == Tab::Languages) ? langLay_.voiceBar : aiLay_.voiceBar;
     const RectF anchor = !vb.presetsBtn.empty() ? vb.presetsBtn : vb.picker.control;
@@ -25,7 +25,7 @@ void SettingsWindow::openVoiceDropdownForQa() {
 
 void SettingsWindow::openGeminiTransDropdownForQa() {
     if (!hwnd_ || aiLay_.fGeminiTransPicker.control.empty()) return;
-    scrollY_ = targetScrollY_ = 0.0f;
+    scroll_.reset(0.0f);
     positionNativeEdits();
     openDropdown(DropdownKind::GeminiTransModel, aiLay_.fGeminiTransPicker.control);
 }
@@ -203,8 +203,9 @@ void SettingsWindow::openVoiceDropdown(const RectF& anchorDocRect) {
         });
     }
 
-    RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_,
-                     anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
+    const float effScrollY = scroll_.snappedDip(dpiScale_);
+    RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - effScrollY,
+                     anchorDocRect.right, anchorDocRect.bottom - effScrollY };
     dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
     dropdown_.open(tag, std::move(items), anchorWin,
                    sidebarW_ + 10.0f, clientW_ - 14.0f, kHeaderH, clientH_ - kFooterH - 6.0f,
@@ -236,8 +237,9 @@ void SettingsWindow::openTtsSpeedDropdown(const RectF& anchorDocRect) {
             false
         });
     }
-    RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_,
-                     anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
+    const float effScrollY = scroll_.snappedDip(dpiScale_);
+    RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - effScrollY,
+                     anchorDocRect.right, anchorDocRect.bottom - effScrollY };
     dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
     dropdown_.open(tag, std::move(items), anchorWin,
                    sidebarW_ + 10.0f, clientW_ - 14.0f, kHeaderH, clientH_ - kFooterH - 6.0f,
@@ -266,8 +268,9 @@ void SettingsWindow::openTtsStyleDropdown(const RectF& anchorDocRect) {
             false
         });
     }
-    RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_,
-                     anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
+    const float effScrollY = scroll_.snappedDip(dpiScale_);
+    RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - effScrollY,
+                     anchorDocRect.right, anchorDocRect.bottom - effScrollY };
     dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
     dropdown_.open(tag, std::move(items), anchorWin,
                    sidebarW_ + 10.0f, clientW_ - 14.0f, kHeaderH, clientH_ - kFooterH - 6.0f,

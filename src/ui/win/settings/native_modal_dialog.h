@@ -108,8 +108,7 @@ protected:
     POINT lastMouseClientPx_{ -99999, -99999 };
     platform::win32::WindowFrameDriver frameDriver_;
     float* scrollTargetPtr_ = nullptr;
-    float scrollMaxY_ = 0.0f;
-    float targetScrollY_ = 0.0f;
+    ui::SmoothScroller modalScroll_;
     ui::D2DSurface surface_;
 };
 

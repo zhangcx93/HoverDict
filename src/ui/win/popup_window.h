@@ -67,6 +67,8 @@ public:
     void toggleSentenceSpeak();
 
     void hide() override;
+    void hideImmediate() override;
+    void finishDismissIfFading() override;
     void setPinned(bool pinned);
     void togglePin();
     bool isPinned() const override { return pinned_; }
@@ -79,6 +81,8 @@ public:
 
     // QA / diagnostic helpers
     void finishAnimationsNow();
+    float fadeAlphaForQa() const { return fadeAlpha_; }
+    bool isFadingOutForQa() const { return !visible_ && fadePhase_ == FadePhase::FadingOut; }
     std::string displayedHeadword() const { return dict_.headword.empty() ? dict_.queriedWord : dict_.headword; }
     std::string displayedPhonetic() const;
     std::string displayedLemma() const { return dict_.lemma; }
@@ -137,6 +141,9 @@ private:
     bool anyHoverActive() const;
     void toggleLemmaView();
     void toggleDictBlockExpand(size_t blockIndex);
+    void resetDismissState();
+    void setLayeredClickThrough(bool enable);
+    void completeFadeOut();
     void requestVsyncRepaint();
     bool tickAnimation(const ui::FrameTime& ft);
     float scrollConvergenceEpsDip() const;
@@ -211,10 +218,17 @@ private:
     std::chrono::steady_clock::time_point aiRevealStart_;
     static constexpr float kAiRevealDurationMs = 250.0f;
 
+    enum class FadePhase : uint8_t { Hidden = 0, FadingIn, Steady, FadingOut };
+    static constexpr float kFadeInDurationMs = 115.0f;
+    static constexpr float kFadeOutDurationMs = 95.0f;
+    FadePhase fadePhase_ = FadePhase::Hidden;
     float fadeAlpha_ = 0.0f;
-    std::chrono::steady_clock::time_point showTime_;
-    float scrollY_ = 0.0f, targetScrollY_ = 0.0f, maxScrollY_ = 0.0f, scrollCueAlpha_ = 0.0f;
-    float scrollSmoothRate_ = 22.0f;
+    float fadeStartAlpha_ = 0.0f;
+    float fadeDurationMs_ = kFadeInDurationMs;
+    std::chrono::steady_clock::time_point fadePhaseStart_{};
+    bool clickThroughApplied_ = false;
+    ui::SmoothScroller scroll_;
+    float scrollCueAlpha_ = 0.0f;
     float shimmerPhase_ = 0.0f, speakPulse_ = 0.0f;
     SpeakerController speaker_;
     bool copiedToastActive_ = false;
@@ -247,6 +261,8 @@ private:
 
     ui::D2DSurface surf_;
     Microsoft::WRL::ComPtr<IDWriteRenderingParams> textRenderParams_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> scratchBrush_;
+    ID2D1RenderTarget* scratchBrushRt_ = nullptr;
     ui::DictTextFormats dictFmt_;
 
     Microsoft::WRL::ComPtr<IDWriteTextLayout> layHeadword_, layLemma_, layPhonetic_, layTags_, layEmptyHint_;

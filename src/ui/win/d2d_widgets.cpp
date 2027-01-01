@@ -2,6 +2,7 @@
 #include "common/i18n.h"
 #include "common/utf8.h"
 
+#include <commctrl.h>
 #include <commdlg.h>
 #include <algorithm>
 #include <cmath>
@@ -292,13 +293,38 @@ void UiPainter::drawLabeledInput(const LabeledField& field, HWND editHwnd, const
 
 void UiPainter::drawInputFrame(const RectF& r, HWND editHwnd,
                                bool enabled, const wchar_t* suffix) const {
-    bool focused = (enabled && editHwnd && GetFocus() == editHwnd);
+    const bool hwndVis = (editHwnd != nullptr && IsWindowVisible(editHwnd) != FALSE);
+    const bool focused = (enabled && editHwnd != nullptr && GetFocus() == editHwnd);
     drawBox(r, kRadiusControl, enabled ? br.input.Get() : br.inputDisabled.Get(),
             focused ? br.accent.Get() : (enabled ? br.inputBorder.Get() : br.div.Get()),
             focused ? 1.5f : 1.0f);
+    float rightReserve = 10.0f;
     if (suffix && *suffix) {
         drawVCentered(suffix, text::caption(), { r.right - 34.0f, r.top, r.right - 10.0f, r.bottom },
                       br.muted.Get(), DWRITE_TEXT_ALIGNMENT_TRAILING);
+        rightReserve = 36.0f;
+    }
+    if (editHwnd && !hwndVis && r.width() > 24.0f) {
+        const RectF textR{ r.left + 10.0f, r.top, std::max(r.left + 14.0f, r.right - rightReserve), r.bottom };
+        const int len = GetWindowTextLengthW(editHwnd);
+        if (len > 0) {
+            std::wstring txt;
+            if ((GetWindowLongW(editHwnd, GWL_STYLE) & ES_PASSWORD) != 0) {
+                wchar_t pwCh = static_cast<wchar_t>(SendMessageW(editHwnd, EM_GETPASSWORDCHAR, 0, 0));
+                if (pwCh == 0) pwCh = L'\x25CF';
+                txt.assign(static_cast<size_t>(len), pwCh);
+            } else {
+                txt.resize(static_cast<size_t>(len));
+                GetWindowTextW(editHwnd, txt.data(), len + 1);
+            }
+            drawVCentered(txt, text::body(), textR, enabled ? br.primary.Get() : br.disabled.Get());
+        } else {
+            wchar_t cueBuf[256]{};
+            if (SendMessageW(editHwnd, EM_GETCUEBANNER, reinterpret_cast<WPARAM>(cueBuf),
+                             static_cast<LPARAM>(std::size(cueBuf))) && cueBuf[0] != L'\0') {
+                drawVCentered(cueBuf, text::body(), textR, enabled ? br.muted.Get() : br.disabled.Get());
+            }
+        }
     }
 }
 

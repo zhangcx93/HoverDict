@@ -9,6 +9,7 @@ namespace hoverdict {
 
 namespace {
 constexpr UINT WM_APP_MODAL_VSYNC = WM_APP + 62;
+constexpr UINT_PTR kModalFallbackAnimTimerId = 1062;
 } // namespace
 
 NativeModalDialogBase::~NativeModalDialogBase() {
@@ -72,15 +73,16 @@ bool NativeModalDialogBase::tickAnimation(const ui::FrameTime& ft) {
     if (!hwnd_) return false;
     bool keepRunning = false;
     if (scrollTargetPtr_) {
-        const float prevScroll = *scrollTargetPtr_;
-        targetScrollY_ = std::clamp(targetScrollY_, 0.0f, scrollMaxY_);
-        keepRunning = ui::stepSmoothValue(*scrollTargetPtr_, targetScrollY_, ft.dt, 30.0f, 0.35f / std::max(1.0f, dpiScale_));
-        if (*scrollTargetPtr_ != prevScroll) {
+        modalScroll_.value = *scrollTargetPtr_;
+        keepRunning = modalScroll_.step(ft.dt, dpiScale_);
+        const float nextSnap = modalScroll_.snappedDip(dpiScale_);
+        if (nextSnap != *scrollTargetPtr_ || !keepRunning) {
+            *scrollTargetPtr_ = keepRunning ? modalScroll_.value : modalScroll_.target;
             onComputeLayout();
             onPositionEdits();
         }
     }
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN);
     return keepRunning;
 }
 
@@ -88,13 +90,14 @@ bool NativeModalDialogBase::applyScrollWheel(float& scrollY, float maxScrollY, i
     if (maxScrollY <= 0.5f) return false;
     const float lineH = std::max(14.0f, step / 2.2f);
     const float stepDip = platform::win32::querySystemWheelScrollDip(delta, lineH, lineH * 16.0f);
-    if (frameDriver_.isVsyncReady() && hwnd_) {
-        const float base = (frameDriver_.isAnimating() && scrollTargetPtr_ == &scrollY) ? targetScrollY_ : scrollY;
-        const float next = std::clamp(base - stepDip, 0.0f, maxScrollY);
-        if (std::fabs(next - scrollY) <= 0.01f && std::fabs(next - targetScrollY_) <= 0.01f) return false;
+    if (hwnd_) {
+        if (!frameDriver_.isAnimating() || scrollTargetPtr_ != &scrollY) {
+            modalScroll_.reset(scrollY);
+        }
+        modalScroll_.syncMax(maxScrollY, frameDriver_.isAnimating());
+        if (!modalScroll_.addStep(-stepDip, delta)) return false;
+        if (editHost_.hasFocusedEdit()) editHost_.blurActive();
         scrollTargetPtr_ = &scrollY;
-        scrollMaxY_ = maxScrollY;
-        targetScrollY_ = next;
         frameDriver_.requestAnimation();
         return false;
     }
@@ -107,6 +110,7 @@ bool NativeModalDialogBase::applyScrollWheel(float& scrollY, float maxScrollY, i
 void NativeModalDialogBase::relayoutAndRepaint() {
     frameDriver_.cancelAnimation();
     scrollTargetPtr_ = nullptr;
+    modalScroll_.reset();
     hoveredTargetIdx_ = -1;
     onComputeLayout();
     onPositionEdits();
@@ -193,7 +197,7 @@ bool NativeModalDialogBase::createModalWindow(HINSTANCE hInst,
         return false;
     }
 
-    frameDriver_.attach(hwnd_, WM_APP_MODAL_VSYNC, 0);
+    frameDriver_.attach(hwnd_, WM_APP_MODAL_VSYNC, 0, kModalFallbackAnimTimerId, true);
     frameDriver_.updateTargetMonitor();
     ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
@@ -270,6 +274,15 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
             frameDriver_.handleVsync([this](const ui::FrameTime& ft) { return tickAnimation(ft); });
             return 0;
 
+        case WM_TIMER:
+            if (frameDriver_.handleTimer(
+                    wParam,
+                    [this](const ui::FrameTime& ft) { return tickAnimation(ft); },
+                    [](size_t) {})) {
+                return 0;
+            }
+            break;
+
         case WM_DPICHANGED:
             ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,
                                 [this]() { relayoutAndRepaint(); });
@@ -334,10 +347,33 @@ LRESULT NativeModalDialogBase::handleMessage(UINT msg, WPARAM wParam, LPARAM lPa
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
-                SetCursor(LoadCursorW(nullptr, hoveredTargetIdx_ >= 0 ? IDC_HAND : IDC_ARROW));
+                bool hand = (hoveredTargetIdx_ >= 0);
+                bool ibeam = false;
+                if (!hand) {
+                    POINT pt{};
+                    if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
+                        ibeam = (editHost_.hitTestClientPx(pt.x, pt.y) != nullptr);
+                    }
+                }
+                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : (ibeam ? IDC_IBEAM : IDC_ARROW)));
                 return TRUE;
             }
             break;
+
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN: {
+            const float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
+            const float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
+            if (!onOverlayMouseMove(x, y) && hoveredTargetIdx_ < 0) {
+                if (editHost_.handleMouseDownClientPx(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), msg, wParam)) {
+                    return 0;
+                }
+            }
+            if (msg == WM_LBUTTONDOWN && !onOverlayMouseMove(x, y)) {
+                editHost_.blurActive();
+            }
+            break;
+        }
 
         case WM_LBUTTONUP: {
             float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;

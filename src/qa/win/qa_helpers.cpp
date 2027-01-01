@@ -235,6 +235,7 @@ HoverLookupOutcome runHoverLookupForQa(QaAppContext& ctx,
                                        const std::string& targetLang,
                                        bool runAi,
                                        CapturedImage& outImg) {
+    ctx.popup.finishDismissIfFading();
     outImg = {};
     if (!ctx.capture.captureAroundCursor(screenX, screenY, outImg)) return {};
 
@@ -311,11 +312,14 @@ void runLiveInteractionSmokeQa(QaAppContext& ctx, Reporter& rep, const std::wstr
 
         ctx.lookup.onHoldTriggeredAt(wx, wy);
         for (int i = 0; i < 120 && !ctx.popup.isVisible(); ++i) {
-            pumpMessages(20);
+            pumpMessages(5);
         }
+        const float initialFadeAlpha = ctx.popup.fadeAlphaForQa();
+        pumpMessages(145);
+        const float settledFadeAlpha = ctx.popup.fadeAlphaForQa();
         ctx.popup.finishAnimationsNow();
         ctx.wordHighlight.finishAnimationsNow();
-        pumpMessages(30);
+        pumpMessages(20);
 
         const bool popupVis = ctx.popup.isVisible() && IsWindowVisible(ctx.popup.hwnd()) != FALSE;
         const std::string hw = toLowerAscii(ctx.popup.displayedHeadword());
@@ -324,16 +328,26 @@ void runLiveInteractionSmokeQa(QaAppContext& ctx, Reporter& rep, const std::wstr
         const bool snapOk = popupVis && ctx.popup.saveCardSnapshotPng(outDir + L"\\qa_smoke_hover_popup.png", 0xECEFF4);
 
         ctx.lookup.onPopupDismissed(true);
-        ctx.popup.hide();
+        const bool logicalHiddenImmediate = !ctx.popup.isVisible();
+        const bool fadingOutStarted = ctx.popup.isFadingOutForQa() && IsWindowVisible(ctx.popup.hwnd()) != FALSE;
+        const LRESULT fadeHitTest = SendMessageW(ctx.popup.hwnd(), WM_NCHITTEST, 0, MAKELPARAM(wx, wy));
+        const bool fadeClickThrough = (fadeHitTest == HTTRANSPARENT);
+        pumpMessages(145);
+        const bool fadeOutCompleted = !ctx.popup.isFadingOutForQa() && IsWindowVisible(ctx.popup.hwnd()) == FALSE;
+        const bool fadeCurveOk = (initialFadeAlpha < 0.75f && settledFadeAlpha >= 0.98f &&
+                                  logicalHiddenImmediate && fadingOutStarted && fadeClickThrough && fadeOutCompleted);
+
+        ctx.popup.hideImmediate();
         ctx.wordHighlight.hideImmediate();
         textWnd.destroy();
         if (ctx.applyConfig) ctx.applyConfig(origCfg);
         pumpMessages(40);
 
         rep.check("Live end-to-end hover lookup orchestrator -> ScreenCapture + WinRT OCR + Popup + WordHighlight",
-                  created && popupVis && dictOk && hlVis && snapOk,
+                  created && popupVis && dictOk && hlVis && snapOk && fadeCurveOk,
                   "hw='" + hw + "' popupVis=" + std::to_string(popupVis) +
-                  " dict=" + std::to_string(dictOk) + " hlVis=" + std::to_string(hlVis));
+                  " dict=" + std::to_string(dictOk) + " hlVis=" + std::to_string(hlVis) +
+                  " fade=" + std::to_string(fadeCurveOk));
     }
 
     // 2) Real end-to-end Settings DropdownOverlay child HWND mouse-click -> draft mutation -> dirty Save & Apply.
@@ -379,6 +393,25 @@ void runLiveInteractionSmokeQa(QaAppContext& ctx, Reporter& rep, const std::wstr
         const std::string pickedOpt = ctx.settings.draftConfigForQa().ai.geminiTranslateOption;
         const bool mutatedDraft = (!pickedOpt.empty() && pickedOpt != "gemini-4-live-translate");
         const bool dirtyAfterClick = ctx.settings.hasPendingChanges();
+
+        // Verify On-Focus NativeEditHost: unfocused API key renders in D2D (no child EDIT HWND),
+        // clicking activates & focuses the native EDIT, and wheel scrolling blurs it cleanly back to D2D.
+        const bool d2dAtRest = !ctx.settings.isCloudApiKeyNativeFocusedForQa() &&
+                               ctx.settings.isCloudApiKeyVisibleForQa();
+        POINT keyPt{};
+        bool focusedOnClick = false, blurredOnScroll = false;
+        if (ctx.settings.cloudApiKeyCenterClientPtForQa(keyPt)) {
+            const LPARAM keyLp = MAKELPARAM(keyPt.x, keyPt.y);
+            SendMessageW(ctx.settings.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, keyLp);
+            SendMessageW(ctx.settings.hwnd(), WM_LBUTTONUP, 0, keyLp);
+            pumpMessages(20);
+            focusedOnClick = ctx.settings.isCloudApiKeyNativeFocusedForQa();
+            SendMessageW(ctx.settings.hwnd(), WM_MOUSEWHEEL, MAKEWPARAM(0, -120), MAKELPARAM(450, 350));
+            pumpMessages(80);
+            blurredOnScroll = !ctx.settings.isCloudApiKeyNativeFocusedForQa();
+        }
+        const bool editScrollSyncOk = d2dAtRest && focusedOnClick && blurredOnScroll;
+
         const bool savedOk = ctx.settings.clickSaveForQa() && appliedCount == 1 &&
                              appliedCfg.ai.geminiTranslateOption == pickedOpt &&
                              !ctx.settings.hasPendingChanges();
@@ -386,10 +419,11 @@ void runLiveInteractionSmokeQa(QaAppContext& ctx, Reporter& rep, const std::wstr
         pumpMessages(50);
 
         rep.check("Live Settings DropdownOverlay HWND mouse-click -> draft update -> dirty Save & Apply",
-                  cleanBefore && overlayOpen && snapOpen && closedAfterClick && mutatedDraft && dirtyAfterClick && savedOk,
+                  cleanBefore && overlayOpen && snapOpen && closedAfterClick && mutatedDraft &&
+                  dirtyAfterClick && editScrollSyncOk && savedOk,
                   "open=" + std::to_string(overlayOpen) + " closed=" + std::to_string(closedAfterClick) +
-                  " picked='" + pickedOpt + "' dirty=" + std::to_string(dirtyAfterClick) +
-                  " saved=" + std::to_string(savedOk));
+                  " picked='" + pickedOpt + "' editSync=" + std::to_string(editScrollSyncOk) +
+                  " dirty=" + std::to_string(dirtyAfterClick) + " saved=" + std::to_string(savedOk));
     }
 }
 

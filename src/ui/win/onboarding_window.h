@@ -4,6 +4,7 @@
 #include "common/i18n.h"
 #include "common/types.h"
 #include "dict/dict_downloader.h"
+#include "platform/win/window_driver_win.h"
 #include "ui/win/d2d_widgets.h"
 #include "ui/win/settings/dict_catalog_dialog.h"
 #include "ui/win/settings/settings_widgets.h"
@@ -72,6 +73,7 @@ private:
     };
 
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+    bool tickAnimation(const ui::FrameTime& ft);
     const HitRegion* findHit(float x, float y, bool forClick) const;
     bool isHov(HitKind k, int idx = -1, const std::string& id = "") const;
 
@@ -158,7 +160,9 @@ private:
     RectF targetDropRect_{};
     int targetDropHover_ = -1;
 
-    float scrollY_ = 0.0f, maxScrollY_ = 0.0f, docHeight_ = 0.0f;
+    float docHeight_ = 0.0f;
+    ui::SmoothScroller scroll_;
+    platform::win32::WindowFrameDriver frameDriver_;
     std::vector<HitRegion> hits_;
     HitKind hoverKind_ = HitKind::None;
     int hoverIndex_ = -1;

@@ -40,23 +40,17 @@ void MainWindow::resetPillHoverState() {
     syncPillDeleteRevealTimer(-1);
 }
 
-void MainWindow::scrollHistoryRailBy(float delta) {
-    targetHistoryScrollX_ = std::clamp(targetHistoryScrollX_ + delta, 0.0f, historyMaxScrollX_);
-    if (frameDriver_.isVsyncReady()) {
+void MainWindow::scrollHistoryRailBy(float delta, int rawWheelDelta) {
+    if (railScroll_.addStep(delta, rawWheelDelta)) {
         frameDriver_.requestAnimation();
-    } else {
-        historyScrollX_ = targetHistoryScrollX_;
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-        refreshHoverAtCursor();
     }
 }
 
 void MainWindow::syncHistoryPills() {
     if (!cfg_.historyEnabled || !history_ || history_->empty()) {
         pillSnapshots_.clear();
-        historyScrollX_ = 0.0f;
-        targetHistoryScrollX_ = 0.0f;
-        historyMaxScrollX_ = 0.0f;
+        railScroll_.reset();
+        railScroll_.maxScroll = 0.0f;
         return;
     }
     std::unordered_map<uint64_t, PillSnapshot> prevById;
@@ -99,8 +93,7 @@ void MainWindow::onHistoryUpdated(uint64_t affectedId, bool scrollRailToStart) {
     if (!history_) return;
     syncHistoryPills();
     if (scrollRailToStart) {
-        historyScrollX_ = 0.0f;
-        targetHistoryScrollX_ = 0.0f;
+        railScroll_.reset();
     }
     if (affectedId != 0 && selectedHistoryId_ == affectedId && hasDisplay_) {
         selectHistoryItem(affectedId, false);
@@ -123,8 +116,7 @@ void MainWindow::clearDisplayState() {
     currentLookupCount_ = 0;
     currentContexts_.clear();
     currentTimestampMs_ = 0;
-    scrollY_ = 0.0f;
-    targetScrollY_ = 0.0f;
+    scroll_.reset();
     activeEncounterSpeakerIdx_ = -1;
     speaker_.reset();
     rebuildContentLayouts();
@@ -151,8 +143,7 @@ void MainWindow::selectHistoryItem(uint64_t id, bool resetScroll) {
     ai_ = hasAi_ ? item->ai : AiExplainResult{};
     dict_ = DictEntry{};
     if (resetScroll) {
-        scrollY_ = 0.0f;
-        targetScrollY_ = 0.0f;
+        scroll_.reset();
     }
     copiedToast_ = false;
     frameDriver_.disarmDeadline(kDeadlineCopiedToast);
@@ -188,8 +179,7 @@ void MainWindow::clearAllHistory() {
     clearSearchEditSilently();
     clearDisplayState();
     syncHistoryPills();
-    historyScrollX_ = 0.0f;
-    targetHistoryScrollX_ = 0.0f;
+    railScroll_.reset();
     resetPillHoverState();
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -219,11 +209,11 @@ void MainWindow::handleRailMouseDown(float x, float y) {
         railDownPillId_ = histPills_[static_cast<size_t>(pill)].id;
         railDownPillDel_ = pillDel;
     }
-    if (!pillDel && historyMaxScrollX_ > 0.5f) {
+    if (!pillDel && railScroll_.maxScroll > 0.5f) {
         railPointerDown_ = true;
         railDragging_ = false;
         railDragStartX_ = x;
-        railDragStartScrollX_ = historyScrollX_;
+        railDragStartScrollX_ = railScroll_.value;
         SetCapture(hwnd_);
     }
 }
@@ -234,8 +224,7 @@ bool MainWindow::handleRailMouseMove(float x) {
     if (!railDragging_ && std::fabs(dx) > 5.0f) railDragging_ = true;
     if (!railDragging_) return false;
 
-    historyScrollX_ = std::clamp(railDragStartScrollX_ - dx, 0.0f, historyMaxScrollX_);
-    targetHistoryScrollX_ = historyScrollX_;
+    railScroll_.reset(std::clamp(railDragStartScrollX_ - dx, 0.0f, railScroll_.maxScroll));
     hoveredPillIdx_ = -1;
     hoveredPillDelete_ = false;
     syncPillDeleteRevealTimer(-1);
@@ -277,13 +266,12 @@ void MainWindow::drawHistoryRail(ID2D1RenderTarget* rt, const ui::UiPalette& pal
         totalW += pillSnapshots_[i].widthDip;
     }
 
-    historyMaxScrollX_ = std::max(0.0f, totalW - railW);
-    if (historyScrollX_ > historyMaxScrollX_) historyScrollX_ = historyMaxScrollX_;
-    if (targetHistoryScrollX_ > historyMaxScrollX_) targetHistoryScrollX_ = historyMaxScrollX_;
+    railScroll_.syncMax(std::max(0.0f, totalW - railW), frameDriver_.isAnimating() || railDragging_);
 
     rt->PushAxisAlignedClip(D2D1::RectF(railLeft, topY, railRight, topY + kRailH), D2D1_ANTIALIAS_MODE_ALIASED);
 
-    float x = railLeft - historyScrollX_;
+    const float effRailX = railScroll_.snappedDip(dpiScale_);
+    float x = railLeft - effRailX;
     for (size_t i = 0; i < pillSnapshots_.size(); ++i) {
         const auto& p = pillSnapshots_[i];
         const float pw = p.widthDip;
@@ -338,10 +326,10 @@ void MainWindow::drawHistoryRail(ID2D1RenderTarget* rt, const ui::UiPalette& pal
         x += pw + kPillGap;
     }
 
-    if (historyScrollX_ > 1.5f) {
+    if (effRailX > 1.5f) {
         drawRailEdgeFade(rt, { railLeft, topY, railLeft + 22.0f, topY + kRailH }, pal.canvasBg, true);
     }
-    if (historyScrollX_ < historyMaxScrollX_ - 1.5f) {
+    if (effRailX < railScroll_.maxScroll - 1.5f) {
         drawRailEdgeFade(rt, { railRight - 26.0f, topY, railRight, topY + kRailH }, pal.canvasBg, false);
     }
 

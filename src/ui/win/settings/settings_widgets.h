@@ -178,7 +178,8 @@ private:
     std::vector<Slot> slots_;
 };
 
-// Reusable Win32 child EDIT control manager: creation, subclassing, DPI font, theme brushes, layout.
+// Reusable Win32 child EDIT control manager: D2D renders unfocused/scrolling fields atomically
+// in the parent backbuffer while the native Win32 EDIT HWND materializes seamlessly on focus.
 class NativeEditHost {
 public:
     struct Callbacks {
@@ -210,21 +211,40 @@ public:
                float clipTop = -1e9f,
                float clipBot = 1e9f) const;
 
+    bool isFieldVisible(HWND h) const;
+    HWND hitTestClientPx(int mxPx, int myPx) const;
+    bool handleMouseDownClientPx(int mxPx, int myPx, UINT mouseMsg, WPARAM wParam) const;
+    bool focus(HWND h, bool selectAll = false) const;
     bool focusAt(std::initializer_list<std::pair<RectF, HWND>> fields, float x, float yDoc) const;
+    void blurActive() const;
+    bool hasFocusedEdit() const;
     void destroyEdits();
     void resetResources();
 
 private:
     struct EditSlot {
         HWND hwnd = nullptr;
+        std::wstring cue;
         bool known = false;
         bool visible = false;
+        bool logicalVisible = false;
         bool enabled = true;
+        float dpiScale = 1.0f;
+        float rightReserve = 10.0f;
+        float clipTop = -1e9f;
+        float clipBot = 1e9f;
+        RectF viewRect{};
         int x = 0;
         int y = 0;
         int w = 0;
         int h = 0;
     };
+
+    EditSlot* findSlot(HWND h) const;
+    void computeChildPixels(const EditSlot& slot, int& outX, int& outY, int& outW, int& outH) const;
+    void materializeSlot(EditSlot& slot) const;
+    void hideSlotHwnd(EditSlot& slot, bool useBatch) const;
+    void cycleTabFocus(HWND currentHwnd, bool reverse) const;
 
     static LRESULT CALLBACK subProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                     UINT_PTR uid, DWORD_PTR refData);

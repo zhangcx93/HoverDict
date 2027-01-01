@@ -41,6 +41,8 @@ public:
 
     virtual void speakWord() = 0;
     virtual void hide() = 0;
+    virtual void hideImmediate() { hide(); }
+    virtual void finishDismissIfFading() {}
     virtual bool isPinned() const = 0;
 };
 

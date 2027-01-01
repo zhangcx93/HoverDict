@@ -437,15 +437,15 @@ void MainWindow::renderToDC(HDC targetDc, const RECT* clipPx) {
     if (!pillSnapshots_.empty()) {
         drawHistoryRail(rt, pal, br, uiLang, kHeaderH, W);
     } else {
-        historyScrollX_ = 0.0f;
-        targetHistoryScrollX_ = 0.0f;
-        historyMaxScrollX_ = 0.0f;
+        railScroll_.reset();
+        railScroll_.maxScroll = 0.0f;
     }
     rt->DrawLine(D2D1::Point2F(0.0f, bodyTop), D2D1::Point2F(W, bodyTop), br.div.Get(), 1.0f);
 
     // ---- 4) FULL-WIDTH SCROLLABLE DETAIL PANE ----
+    float effScrollY = scroll_.snappedDip(dpiScale_);
     rt->PushAxisAlignedClip(D2D1::RectF(0.0f, bodyTop + 1.0f, W, bodyBottom), D2D1_ANTIALIAS_MODE_ALIASED);
-    rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scrollY_));
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -effScrollY));
 
     lemmaChipRect_ = wordSpeakerRect_ = copyResultRect_ = sentSpeakerRect_ =
         setupGuideBtnRect_ = adminGameBtnRect_ = generateAiBtnRect_ = {};
@@ -502,17 +502,16 @@ void MainWindow::renderToDC(HDC targetDc, const RECT* clipPx) {
 
     const float contentBottomY = y + 14.0f;
     float viewH = std::max(1.0f, bodyBottom - bodyTop);
-    maxScrollY_ = std::max(0.0f, (contentBottomY - bodyTop) - viewH);
-    if (scrollY_ > maxScrollY_) scrollY_ = maxScrollY_;
-    if (targetScrollY_ > maxScrollY_) targetScrollY_ = maxScrollY_;
+    scroll_.syncMax(std::max(0.0f, (contentBottomY - bodyTop) - viewH), frameDriver_.isAnimating());
+    effScrollY = scroll_.snappedDip(dpiScale_);
 
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
     rt->PopAxisAlignedClip();
 
-    if (maxScrollY_ > 1.0f) {
+    if (scroll_.maxScroll > 1.0f) {
         float trackTop = bodyTop + 8.0f, trackH = std::max(24.0f, viewH - 16.0f);
         float thumbH = std::max(28.0f, trackH * (viewH / (contentBottomY - bodyTop)));
-        float thumbY = trackTop + (scrollY_ / maxScrollY_) * (trackH - thumbH);
+        float thumbY = trackTop + (effScrollY / scroll_.maxScroll) * (trackH - thumbH);
         drawRoundedBox(rt, { W - 7.5f, thumbY, W - 3.5f, thumbY + thumbH }, 2.0f, br.scrollThumb.Get());
     }
 

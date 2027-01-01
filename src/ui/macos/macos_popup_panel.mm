@@ -447,6 +447,14 @@ struct MacPopupPresenter::Impl {
     bool streamingHeightLerp = false;
     float aiRevealProgress = 1.0f;
     CFTimeInterval aiRevealStartSec = 0.0;
+    enum class FadePhase : uint8_t { Hidden = 0, FadingIn, Steady, FadingOut };
+    static constexpr CFTimeInterval kFadeInDurationSec = 0.115;
+    static constexpr CFTimeInterval kFadeOutDurationSec = 0.095;
+    FadePhase fadePhase = FadePhase::Hidden;
+    float fadeAlpha = 0.0f;
+    float fadeStartAlpha = 0.0f;
+    CFTimeInterval fadeDurationSec = kFadeInDurationSec;
+    CFTimeInterval fadeStartSec = 0.0;
     float speakPulse = 0.0f;
     float lastHeaderScrollHairlineAlpha = 0.0f;
     CFTimeInterval lastTickSec = 0.0;
@@ -1066,12 +1074,38 @@ struct MacPopupPresenter::Impl {
         return true;
     }
 
+    void beginShowFade() {
+        fadePhase = FadePhase::FadingIn;
+        fadeAlpha = fadeStartAlpha = 0.06f;
+        fadeDurationSec = kFadeInDurationSec;
+        fadeStartSec = CACurrentMediaTime();
+        if (panel) {
+            panel.ignoresMouseEvents = NO;
+            panel.alphaValue = 0.06;
+        }
+    }
+
+    void completeFadeOut() {
+        fadePhase = FadePhase::Hidden;
+        fadeAlpha = 0.0f;
+        animPacer.stop();
+        if (panel) {
+            panel.ignoresMouseEvents = NO;
+            panel.acceptsMouseMovedEvents = NO;
+            [panel orderOut:nil];
+            panel.alphaValue = 1.0;
+        }
+        releaseCachedLayouts();
+    }
+
     void ensureAnimTimer() {
         // aiPending shimmer/dot/caret run on GPU CABasicAnimation layers and copiedToastActive uses
         // a single one-shot deadline timer (zero CADisplayLink CPU wakeups while static or awaiting TTFB).
-        const bool needTimer = visible && (heightAnimating || streamingHeightLerp || paraLayoutDirty ||
-                                           aiRevealProgress < 0.999f || isAnyReelAnimating() ||
-                                           speaker.speaking);
+        const bool needTimer = (fadePhase == FadePhase::FadingOut) ||
+                               (visible && (fadePhase == FadePhase::FadingIn ||
+                                            heightAnimating || streamingHeightLerp || paraLayoutDirty ||
+                                            aiRevealProgress < 0.999f || isAnyReelAnimating() ||
+                                            speaker.speaking));
         if (needTimer) {
             if (!animPacer.isRunning()) {
                 lastTickSec = CACurrentMediaTime();
@@ -1101,13 +1135,35 @@ struct MacPopupPresenter::Impl {
     }
 
     void onAnimTick() {
+        const CFTimeInterval nowSec = CACurrentMediaTime();
+        if (fadePhase == FadePhase::FadingOut) {
+            const float t = std::clamp(static_cast<float>((nowSec - fadeStartSec) / std::max(0.01, fadeDurationSec)), 0.0f, 1.0f);
+            const float inv = 1.0f - t;
+            fadeAlpha = fadeStartAlpha * (inv * inv);
+            if (t >= 1.0f || fadeAlpha <= 0.012f || !panel) {
+                completeFadeOut();
+            } else {
+                panel.alphaValue = fadeAlpha;
+            }
+            return;
+        }
         if (!visible) {
             ensureAnimTimer();
             return;
         }
-        const CFTimeInterval nowSec = CACurrentMediaTime();
         const float dt = std::clamp(static_cast<float>(nowSec - lastTickSec), 0.0005f, 0.1f);
         lastTickSec = nowSec;
+
+        if (fadePhase == FadePhase::FadingIn) {
+            const float t = std::clamp(static_cast<float>((nowSec - fadeStartSec) / kFadeInDurationSec), 0.0f, 1.0f);
+            const float inv = 1.0f - t;
+            fadeAlpha = std::max(0.06f, 1.0f - inv * inv);
+            if (panel) panel.alphaValue = fadeAlpha;
+            if (t >= 1.0f) {
+                fadeAlpha = 1.0f;
+                fadePhase = FadePhase::Steady;
+            }
+        }
 
         bool headerChanged = false;
         bool bodyChanged = false;
@@ -2990,6 +3046,7 @@ void MacPopupPresenter::showOffline(uint64_t requestId, const DictEntry& entry, 
         impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/false);
         impl_->resetScrollToTop();
         impl_->panel.acceptsMouseMovedEvents = YES;
+        impl_->beginShowFade();
         [impl_->panel orderFrontRegardless];
         impl_->initializingShow = false;
         impl_->syncChromeLayers();
@@ -3046,6 +3103,7 @@ void MacPopupPresenter::showVisionFallbackPending(uint64_t requestId, const Capt
         impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/false);
         impl_->resetScrollToTop();
         impl_->panel.acceptsMouseMovedEvents = YES;
+        impl_->beginShowFade();
         [impl_->panel orderFrontRegardless];
         impl_->initializingShow = false;
         impl_->syncChromeLayers();
@@ -3289,6 +3347,7 @@ void MacPopupPresenter::showParagraphPending(uint64_t requestId, const RectI& re
         impl_->applyPanelFrame(impl_->currentCardH, /*preserveScroll=*/false);
         impl_->resetScrollToTop();
         impl_->panel.acceptsMouseMovedEvents = YES;
+        impl_->beginShowFade();
         [impl_->panel orderFrontRegardless];
         impl_->initializingShow = false;
         impl_->syncChromeLayers();
@@ -3359,6 +3418,7 @@ void MacPopupPresenter::speakWord() {
 }
 
 void MacPopupPresenter::hide() {
+    if (!impl_->visible) return;
     @autoreleasepool {
         impl_->visible = false;
         impl_->initializingShow = false;
@@ -3371,15 +3431,48 @@ void MacPopupPresenter::hide() {
         impl_->streamingHeightLerp = false;
         impl_->speaker.reset();
         impl_->clearHover();
-        impl_->animPacer.stop();
         impl_->syncPendingIndicators();
-        if (impl_->panel) {
+        if (!impl_->panel || !impl_->panel.isVisible || impl_->fadeAlpha <= 0.04f) {
+            impl_->completeFadeOut();
+        } else {
             impl_->panel.acceptsMouseMovedEvents = NO;
-            [impl_->panel orderOut:nil];
+            impl_->panel.ignoresMouseEvents = YES;
+            impl_->fadeStartAlpha = std::clamp(impl_->fadeAlpha, 0.04f, 1.0f);
+            impl_->fadeDurationSec = std::max(0.045, Impl::kFadeOutDurationSec * impl_->fadeStartAlpha);
+            impl_->fadePhase = Impl::FadePhase::FadingOut;
+            impl_->fadeStartSec = CACurrentMediaTime();
+            impl_->ensureAnimTimer();
         }
-        impl_->releaseCachedLayouts();
     }
     impl_->notifyState(false, false);
+}
+
+void MacPopupPresenter::hideImmediate() {
+    @autoreleasepool {
+        const bool wasVisible = impl_->visible;
+        impl_->visible = false;
+        impl_->initializingShow = false;
+        impl_->pinned = false;
+        impl_->copiedToastActive = false;
+        ++impl_->copiedToastGen;
+        impl_->aiPending = false;
+        impl_->paraLayoutDirty = false;
+        impl_->heightAnimating = false;
+        impl_->streamingHeightLerp = false;
+        impl_->speaker.reset();
+        impl_->clearHover();
+        impl_->syncPendingIndicators();
+        impl_->completeFadeOut();
+        if (wasVisible) impl_->notifyState(false, false);
+    }
+}
+
+void MacPopupPresenter::finishDismissIfFading() {
+    if (!impl_->visible && impl_->fadePhase == Impl::FadePhase::FadingOut) {
+        @autoreleasepool {
+            impl_->completeFadeOut();
+        }
+    }
 }
 
 bool MacPopupPresenter::isPinned() const {

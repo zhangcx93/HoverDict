@@ -161,7 +161,7 @@ private:
     void resetPillHoverState();
     void clearHoverState();
     void populateWordDict(bool applyAiGaps);
-    void scrollHistoryRailBy(float delta);
+    void scrollHistoryRailBy(float delta, int rawWheelDelta = 120);
     void speakSentenceText(const std::string& text, const std::string& langHint);
     std::string activeSourceLang() const;
     void beginManualQuery(const std::string& q, int64_t timestampMs);
@@ -258,12 +258,8 @@ private:
     uint64_t activeReqId_ = 0;
 
     // Detail vertical scroll + history pill rail horizontal scroll / drag-slide
-    float scrollY_ = 0.0f;
-    float targetScrollY_ = 0.0f;
-    float maxScrollY_ = 0.0f;
-    float historyScrollX_ = 0.0f;
-    float targetHistoryScrollX_ = 0.0f;
-    float historyMaxScrollX_ = 0.0f;
+    ui::SmoothScroller scroll_;
+    ui::SmoothScroller railScroll_;
     float speakPulse_ = 0.0f;
     platform::win32::WindowFrameDriver frameDriver_;
     bool railPointerDown_ = false;

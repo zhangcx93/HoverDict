@@ -78,7 +78,19 @@ public:
     bool dropdownUnselectedClientPtForQa(POINT& outPt) const {
         return dropdown_.itemSelectClientPointPx(dropdown_.firstUnselectedIndex(), outPt);
     }
-    bool isCloudApiKeyVisibleForQa() const { return edCloudApiKey_ && IsWindowVisible(edCloudApiKey_) != FALSE; }
+    bool isCloudApiKeyVisibleForQa() const { return editHost_.isFieldVisible(edCloudApiKey_); }
+    bool isCloudApiKeyNativeFocusedForQa() const {
+        return edCloudApiKey_ && IsWindowVisible(edCloudApiKey_) != FALSE && GetFocus() == edCloudApiKey_;
+    }
+    bool cloudApiKeyCenterClientPtForQa(POINT& outPt) const {
+        if (!hwnd_ || aiLay_.fCloudApiKey.control.empty()) return false;
+        const float effY = scroll_.snappedDip(dpiScale_);
+        const float cx = (aiLay_.fCloudApiKey.control.left + aiLay_.fCloudApiKey.control.right) * 0.5f;
+        const float cy = (aiLay_.fCloudApiKey.control.top + aiLay_.fCloudApiKey.control.bottom) * 0.5f - effY;
+        if (cy <= 82.0f || cy >= clientH_ - 66.0f) return false;
+        outPt = { static_cast<LONG>(std::round(cx * dpiScale_)), static_cast<LONG>(std::round(cy * dpiScale_)) };
+        return true;
+    }
     bool isCurrentTabLayoutCleanForQa() const;
     AppConfig draftConfigForQa() const { return buildDraftConfig(); }
     void openModelLibraryModalForQa(bool open);
@@ -405,7 +417,8 @@ private:
     bool dark_ = true;
     bool inDpiChange_ = false;
     float dpiScale_ = 1.0f, clientW_ = 940.0f, clientH_ = 672.0f, sidebarW_ = 204.0f;
-    float scrollY_ = 0.0f, targetScrollY_ = 0.0f, maxScrollY_ = 0.0f, bodyContentH_ = 0.0f;
+    float bodyContentH_ = 0.0f;
+    ui::SmoothScroller scroll_;
     POINT lastMouseClientPx_{ -99999, -99999 };
     platform::win32::WindowFrameDriver frameDriver_;
 

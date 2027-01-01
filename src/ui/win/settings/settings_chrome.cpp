@@ -172,7 +172,8 @@ void SettingsWindow::openDropdown(DropdownKind kind, const RectF& anchorDocRect)
                  kind == DropdownKind::SpeechModel || kind == DropdownKind::TtsModel ||
                  kind == DropdownKind::GeminiTransModel ||
                  kind == DropdownKind::ParaDrag || kind == DropdownKind::TouchpadGesture);
-    RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - scrollY_, anchorDocRect.right, anchorDocRect.bottom - scrollY_ };
+    const float effScrollY = scroll_.snappedDip(dpiScale_);
+    RectF anchorWin{ anchorDocRect.left, anchorDocRect.top - effScrollY, anchorDocRect.right, anchorDocRect.bottom - effScrollY };
     dropdown_.setAppearance(dark_, uiLang_, dpiScale_);
     dropdown_.open(tag, std::move(items), anchorWin,
                    sidebarW_ + 10.0f, clientW_ - 14.0f, kHeaderH, clientH_ - kFooterH - 6.0f,
@@ -362,8 +363,7 @@ void SettingsWindow::computeLayout() {
 
     bodyContentH_ = std::max(0.0f, y - kHeaderH);
     float viewH = std::max(80.0f, m.footerTop - kHeaderH);
-    maxScrollY_ = std::max(0.0f, bodyContentH_ - viewH);
-    scrollY_ = std::max(0.0f, std::min(maxScrollY_, scrollY_));
+    scroll_.syncMax(std::max(0.0f, bodyContentH_ - viewH), frameDriver_.isAnimating());
 }
 
 void SettingsWindow::positionNativeEdits() {
@@ -372,9 +372,10 @@ void SettingsWindow::positionNativeEdits() {
 
     const float viewTop = kHeaderH + 2.0f;
     const float viewBot = clientH_ - kFooterH - 2.0f;
+    const float effScrollY = scroll_.snappedDip(dpiScale_);
 
     auto placeDoc = [&](HWND h, const RectF& r, bool vis, float rightReserve = 10.0f) {
-        editHost_.place(h, r, dpiScale_, vis, true, rightReserve, scrollY_, viewTop, viewBot);
+        editHost_.place(h, r, dpiScale_, vis, true, rightReserve, effScrollY, viewTop, viewBot);
     };
 
     bool extVis = (activeTab_ == Tab::AiSetup && activeProvider_ == AiProvider::ExternalLocal);
@@ -421,10 +422,10 @@ void SettingsWindow::renderToDC(HDC targetDc) {
     if (wPx <= 0 || hPx <= 0 || !surface_.beginDraw(wPx, hPx, dpiScale_, false, nullptr, true)) return;
 
     const auto pal = ui::getPalette(dark_);
-    ui::UiBrushes br;
-    br.init(surface_.rt(), pal);
+    const ui::UiBrushes& br = surface_.brushes(pal, dark_);
     ui::UiPainter p{ surface_.rt(), surface_.dwrite(), pal, surface_.formats(), br, dark_ };
     LayoutMetrics m = computeMetrics();
+    const float effScrollY = scroll_.snappedDip(dpiScale_);
 
     p.rt->Clear(pal.canvasBg);
     renderSidebar(p);
@@ -433,7 +434,7 @@ void SettingsWindow::renderToDC(HDC targetDc) {
 
     p.rt->PushAxisAlignedClip(D2D1::RectF(m.contentX + 1.0f, kHeaderH + 1.0f, clientW_, m.footerTop),
                               D2D1_ANTIALIAS_MODE_ALIASED);
-    p.rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -scrollY_));
+    p.rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -effScrollY));
     if (activeTab_ == Tab::General)             renderGeneralTab(p, m);
     else if (activeTab_ == Tab::Languages)      renderLanguagesTab(p, m);
     else if (activeTab_ == Tab::AiSetup)        renderAiSetupTab(p, m);
@@ -442,7 +443,7 @@ void SettingsWindow::renderToDC(HDC targetDc) {
     p.rt->SetTransform(D2D1::Matrix3x2F::Identity());
     p.rt->PopAxisAlignedClip();
 
-    p.drawScrollbar({ m.contentX, kHeaderH, clientW_, m.footerTop }, scrollY_, maxScrollY_, bodyContentH_);
+    p.drawScrollbar({ m.contentX, kHeaderH, clientW_, m.footerTop }, effScrollY, scroll_.maxScroll, bodyContentH_);
     renderFooter(p, m);
     dropdown_.renderShadowOnParent(p);
     surface_.endDrawAndBlit(targetDc, wPx, hPx);

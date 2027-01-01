@@ -56,6 +56,8 @@ public:
 
     void speakWord() override;
     void hide() override;
+    void hideImmediate() override;
+    void finishDismissIfFading() override;
     bool isPinned() const override;
     uint32_t windowNumber() const;
 

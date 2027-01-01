@@ -16,6 +16,7 @@ using namespace settings_ui;
 namespace {
 constexpr wchar_t kSettingsClass[] = L"HoverDict_SettingsWndV4";
 constexpr UINT WM_APP_SETTINGS_VSYNC = WM_APP + 53;
+constexpr UINT_PTR kSettingsFallbackAnimTimerId = 1053;
 } // namespace
 
 // =============================================================================
@@ -80,19 +81,17 @@ void SettingsWindow::close() {
 
 bool SettingsWindow::tickAnimation(const ui::FrameTime& ft) {
     if (!hwnd_ || IsIconic(hwnd_)) return false;
-    const float prevScrollY = scrollY_;
-    targetScrollY_ = std::clamp(targetScrollY_, 0.0f, maxScrollY_);
-    const bool keepRunning = ui::stepSmoothValue(scrollY_, targetScrollY_, ft.dt, 30.0f, 0.35f / std::max(1.0f, dpiScale_));
-    if (scrollY_ != prevScrollY) positionNativeEdits();
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    const float prevSnap = scroll_.snappedDip(dpiScale_);
+    const bool keepRunning = scroll_.step(ft.dt, dpiScale_);
+    if (scroll_.snappedDip(dpiScale_) != prevSnap) positionNativeEdits();
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN);
     return keepRunning;
 }
 
 void SettingsWindow::relayoutAndRepaint() {
     if (!hwnd_) return;
     computeLayout();
-    targetScrollY_ = std::clamp(targetScrollY_, 0.0f, maxScrollY_);
-    if (!frameDriver_.isAnimating()) scrollY_ = targetScrollY_;
+    scroll_.syncMax(scroll_.maxScroll, frameDriver_.isAnimating());
     positionNativeEdits();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -103,8 +102,9 @@ void SettingsWindow::selectTab(int tabIndex) {
     if (nextTab == activeTab_) return;
     activeTab_ = nextTab;
     dropdown_.close();
+    editHost_.blurActive();
     frameDriver_.cancelAnimation();
-    scrollY_ = targetScrollY_ = 0.0f;
+    scroll_.reset();
     if (activeTab_ == Tab::AiSetup) refreshInstalledModels();
     if (activeTab_ == Tab::Languages || activeTab_ == Tab::AiSetup) {
         if (!osSystemVoicesLoaded_) startSystemVoicesScan();
@@ -218,7 +218,7 @@ void SettingsWindow::show(HINSTANCE hInst,
 
     activeTab_ = (initialTab >= 0 && initialTab <= 4) ? static_cast<Tab>(initialTab) : Tab::General;
     dropdown_.close();
-    scrollY_ = targetScrollY_ = 0.0f;
+    scroll_.reset();
     lastMouseClientPx_ = { -99999, -99999 };
     hoveredTargetIdx_ = -1;
     trackingMouseLeave_ = false;
@@ -277,7 +277,7 @@ void SettingsWindow::show(HINSTANCE hInst,
     hwnd_ = CreateWindowExW(0, kSettingsClass, wndTitle.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                             pos.x, pos.y, outer.cx, outer.cy, nullptr, nullptr, hInst, this);
     if (hwnd_) {
-        frameDriver_.attach(hwnd_, WM_APP_SETTINGS_VSYNC, 0, 0, true);
+        frameDriver_.attach(hwnd_, WM_APP_SETTINGS_VSYNC, 0, kSettingsFallbackAnimTimerId, true);
         frameDriver_.updateTargetMonitor();
         if (mailbox_) mailbox_->attach(hwnd_);
         appIcons_.applyTo(hwnd_);
@@ -617,7 +617,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             closeDropdown();
             if (wParam == SIZE_MINIMIZED) {
                 frameDriver_.cancelAnimation();
-                scrollY_ = targetScrollY_;
+                scroll_.value = scroll_.target;
                 surface_.releaseBackBuffer();
                 return 0;
             }
@@ -633,6 +633,15 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_SETTINGS_VSYNC:
             frameDriver_.handleVsync([this](const ui::FrameTime& ft) { return tickAnimation(ft); });
             return 0;
+
+        case WM_TIMER:
+            if (frameDriver_.handleTimer(
+                    wParam,
+                    [this](const ui::FrameTime& ft) { return tickAnimation(ft); },
+                    [](size_t) {})) {
+                return 0;
+            }
+            break;
 
         case WM_DPICHANGED:
             closeDropdown();
@@ -651,17 +660,9 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             const float bodyViewH = std::max(22.0f, clientH_ - kHeaderH - kFooterH);
             const float stepDip = platform::win32::querySystemWheelScrollDip(delta, 22.0f, bodyViewH);
-            const float baseScroll = frameDriver_.isAnimating() ? targetScrollY_ : scrollY_;
-            const float next = std::clamp(baseScroll - stepDip, 0.0f, maxScrollY_);
-            if (std::fabs(next - scrollY_) > 0.25f || std::fabs(next - targetScrollY_) > 0.25f) {
-                targetScrollY_ = next;
-                if (frameDriver_.isVsyncReady()) {
-                    frameDriver_.requestAnimation();
-                } else {
-                    scrollY_ = next;
-                    positionNativeEdits();
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                }
+            if (scroll_.addStep(-stepDip, delta)) {
+                if (editHost_.hasFocusedEdit()) editHost_.blurActive();
+                frameDriver_.requestAnimation();
             }
             return 0;
         }
@@ -688,7 +689,7 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             lastMouseClientPx_ = { mxPx, myPx };
             float x = static_cast<float>(mxPx) / dpiScale_;
             float y = static_cast<float>(myPx) / dpiScale_;
-            float ys = y + scrollY_;
+            float ys = y + scroll_.snappedDip(dpiScale_);
 
             int nextTarget = -1;
             if (!dropdown_.isOpen()) {
@@ -725,16 +726,36 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                             hoveredTargetIdx_ >= 0 &&
                             hoveredTargetIdx_ < static_cast<int>(targets_.size()) &&
                             isTargetEnabled(targets_[hoveredTargetIdx_]);
-                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
+                bool ibeam = false;
+                if (!hand && !dropdown_.isOpen()) {
+                    POINT pt{};
+                    if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
+                        ibeam = (editHost_.hitTestClientPx(pt.x, pt.y) != nullptr);
+                    }
+                }
+                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : (ibeam ? IDC_IBEAM : IDC_ARROW)));
                 return TRUE;
             }
             break;
+
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN: {
+            if (!dropdown_.isOpen() && hoveredTargetIdx_ < 0) {
+                if (editHost_.handleMouseDownClientPx(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), msg, wParam)) {
+                    return 0;
+                }
+            }
+            if (msg == WM_LBUTTONDOWN && !dropdown_.isOpen()) {
+                editHost_.blurActive();
+            }
+            break;
+        }
 
         case WM_LBUTTONUP: {
             if (chrome_.clearCaptionHover(true)) InvalidateRect(hwnd_, nullptr, FALSE);
             float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
-            float ys = y + scrollY_;
+            float ys = y + scroll_.snappedDip(dpiScale_);
 
             if (dropdown_.isOpen()) {
                 closeDropdown();
@@ -750,27 +771,6 @@ LRESULT SettingsWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 }
             }
-
-            editHost_.focusAt({
-                { genLay_.fHoldMs.control, edHoldMs_ },
-                { aiLay_.fExtEndpoint.control, edExtEndpoint_ },
-                { aiLay_.fExtModel.control, edExtModel_ },
-                { aiLay_.fExtTransEp.control, edExtTransEp_ },
-                { aiLay_.fExtTransModel.control, edExtTransModel_ },
-                { aiLay_.fExtApiKey.control, edExtApiKey_ },
-                { aiLay_.fExtAsrEp.control, edExtAsrEp_ },
-                { aiLay_.fExtAsrModel.control, edExtAsrModel_ },
-                { aiLay_.fExtTtsEp.control, edExtTtsEp_ },
-                { aiLay_.fExtTtsModel.control, edExtTtsModel_ },
-                { aiLay_.fExtTtsVoice.control, edExtTtsVoice_ },
-                { aiLay_.fCloudEndpoint.control, edCloudEndpoint_ },
-                { aiLay_.fCloudModel.control, edCloudModel_ },
-                { aiLay_.fCloudApiKey.control, edCloudApiKey_ },
-                { aiLay_.fCloudTransModel.control, edCloudTransModel_ },
-                { aiLay_.fCloudDecisionModel.control, edCloudDecisionModel_ },
-                { aiLay_.fTtsCloudModel.control, edTtsCloudModel_ },
-                { aiLay_.fTtsCloudVoice.control, edTtsCloudVoice_ }
-            }, x, ys);
             return 0;
         }
 

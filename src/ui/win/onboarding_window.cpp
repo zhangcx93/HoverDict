@@ -23,6 +23,8 @@ namespace {
 
 constexpr wchar_t kOnbClassName[] = L"HoverDict_OnboardingWnd";
 constexpr UINT WM_APP_ONB_ASYNC = WM_APP + 141;
+constexpr UINT WM_APP_ONB_VSYNC = WM_APP + 142;
+constexpr UINT_PTR kOnbFallbackAnimTimerId = 1142;
 constexpr int kOnbCloudKeyEditId = 4301;
 constexpr float kTitleBarH = ui::kTitleBarH;
 constexpr float kStepperH = 52.0f;
@@ -63,7 +65,7 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
     onComplete_ = std::move(onComplete);
     completedFired_ = openSettingsAfter_ = targetDropOpen_ = false;
     step_ = 0;
-    scrollY_ = 0.0f;
+    scroll_.reset();
     statusNotice_.clear();
     cloudTestStatus_.clear();
     cloudTestStatusKind_ = 0;
@@ -108,6 +110,8 @@ bool OnboardingWindow::show(HINSTANCE hInst, const AppConfig& currentCfg,
                             pos.x, pos.y, outer.cx, outer.cy, nullptr, nullptr, hInst_, this);
     if (!hwnd_) return false;
 
+    frameDriver_.attach(hwnd_, WM_APP_ONB_VSYNC, 0, kOnbFallbackAnimTimerId, true);
+    frameDriver_.updateTargetMonitor();
     appIcons_.load(hInst_);
     appIcons_.applyTo(hwnd_);
     ui::applyWindowTheme(hwnd_, dark_);
@@ -154,6 +158,7 @@ void OnboardingWindow::close() {
     }
     if (mailbox_) { mailbox_->cancel(); mailbox_.reset(); }
     asyncTasks_.reapFinished();
+    frameDriver_.reset();
     if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
     hwnd_ = nullptr;
     edCloudKey_ = nullptr;
@@ -213,7 +218,9 @@ void OnboardingWindow::openDictCatalogDialog() {
 
 void OnboardingWindow::setStep(int step) {
     step_ = std::max(0, std::min(3, step));
-    scrollY_ = 0.0f;
+    frameDriver_.cancelAnimation();
+    editHost_.blurActive();
+    scroll_.reset();
     targetDropOpen_ = false;
     if (step_ != 2) cloudKeyFieldRect_ = {};
     positionNativeEdits();
@@ -249,7 +256,7 @@ void OnboardingWindow::positionNativeEdits() {
     }
     editHost_.beginBatch();
     editHost_.place(edCloudKey_, docRect, dpiScale_, showKey, true, 10.0f,
-                    scrollY_, bodyTop + 2.0f, bodyBottom - 2.0f);
+                    scroll_.snappedDip(dpiScale_), bodyTop + 2.0f, bodyBottom - 2.0f);
     editHost_.endBatch();
 }
 
@@ -301,7 +308,7 @@ void OnboardingWindow::triggerOfficialCloudTest() {
     if (key.empty()) {
         cloudTestStatus_ = trW(uiLang_, StrId::SetStatusNeedApiKey);
         cloudTestStatusKind_ = 3;
-        if (edCloudKey_ && IsWindowVisible(edCloudKey_)) SetFocus(edCloudKey_);
+        if (edCloudKey_) editHost_.focus(edCloudKey_);
         return;
     }
     applyOfficialCloudKeyFromEdit();
@@ -485,8 +492,14 @@ void OnboardingWindow::syncMetricsFromWindow() {
 
 void OnboardingWindow::updateScrollBounds() {
     float viewH = std::max(100.0f, clientH_ - (kTitleBarH + kStepperH) - kFooterH);
-    maxScrollY_ = std::max(0.0f, docHeight_ - viewH);
-    scrollY_ = std::max(0.0f, std::min(scrollY_, maxScrollY_));
+    scroll_.syncMax(std::max(0.0f, docHeight_ - viewH), frameDriver_.isAnimating());
+}
+
+bool OnboardingWindow::tickAnimation(const ui::FrameTime& ft) {
+    if (!hwnd_ || IsIconic(hwnd_)) return false;
+    const bool keepRunning = scroll_.step(ft.dt, dpiScale_);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN);
+    return keepRunning;
 }
 
 bool OnboardingWindow::saveSnapshotPng(const std::wstring& path) {
@@ -521,7 +534,7 @@ bool OnboardingWindow::saveSnapshotPng(const std::wstring& path) {
 }
 
 const OnboardingWindow::HitRegion* OnboardingWindow::findHit(float x, float y, bool forClick) const {
-    float docY = y - (kTitleBarH + kStepperH) + scrollY_;
+    float docY = y - (kTitleBarH + kStepperH) + scroll_.snappedDip(dpiScale_);
     for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
         if (!it->inViewport && (y < kTitleBarH + kStepperH || y > clientH_ - kFooterH)) continue;
         if (targetDropOpen_) {
@@ -538,10 +551,8 @@ void OnboardingWindow::handleClick(const HitRegion& hit) {
     switch (hit.kind) {
         case HitKind::StepPill:
             if (hit.index >= 0 && hit.index <= 3) {
-                step_ = hit.index;
-                scrollY_ = 0.0f;
-                if (step_ != 2) cloudKeyFieldRect_ = {};
-                positionNativeEdits();
+                setStep(hit.index);
+                return;
             }
             break;
         case HitKind::SourceLangChip: toggleSourceLang(hit.id); break;
@@ -597,7 +608,7 @@ void OnboardingWindow::handleClick(const HitRegion& hit) {
                     statusNotice_.clear();
                 }
             }
-            if (edCloudKey_ && IsWindowVisible(edCloudKey_)) SetFocus(edCloudKey_);
+            if (edCloudKey_) editHost_.focus(edCloudKey_);
             break;
         }
         case HitKind::CloudTestBtn:
@@ -628,13 +639,13 @@ void OnboardingWindow::handleClick(const HitRegion& hit) {
             statusNotice_ = trW(uiLang_, StrId::OnbStep3UseOfflineOnly);
             break;
         case HitKind::BackBtn:
-            if (step_ > 0) { --step_; scrollY_ = 0.0f; if (step_ != 2) cloudKeyFieldRect_ = {}; positionNativeEdits(); }
+            if (step_ > 0) { setStep(step_ - 1); return; }
             break;
         case HitKind::SkipBtn:
-            if (step_ < 3) { ++step_; scrollY_ = 0.0f; if (step_ != 2) cloudKeyFieldRect_ = {}; positionNativeEdits(); }
+            if (step_ < 3) { setStep(step_ + 1); return; }
             break;
         case HitKind::NextOrFinishBtn:
-            if (step_ < 3) { ++step_; scrollY_ = 0.0f; if (step_ != 2) cloudKeyFieldRect_ = {}; positionNativeEdits(); }
+            if (step_ < 3) { setStep(step_ + 1); return; }
             else { finishWizard(openSettingsAfter_); return; }
             break;
         default: break;
@@ -693,16 +704,31 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             positionNativeEdits();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
+        case WM_WINDOWPOSCHANGED: {
+            const LRESULT res = DefWindowProcW(hwnd_, msg, wParam, lParam);
+            frameDriver_.handleWindowPosChanged(lParam);
+            return res;
+        }
+        case WM_APP_ONB_VSYNC:
+            frameDriver_.handleVsync([this](const ui::FrameTime& ft) { return tickAnimation(ft); });
+            return 0;
+        case WM_TIMER:
+            if (frameDriver_.handleTimer(
+                    wParam,
+                    [this](const ui::FrameTime& ft) { return tickAnimation(ft); },
+                    [](size_t) {})) {
+                return 0;
+            }
+            break;
         case WM_MOUSEWHEEL:
-            if (maxScrollY_ > 0.5f) {
+            if (scroll_.maxScroll > 0.5f) {
                 const float viewH = std::max(100.0f, clientH_ - (kTitleBarH + kStepperH) - kFooterH);
-                const float stepDip = platform::win32::querySystemWheelScrollDip(
-                    GET_WHEEL_DELTA_WPARAM(wParam), 22.0f, viewH);
-                float next = std::clamp(scrollY_ - stepDip, 0.0f, maxScrollY_);
-                if (std::fabs(next - scrollY_) > 0.2f) {
-                    scrollY_ = next;
-                    positionNativeEdits();
-                    InvalidateRect(hwnd_, nullptr, FALSE);
+                const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                const float stepDip = platform::win32::querySystemWheelScrollDip(delta, 22.0f, viewH);
+                if (scroll_.addStep(-stepDip, delta)) {
+                    targetDropOpen_ = false;
+                    if (editHost_.hasFocusedEdit()) editHost_.blurActive();
+                    frameDriver_.requestAnimation();
                 }
             }
             return 0;
@@ -727,7 +753,15 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
-                SetCursor(LoadCursorW(nullptr, hoverKind_ != HitKind::None ? IDC_HAND : IDC_ARROW));
+                bool hand = (hoverKind_ != HitKind::None);
+                bool ibeam = false;
+                if (!hand && !targetDropOpen_) {
+                    POINT pt{};
+                    if (GetCursorPos(&pt) && ScreenToClient(hwnd_, &pt)) {
+                        ibeam = (editHost_.hitTestClientPx(pt.x, pt.y) != nullptr);
+                    }
+                }
+                SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : (ibeam ? IDC_IBEAM : IDC_ARROW)));
                 return TRUE;
             }
             break;
@@ -738,6 +772,18 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
             return 0;
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN: {
+            if (!targetDropOpen_ && hoverKind_ == HitKind::None) {
+                if (editHost_.handleMouseDownClientPx(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), msg, wParam)) {
+                    return 0;
+                }
+            }
+            if (msg == WM_LBUTTONDOWN && !targetDropOpen_) {
+                editHost_.blurActive();
+            }
+            break;
+        }
         case WM_LBUTTONUP: {
             const float mx = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             const float my = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
@@ -747,9 +793,6 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             } else if (targetDropOpen_) {
                 targetDropOpen_ = false;
                 InvalidateRect(hwnd_, nullptr, FALSE);
-            } else if (step_ == 2 && !cloudKeyFieldRect_.empty()) {
-                const float docY = my - (kTitleBarH + kStepperH) + scrollY_;
-                editHost_.focusAt({ { cloudKeyFieldRect_, edCloudKey_ } }, mx, docY);
             }
             return 0;
         }
@@ -762,6 +805,7 @@ LRESULT OnboardingWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) 
             break;
         case WM_CLOSE: finishWizard(false); return 0;
         case WM_DESTROY:
+            frameDriver_.reset();
             if (dictDownloader_ && dictObsToken_ != 0) {
                 dictDownloader_->removeProgressObserver(dictObsToken_);
                 dictObsToken_ = 0;

@@ -32,6 +32,54 @@ inline bool stepSmoothValue(float& cur, float target, float dt, float rate, floa
     return true;
 }
 
+// Unified input-adaptive smooth scroll state: tracks Precision Touchpad / high-res smooth-wheel
+// streams tightly (avoiding double-smoothing lag) while gliding discrete wheel detents across
+// VBlanks and snapping transforms to physical pixels so 1px borders never shimmer.
+struct SmoothScroller {
+    float value = 0.0f;
+    float target = 0.0f;
+    float maxScroll = 0.0f;
+    float rate = 26.0f;
+
+    void reset(float pos = 0.0f) {
+        value = target = std::max(0.0f, pos);
+    }
+
+    void syncMax(float nextMax, bool animating) {
+        maxScroll = std::max(0.0f, nextMax);
+        target = std::clamp(target, 0.0f, maxScroll);
+        value = animating ? std::clamp(value, 0.0f, maxScroll) : target;
+    }
+
+    bool addStep(float deltaPosDip, int rawWheelDelta = 120) {
+        if (maxScroll <= 0.5f || std::fabs(deltaPosDip) < 0.01f) return false;
+        const bool highResStream = (rawWheelDelta != 0 && std::abs(rawWheelDelta) < 60);
+        rate = highResStream ? 68.0f : 26.0f;
+        const float next = std::clamp(target + deltaPosDip, 0.0f, maxScroll);
+        if (std::fabs(next - value) <= 0.15f && std::fabs(next - target) <= 0.15f) return false;
+        target = next;
+        return true;
+    }
+
+    float eps(float dpiScale = 1.0f) const {
+        return 0.25f / std::max(1.0f, dpiScale);
+    }
+
+    bool isMoving(float dpiScale = 1.0f) const {
+        return std::fabs(target - value) > eps(dpiScale);
+    }
+
+    bool step(float dt, float dpiScale = 1.0f) {
+        target = std::clamp(target, 0.0f, maxScroll);
+        return stepSmoothValue(value, target, dt, rate, eps(dpiScale));
+    }
+
+    float snappedDip(float dpiScale = 1.0f) const {
+        const float sc = std::max(1.0f, dpiScale);
+        return std::round(std::clamp(value, 0.0f, maxScroll) * sc) / sc;
+    }
+};
+
 // React `useMemo` primitive: recomputes only when `nextKey != key_`, bumping `version()`
 // so downstream memos can depend on upstream `.version()` without manual dirty flags.
 template <typename Key, typename Value = uint8_t>

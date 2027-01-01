@@ -25,23 +25,81 @@ void NativeEditHost::attach(HWND parent, HINSTANCE hInst, Callbacks cb) {
 
 HWND NativeEditHost::createEdit(int id, DWORD extraStyle, const wchar_t* cue) {
     if (!parent_) return nullptr;
+    // Created hidden (no WS_VISIBLE): unfocused/scrolling fields render directly in Direct2D
+    // and materialize as a live Win32 EDIT child HWND only while actively focused.
     HWND h = CreateWindowExW(
         0, L"EDIT", L"",
         WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle,
         0, 0, 100, 22,
         parent_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst_, nullptr);
     if (h) {
+        EditSlot slot{};
+        slot.hwnd = h;
+        slot.known = true;
+        slot.visible = false;
         if (cue && *cue) {
+            slot.cue = cue;
             SendMessageW(h, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
         }
+        edits_.push_back(std::move(slot));
         SetWindowSubclass(h, subProc, 1, reinterpret_cast<DWORD_PTR>(this));
-        edits_.push_back({ h });
     }
     return h;
 }
 
 void NativeEditHost::setCue(HWND h, const std::wstring& cue) const {
-    if (h) SendMessageW(h, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
+    if (!h) return;
+    if (EditSlot* slot = findSlot(h)) slot->cue = cue;
+    SendMessageW(h, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
+}
+
+NativeEditHost::EditSlot* NativeEditHost::findSlot(HWND h) const {
+    if (!h) return nullptr;
+    for (auto& e : edits_) {
+        if (e.hwnd == h) return &e;
+    }
+    return nullptr;
+}
+
+void NativeEditHost::computeChildPixels(const EditSlot& slot, int& outX, int& outY, int& outW, int& outH) const {
+    const float sc = std::max(0.5f, slot.dpiScale);
+    const int topPx = static_cast<int>(std::round(slot.viewRect.top * sc));
+    const int hPx = static_cast<int>(std::round(slot.viewRect.height() * sc));
+    outY = topPx + (hPx - editHeightPx_) / 2;
+    outX = static_cast<int>(std::round((slot.viewRect.left + 10.0f) * sc));
+    outW = std::max(24, static_cast<int>(std::round((slot.viewRect.width() - 10.0f - slot.rightReserve) * sc)));
+    outH = editHeightPx_;
+}
+
+void NativeEditHost::hideSlotHwnd(EditSlot& slot, bool useBatch) const {
+    if (!slot.hwnd) return;
+    if (!slot.known || slot.visible || IsWindowVisible(slot.hwnd) != FALSE) {
+        constexpr UINT hideFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW;
+        if (useBatch && hdwp_) {
+            hdwp_ = DeferWindowPos(hdwp_, slot.hwnd, nullptr, 0, 0, 0, 0, hideFlags);
+            if (!hdwp_) SetWindowPos(slot.hwnd, nullptr, 0, 0, 0, 0, hideFlags);
+        } else {
+            SetWindowPos(slot.hwnd, nullptr, 0, 0, 0, 0, hideFlags);
+        }
+    }
+    slot.visible = false;
+    slot.known = true;
+}
+
+void NativeEditHost::materializeSlot(EditSlot& slot) const {
+    if (!slot.hwnd || !slot.logicalVisible || !slot.enabled) return;
+    int ex = 0, ey = 0, ew = 0, eh = 0;
+    computeChildPixels(slot, ex, ey, ew, eh);
+    const bool needShow = !slot.known || !slot.visible || IsWindowVisible(slot.hwnd) == FALSE;
+    if (!needShow && slot.x == ex && slot.y == ey && slot.w == ew && slot.h == eh) return;
+    const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | (needShow ? SWP_SHOWWINDOW : 0);
+    SetWindowPos(slot.hwnd, nullptr, ex, ey, ew, eh, flags);
+    slot.x = ex;
+    slot.y = ey;
+    slot.w = ew;
+    slot.h = eh;
+    slot.visible = true;
+    slot.known = true;
 }
 
 void NativeEditHost::updateTheme(bool dark) {
@@ -51,7 +109,7 @@ void NativeEditHost::updateTheme(bool dark) {
     bgBrush_ = CreateSolidBrush(pal.inputBgRef);
     disabledBgBrush_ = CreateSolidBrush(pal.inputBgDisabledRef);
     for (const auto& e : edits_) {
-        if (e.hwnd) InvalidateRect(e.hwnd, nullptr, TRUE);
+        if (e.hwnd && e.visible) InvalidateRect(e.hwnd, nullptr, TRUE);
     }
 }
 
@@ -114,53 +172,45 @@ void NativeEditHost::place(HWND h,
                            float scrollY,
                            float clipTop,
                            float clipBot) const {
-    if (!h) return;
-    EditSlot* slot = nullptr;
-    for (auto& e : edits_) {
-        if (e.hwnd == h) { slot = &e; break; }
-    }
+    EditSlot* slot = findSlot(h);
+    if (!h || !slot) return;
 
-    if (!slot || !slot->known || slot->enabled != enabled) {
+    if (!slot->known || slot->enabled != enabled) {
         EnableWindow(h, enabled ? TRUE : FALSE);
-        if (slot) slot->enabled = enabled;
+        slot->enabled = enabled;
     }
 
-    bool wantVis = visible && !frameDoc.empty();
-    RectF fv{};
-    if (wantVis) {
-        fv = { frameDoc.left, frameDoc.top - scrollY, frameDoc.right, frameDoc.bottom - scrollY };
-        if (fv.top < clipTop || fv.bottom > clipBot) {
-            wantVis = false;
-        }
-    }
+    slot->logicalVisible = visible && !frameDoc.empty();
+    slot->dpiScale = std::max(0.5f, dpiScale);
+    slot->rightReserve = rightReserve;
+    slot->clipTop = clipTop;
+    slot->clipBot = clipBot;
+    slot->viewRect = slot->logicalVisible
+        ? RectF{ frameDoc.left, frameDoc.top - scrollY, frameDoc.right, frameDoc.bottom - scrollY }
+        : RectF{};
 
-    if (!wantVis) {
-        if (!slot || !slot->known || slot->visible) {
-            constexpr UINT hideFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW;
-            if (hdwp_) {
-                hdwp_ = DeferWindowPos(hdwp_, h, nullptr, 0, 0, 0, 0, hideFlags);
-                if (!hdwp_) ShowWindow(h, SW_HIDE);
-            } else {
-                ShowWindow(h, SW_HIDE);
-            }
-            if (slot) { slot->visible = false; slot->known = true; }
+    const bool fullyInView = slot->logicalVisible &&
+                             slot->viewRect.top >= clipTop &&
+                             slot->viewRect.bottom <= clipBot;
+    const bool isFocused = (GetFocus() == h);
+    const bool wantHwndVis = isFocused && enabled && fullyInView;
+
+    if (!wantHwndVis) {
+        if (isFocused && parent_) {
+            SetFocus(parent_);
         }
+        hideSlotHwnd(*slot, true);
         return;
     }
 
-    const int topPx = static_cast<int>(std::round(fv.top * dpiScale));
-    const int hPx = static_cast<int>(std::round(fv.height() * dpiScale));
-    const int ey = topPx + (hPx - editHeightPx_) / 2;
-    const int ex = static_cast<int>(std::round((fv.left + 10.0f) * dpiScale));
-    const int ew = std::max(24, static_cast<int>(std::round((fv.width() - 10.0f - rightReserve) * dpiScale)));
-    const int eh = editHeightPx_;
-
-    if (slot && slot->known && slot->visible &&
+    int ex = 0, ey = 0, ew = 0, eh = 0;
+    computeChildPixels(*slot, ex, ey, ew, eh);
+    if (slot->known && slot->visible &&
         slot->x == ex && slot->y == ey && slot->w == ew && slot->h == eh) {
         return;
     }
 
-    const bool needShow = !slot || !slot->known || !slot->visible;
+    const bool needShow = !slot->known || !slot->visible || IsWindowVisible(h) == FALSE;
     const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | (needShow ? SWP_SHOWWINDOW : 0);
     if (hdwp_) {
         hdwp_ = DeferWindowPos(hdwp_, h, nullptr, ex, ey, ew, eh, flags);
@@ -168,25 +218,105 @@ void NativeEditHost::place(HWND h,
     } else {
         SetWindowPos(h, nullptr, ex, ey, ew, eh, flags);
     }
-    if (slot) {
-        slot->x = ex;
-        slot->y = ey;
-        slot->w = ew;
-        slot->h = eh;
-        slot->visible = true;
-        slot->known = true;
+    slot->x = ex;
+    slot->y = ey;
+    slot->w = ew;
+    slot->h = eh;
+    slot->visible = true;
+    slot->known = true;
+}
+
+bool NativeEditHost::isFieldVisible(HWND h) const {
+    const EditSlot* slot = findSlot(h);
+    if (!slot || !slot->logicalVisible || slot->viewRect.empty()) return false;
+    const float top = std::max(slot->viewRect.top, slot->clipTop);
+    const float bot = std::min(slot->viewRect.bottom, slot->clipBot);
+    return bot > top + 2.0f;
+}
+
+HWND NativeEditHost::hitTestClientPx(int mxPx, int myPx) const {
+    for (const auto& slot : edits_) {
+        if (!slot.hwnd || !slot.logicalVisible || !slot.enabled || slot.viewRect.empty()) continue;
+        const float xDip = static_cast<float>(mxPx) / slot.dpiScale;
+        const float yDip = static_cast<float>(myPx) / slot.dpiScale;
+        if (yDip < slot.clipTop || yDip > slot.clipBot) continue;
+        if (slot.viewRect.contains(xDip, yDip)) return slot.hwnd;
     }
+    return nullptr;
+}
+
+bool NativeEditHost::handleMouseDownClientPx(int mxPx, int myPx, UINT mouseMsg, WPARAM wParam) const {
+    HWND hitHwnd = hitTestClientPx(mxPx, myPx);
+    EditSlot* slot = findSlot(hitHwnd);
+    if (!slot) return false;
+    if (cb_.onInteraction) cb_.onInteraction();
+
+    const bool fullyInView = (slot->viewRect.top >= slot->clipTop && slot->viewRect.bottom <= slot->clipBot);
+    if (!fullyInView) return false;
+
+    materializeSlot(*slot);
+    if (GetFocus() != slot->hwnd) SetFocus(slot->hwnd);
+    if (parent_) {
+        RedrawWindow(parent_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN);
+    }
+    if (mouseMsg == WM_LBUTTONDOWN || mouseMsg == WM_RBUTTONDOWN) {
+        const int lx = std::clamp(mxPx - slot->x, 1, std::max(1, slot->w - 2));
+        const int ly = std::clamp(myPx - slot->y, 1, std::max(1, slot->h - 2));
+        SendMessageW(slot->hwnd, mouseMsg, wParam, MAKELPARAM(lx, ly));
+    }
+    return true;
+}
+
+bool NativeEditHost::focus(HWND h, bool selectAll) const {
+    EditSlot* slot = findSlot(h);
+    if (!slot || !slot->logicalVisible || !slot->enabled) return false;
+    if (slot->viewRect.top < slot->clipTop || slot->viewRect.bottom > slot->clipBot) return false;
+    materializeSlot(*slot);
+    if (GetFocus() != slot->hwnd) SetFocus(slot->hwnd);
+    if (selectAll) SendMessageW(slot->hwnd, EM_SETSEL, 0, -1);
+    if (parent_) InvalidateRect(parent_, nullptr, FALSE);
+    return true;
 }
 
 bool NativeEditHost::focusAt(std::initializer_list<std::pair<RectF, HWND>> fields, float x, float yDoc) const {
     for (const auto& kv : fields) {
-        if (!kv.first.empty() && kv.second && IsWindowVisible(kv.second) &&
-            IsWindowEnabled(kv.second) && kv.first.contains(x, yDoc)) {
-            SetFocus(kv.second);
-            return true;
+        if (!kv.first.empty() && kv.second && kv.first.contains(x, yDoc)) {
+            if (focus(kv.second, false)) return true;
         }
     }
     return false;
+}
+
+void NativeEditHost::blurActive() const {
+    if (!parent_) return;
+    HWND fg = GetFocus();
+    if (fg && findSlot(fg)) {
+        SetFocus(parent_);
+    }
+}
+
+bool NativeEditHost::hasFocusedEdit() const {
+    HWND fg = GetFocus();
+    return fg != nullptr && findSlot(fg) != nullptr;
+}
+
+void NativeEditHost::cycleTabFocus(HWND currentHwnd, bool reverse) const {
+    if (edits_.empty()) return;
+    int curIdx = -1;
+    for (size_t i = 0; i < edits_.size(); ++i) {
+        if (edits_[i].hwnd == currentHwnd) { curIdx = static_cast<int>(i); break; }
+    }
+    const int n = static_cast<int>(edits_.size());
+    const int step = reverse ? -1 : 1;
+    for (int k = 1; k <= n; ++k) {
+        const int idx = ((curIdx < 0 ? (reverse ? 0 : -1) : curIdx) + k * step % n + n) % n;
+        const auto& cand = edits_[static_cast<size_t>(idx)];
+        if (cand.hwnd && cand.logicalVisible && cand.enabled &&
+            cand.viewRect.top >= cand.clipTop && cand.viewRect.bottom <= cand.clipBot) {
+            focus(cand.hwnd, true);
+            return;
+        }
+    }
 }
 
 void NativeEditHost::destroyEdits() {
@@ -207,23 +337,53 @@ void NativeEditHost::resetResources() {
 LRESULT CALLBACK NativeEditHost::subProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                          UINT_PTR, DWORD_PTR refData) {
     auto* self = reinterpret_cast<NativeEditHost*>(refData);
-    if (msg == WM_KEYDOWN && wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-        SendMessageW(hwnd, EM_SETSEL, 0, -1);
-        return 0;
+    if (msg == EM_GETCUEBANNER && self) {
+        if (const EditSlot* slot = self->findSlot(hwnd)) {
+            auto* dst = reinterpret_cast<wchar_t*>(wParam);
+            const size_t cap = (lParam > 0) ? static_cast<size_t>(lParam) : 0;
+            if (dst && cap > 0) {
+                const size_t n = std::min(slot->cue.size(), cap - 1);
+                std::copy_n(slot->cue.data(), n, dst);
+                dst[n] = L'\0';
+                return TRUE;
+            }
+            return FALSE;
+        }
     }
-    if (msg == WM_KEYDOWN && wParam == VK_ESCAPE && self && self->cb_.onEscape) {
-        self->cb_.onEscape();
-        return 0;
+    if (msg == WM_KEYDOWN) {
+        if (wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        if (wParam == VK_TAB && self) {
+            self->cycleTabFocus(hwnd, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            return 0;
+        }
+        if (wParam == VK_ESCAPE && self && self->cb_.onEscape) {
+            self->cb_.onEscape();
+            return 0;
+        }
+        if (wParam == VK_RETURN && self) {
+            if (self->cb_.onEnter) self->cb_.onEnter(hwnd);
+            return 0;
+        }
     }
-    if (msg == WM_KEYDOWN && wParam == VK_RETURN && self && self->cb_.onEnter) {
-        self->cb_.onEnter(hwnd);
+    if (msg == WM_CHAR && (wParam == L'\t' || wParam == L'\r' || wParam == L'\x1B' || wParam == 1)) {
         return 0;
     }
     if (msg == WM_LBUTTONDOWN && self && self->cb_.onInteraction) {
         self->cb_.onInteraction();
     }
-    if ((msg == WM_SETFOCUS || msg == WM_KILLFOCUS) && self && self->cb_.onFocusChanged) {
-        self->cb_.onFocusChanged();
+    if (msg == WM_SETFOCUS && self) {
+        if (self->cb_.onFocusChanged) self->cb_.onFocusChanged();
+    }
+    if (msg == WM_KILLFOCUS && self) {
+        const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        if (EditSlot* slot = self->findSlot(hwnd)) {
+            self->hideSlotHwnd(*slot, false);
+        }
+        if (self->cb_.onFocusChanged) self->cb_.onFocusChanged();
+        return res;
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }

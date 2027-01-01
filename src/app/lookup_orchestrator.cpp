@@ -119,13 +119,14 @@ void LookupOrchestrator::startParagraphTranslate(const RectI& regionRect) {
             std::to_string(regionRect.top) + ")-(" + std::to_string(regionRect.right) + "," +
             std::to_string(regionRect.bottom) + ")");
     deps_.wordHighlight->hideImmediate();
-    deps_.popup->hide();
+    deps_.popup->hideImmediate();
     resetPrefetchState(true);
     submitJob(true, 0, 0, regionRect, false);
 }
 
 void LookupOrchestrator::beginPrefetchAt(int cursorX, int cursorY) {
     logInfo("Background prefetch started on key press at (" + std::to_string(cursorX) + ", " + std::to_string(cursorY) + ")");
+    deps_.popup->finishDismissIfFading();
     resetPrefetchState(false);
     prefetchStartTime_ = std::chrono::steady_clock::now();
     prefetchCursorX_ = cursorX;
@@ -210,6 +211,7 @@ void LookupOrchestrator::onHoldTriggeredAt(int cursorX, int cursorY) {
     }
 
     logInfo("Hover trigger at (" + std::to_string(cursorX) + ", " + std::to_string(cursorY) + ")");
+    deps_.popup->finishDismissIfFading();
     deps_.wordHighlight->cancelUnarmed(0);
     resetPrefetchState(true);
     submitJob(false, cursorX, cursorY, RectI{}, /*deferCloudAi=*/false);

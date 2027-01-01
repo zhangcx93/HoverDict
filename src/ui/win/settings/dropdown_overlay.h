@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/i18n.h"
+#include "platform/win/window_driver_win.h"
 #include "ui/win/d2d_surface.h"
 #include "ui/win/d2d_widgets.h"
 
@@ -83,7 +84,7 @@ public:
     bool itemSelectClientPointPx(int idx, POINT& outPt) const {
         if (!open_ || !hwnd_ || idx < 0 || idx >= static_cast<int>(items_.size())) return false;
         const float xDip = std::min(listRectLocal_.left + 28.0f, std::max(listRectLocal_.left + 8.0f, listRectLocal_.right - 64.0f));
-        const float yDip = listRectLocal_.top + 5.0f - scrollY_ + (static_cast<float>(idx) + 0.5f) * itemH_;
+        const float yDip = listRectLocal_.top + 5.0f - scroll_.snappedDip(dpiScale_) + (static_cast<float>(idx) + 0.5f) * itemH_;
         if (!listRectLocal_.contains(xDip, yDip)) return false;
         outPt = { static_cast<LONG>(std::round(xDip * dpiScale_)),
                   static_cast<LONG>(std::round(yDip * dpiScale_)) };
@@ -100,6 +101,7 @@ private:
     void repaintOverlay() const;
     RectF playButtonRectLocal(const RectF& itemRect) const;
     DropdownHit hitTestActionLocal(float x, float y) const;
+    bool tickAnimation(const ui::FrameTime& ft);
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     void paintToDC(HDC targetDc);
 
@@ -143,8 +145,8 @@ private:
     int hoverPlayIdx_ = -1;
     int hoverChipIdx_ = -1;
     bool trackingLeave_ = false;
-    float scrollY_ = 0.0f;
-    float maxScrollY_ = 0.0f;
+    ui::SmoothScroller scroll_;
+    platform::win32::WindowFrameDriver frameDriver_;
 };
 
 } // namespace settings_ui

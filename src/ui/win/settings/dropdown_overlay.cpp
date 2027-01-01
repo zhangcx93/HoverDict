@@ -13,6 +13,8 @@ namespace settings_ui {
 namespace {
 
 constexpr wchar_t kDropdownOverlayClass[] = L"HoverDict_DropdownOverlayWnd";
+constexpr UINT WM_APP_DROPDOWN_VSYNC = WM_APP + 58;
+constexpr UINT_PTR kDropdownFallbackAnimTimerId = 1058;
 
 void drawPlayIcon(ID2D1RenderTarget* rt, float cx, float cy, ID2D1Brush* br) {
     ComPtr<ID2D1Factory> fac;
@@ -53,6 +55,7 @@ void DropdownOverlay::attach(HWND parent, HINSTANCE hInst, Callbacks cb) {
 void DropdownOverlay::destroy() {
     open_ = false;
     tag_ = 0;
+    frameDriver_.reset();
     if (hwnd_) {
         HWND h = hwnd_;
         hwnd_ = nullptr;
@@ -104,6 +107,10 @@ bool DropdownOverlay::ensureChildWindow() {
         WS_CHILD | WS_CLIPSIBLINGS,
         0, 0, 10, 10,
         parent_, nullptr, hInst_, this);
+    if (hwnd_) {
+        frameDriver_.attach(hwnd_, WM_APP_DROPDOWN_VSYNC, 0, kDropdownFallbackAnimTimerId, true);
+        frameDriver_.updateTargetMonitor();
+    }
     return hwnd_ != nullptr;
 }
 
@@ -166,8 +173,7 @@ void DropdownOverlay::layoutInternal() {
     const float listH = std::min(maxListH, listFullH);
     const float dropH = headerH_ + listH + footerErrH_;
 
-    maxScrollY_ = std::max(0.0f, listFullH - listH);
-    scrollY_ = std::clamp(scrollY_, 0.0f, maxScrollY_);
+    scroll_.syncMax(std::max(0.0f, listFullH - listH), frameDriver_.isAnimating());
 
     float top = anchorWinRect_.bottom + 4.0f;
     if (top + dropH > maxBottom_ && anchorWinRect_.top - 4.0f - dropH > minTop_) {
@@ -236,7 +242,8 @@ void DropdownOverlay::open(int tag,
     hoverIdx_ = -1;
     hoverPlayIdx_ = -1;
     hoverChipIdx_ = -1;
-    scrollY_ = 0.0f;
+    frameDriver_.cancelAnimation();
+    scroll_.reset();
 
     if (!ensureChildWindow()) {
         open_ = false;
@@ -293,6 +300,7 @@ bool DropdownOverlay::close() {
     if (!open_) return false;
     open_ = false;
     tag_ = 0;
+    frameDriver_.cancelAnimation();
     hoverIdx_ = -1;
     hoverPlayIdx_ = -1;
     hoverChipIdx_ = -1;
@@ -314,10 +322,11 @@ DropdownHit DropdownOverlay::hitTestActionLocal(float x, float y) const {
         }
     }
     if (!listRectLocal_.contains(x, y)) return {};
-    const int idx = static_cast<int>((y + scrollY_ - (listRectLocal_.top + 5.0f)) / itemH_);
+    const float effScrollY = scroll_.snappedDip(dpiScale_);
+    const int idx = static_cast<int>((y + effScrollY - (listRectLocal_.top + 5.0f)) / itemH_);
     if (idx < 0 || idx >= static_cast<int>(items_.size())) return {};
-    const float rightInset = (maxScrollY_ > 1.0f) ? 12.0f : 5.0f;
-    const float iy = listRectLocal_.top + 5.0f - scrollY_ + static_cast<float>(idx) * itemH_;
+    const float rightInset = (scroll_.maxScroll > 1.0f) ? 12.0f : 5.0f;
+    const float iy = listRectLocal_.top + 5.0f - effScrollY + static_cast<float>(idx) * itemH_;
     const RectF ir{ listRectLocal_.left + 5.0f, iy, listRectLocal_.right - rightInset, iy + itemH_ };
     if (items_[static_cast<size_t>(idx)].playable && playButtonRectLocal(ir).contains(x, y)) {
         return { DropdownHit::Kind::PlayItem, idx, items_[static_cast<size_t>(idx)].id };
@@ -325,14 +334,20 @@ DropdownHit DropdownOverlay::hitTestActionLocal(float x, float y) const {
     return { DropdownHit::Kind::SelectItem, idx, items_[static_cast<size_t>(idx)].id };
 }
 
+bool DropdownOverlay::tickAnimation(const ui::FrameTime& ft) {
+    if (!open_ || !hwnd_) return false;
+    const bool keepRunning = scroll_.step(ft.dt, dpiScale_);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    return keepRunning;
+}
+
 bool DropdownOverlay::handleWheel(int delta) {
-    if (!open_ || maxScrollY_ <= 0.5f) return false;
+    if (!open_ || scroll_.maxScroll <= 0.5f) return false;
     const float stepDip = platform::win32::querySystemWheelScrollDip(
         delta, std::max(14.0f, itemH_ * 0.55f), std::max(itemH_, listRectLocal_.height()));
-    float next = std::clamp(scrollY_ - stepDip, 0.0f, maxScrollY_);
-    if (std::fabs(next - scrollY_) <= 0.1f) return false;
-    scrollY_ = next;
-    repaintOverlay();
+    if (!scroll_.addStep(-stepDip, delta)) return false;
+    hoverIdx_ = hoverPlayIdx_ = -1;
+    frameDriver_.requestAnimation();
     return true;
 }
 
@@ -391,8 +406,9 @@ void DropdownOverlay::paintToDC(HDC targetDc) {
                     listRectLocal_.right - 2.0f, listRectLocal_.bottom - 3.0f),
         D2D1_ANTIALIAS_MODE_ALIASED);
 
-    float iy = listRectLocal_.top + 5.0f - scrollY_;
-    const float rightInset = (maxScrollY_ > 1.0f) ? 12.0f : 5.0f;
+    const float effScrollY = scroll_.snappedDip(dpiScale_);
+    float iy = listRectLocal_.top + 5.0f - effScrollY;
+    const float rightInset = (scroll_.maxScroll > 1.0f) ? 12.0f : 5.0f;
     for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
         const auto& it = items_[i];
         RectF ir{ listRectLocal_.left + 5.0f, iy, listRectLocal_.right - rightInset, iy + itemH_ };
@@ -438,7 +454,7 @@ void DropdownOverlay::paintToDC(HDC targetDc) {
         iy += itemH_;
     }
     p.rt->PopAxisAlignedClip();
-    p.drawScrollbar(listRectLocal_, scrollY_, maxScrollY_, listRectLocal_.height() + maxScrollY_);
+    p.drawScrollbar(listRectLocal_, effScrollY, scroll_.maxScroll, listRectLocal_.height() + scroll_.maxScroll);
     if (footerErrH_ > 0.0f && !errorNotice_.empty()) {
         const RectF errBox{ 1.0f, listRectLocal_.bottom, w - 1.0f, h - 1.0f };
         p.rt->FillRectangle(D2D1::RectF(errBox.left, errBox.top, errBox.right, errBox.bottom),
@@ -512,6 +528,19 @@ LRESULT DropdownOverlay::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             handleWheel(GET_WHEEL_DELTA_WPARAM(wParam));
             return 0;
 
+        case WM_APP_DROPDOWN_VSYNC:
+            frameDriver_.handleVsync([this](const ui::FrameTime& ft) { return tickAnimation(ft); });
+            return 0;
+
+        case WM_TIMER:
+            if (frameDriver_.handleTimer(
+                    wParam,
+                    [this](const ui::FrameTime& ft) { return tickAnimation(ft); },
+                    [](size_t) {})) {
+                return 0;
+            }
+            break;
+
         case WM_LBUTTONUP: {
             const float x = static_cast<float>(GET_X_LPARAM(lParam)) / dpiScale_;
             const float y = static_cast<float>(GET_Y_LPARAM(lParam)) / dpiScale_;
@@ -524,6 +553,7 @@ LRESULT DropdownOverlay::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DESTROY:
+            frameDriver_.reset();
             hwnd_ = nullptr;
             open_ = false;
             surface_.release();

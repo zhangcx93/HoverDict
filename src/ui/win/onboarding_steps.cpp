@@ -132,8 +132,9 @@ void OnboardingWindow::renderStepLanguages(ui::VStack& page, const ui::UiPainter
                             targetDropOpen_, isHov(HitKind::TargetLangPicker));
         hits_.push_back({ fTarget.control, HitKind::TargetLangPicker, -1, "", false });
 
-        float dropH = 220.0f, anchorBotWin = bodyTop + fTarget.control.bottom - scrollY_;
-        float anchorTopWin = bodyTop + fTarget.control.top - scrollY_;
+        const float effScrollY = scroll_.snappedDip(dpiScale_);
+        float dropH = 220.0f, anchorBotWin = bodyTop + fTarget.control.bottom - effScrollY;
+        float anchorTopWin = bodyTop + fTarget.control.top - effScrollY;
         float dropTop = anchorBotWin + 4.0f;
         if (dropTop + dropH > bodyBottom - 4.0f && anchorTopWin - 4.0f - dropH > bodyTop) dropTop = anchorTopWin - 4.0f - dropH;
         targetDropRect_ = { fTarget.control.left, dropTop, fTarget.control.right, dropTop + dropH };
@@ -355,8 +356,7 @@ void OnboardingWindow::render(HDC targetDc, bool isOffscreenCapture) {
 
     ID2D1RenderTarget* rt = surf_.rt();
     const ui::UiPalette pal = ui::getPalette(dark_);
-    ui::UiBrushes br;
-    br.init(rt, pal);
+    const ui::UiBrushes& br = surf_.brushes(pal, dark_);
     ui::UiPainter p{ rt, surf_.dwrite(), pal, surf_.formats(), br, dark_ };
     hits_.clear();
     rt->Clear(pal.canvasBg);
@@ -394,8 +394,9 @@ void OnboardingWindow::render(HDC targetDc, bool isOffscreenCapture) {
 
     // 3) Scrollable body
     const float bodyTop = stepperTop + kStepperH, bodyBottom = clientH_ - kFooterH, contentW = clientW_ - kPadX * 2.0f;
+    float effScrollY = scroll_.snappedDip(dpiScale_);
     rt->PushAxisAlignedClip(D2D1::RectF(0.0f, bodyTop, clientW_, bodyBottom), D2D1_ANTIALIAS_MODE_ALIASED);
-    rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, bodyTop - scrollY_));
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, bodyTop - effScrollY));
 
     ui::VStack page(kPadX, 18.0f, contentW, 12.0f);
     cloudKeyFieldRect_ = {};
@@ -406,10 +407,11 @@ void OnboardingWindow::render(HDC targetDc, bool isOffscreenCapture) {
 
     docHeight_ = page.bottom() + 18.0f;
     updateScrollBounds();
-    if (!isOffscreenCapture) positionNativeEdits();
+    effScrollY = scroll_.snappedDip(dpiScale_);
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
     rt->PopAxisAlignedClip();
-    p.drawScrollbar({ 0.0f, bodyTop, clientW_, bodyBottom }, scrollY_, maxScrollY_, docHeight_);
+    if (!isOffscreenCapture) positionNativeEdits();
+    p.drawScrollbar({ 0.0f, bodyTop, clientW_, bodyBottom }, effScrollY, scroll_.maxScroll, docHeight_);
 
     // 4) Footer bar
     float fy = clientH_ - kFooterH;

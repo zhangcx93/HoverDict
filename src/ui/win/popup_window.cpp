@@ -25,31 +25,6 @@ constexpr ui::DictFontSizes kPopupFontSizes{
     13.5f, 20.5f, 13.5f, 21.5f
 };
 
-size_t countUtf8CodepointsRange(const std::string& s, size_t start) {
-    size_t n = 0;
-    for (size_t i = start; i < s.size(); ++i) {
-        if ((static_cast<unsigned char>(s[i]) & 0xC0u) != 0x80u) ++n;
-    }
-    return n;
-}
-
-size_t advanceUtf8ByCodepoints(const std::string& s, size_t start, size_t maxCps) {
-    size_t i = start;
-    size_t cps = 0;
-    while (i < s.size() && cps < maxCps) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        size_t len = 1;
-        if ((c & 0x80u) == 0x00u) len = 1;
-        else if ((c & 0xE0u) == 0xC0u) len = 2;
-        else if ((c & 0xF0u) == 0xE0u) len = 3;
-        else if ((c & 0xF8u) == 0xF0u) len = 4;
-        if (i + len > s.size()) { i = s.size(); break; }
-        i += len;
-        ++cps;
-    }
-    return i;
-}
-
 } // namespace
 
 PopupWindow::PopupWindow() = default;
@@ -162,17 +137,20 @@ void PopupWindow::beginPresent(uint64_t requestId, const AppConfig& cfg, bool pa
 }
 
 void PopupWindow::commitPresent(float initialContentH, bool forceZeroScroll) {
+    setLayeredClickThrough(false);
     currentCardH_ = animStartH_ = animTargetH_ = placement_.initialHeightDip;
     animatingHeight_ = false;
-    scrollY_ = targetScrollY_ = 0.0f;
-    scrollSmoothRate_ = 22.0f;
-    maxScrollY_ = forceZeroScroll ? 0.0f : std::max(0.0f, initialContentH - currentCardH_);
-    scrollCueAlpha_ = (maxScrollY_ > 1.0f) ? 1.0f : 0.0f;
-    fadeAlpha_ = shimmerPhase_ = 0.0f;
+    scroll_.reset();
+    scroll_.syncMax(forceZeroScroll ? 0.0f : std::max(0.0f, initialContentH - currentCardH_), false);
+    scrollCueAlpha_ = (scroll_.maxScroll > 1.0f) ? 1.0f : 0.0f;
+    fadePhase_ = FadePhase::FadingIn;
+    fadeAlpha_ = fadeStartAlpha_ = 0.06f;
+    fadeDurationMs_ = kFadeInDurationMs;
+    fadePhaseStart_ = std::chrono::steady_clock::now();
+    shimmerPhase_ = 0.0f;
     hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverHeadword_ = hoverLemma_ = copiedToastActive_ = false;
     hasCursorClientPt_ = false;
     sentenceHover_ = {};
-    showTime_ = std::chrono::steady_clock::now();
 
     if (!surf_.ensureRenderTarget() || !surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx, true)) {
         return;
@@ -274,54 +252,13 @@ void PopupWindow::showParagraphPending(uint64_t requestId, const RectI& regionRe
     commitPresent(totalContentH_);
 }
 
-void PopupWindow::updateParagraphHeightTarget() {
-    float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
-    animTargetH_ = desiredH;
-    maxScrollY_ = std::max(0.0f, totalContentH_ - desiredH);
-    scrollY_ = std::min(scrollY_, maxScrollY_);
-    targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
-    if (std::fabs(animTargetH_ - currentCardH_) > 0.35f) {
-        streamingHeightLerp_ = true;
-    }
-}
-
-bool PopupWindow::advanceParagraphReveal(float dt) {
-    if (!paragraphMode_ || paraDisplayedUtf8_.size() >= paraReceivedUtf8_.size()) return false;
-    const size_t remCps = countUtf8CodepointsRange(paraReceivedUtf8_, paraDisplayedUtf8_.size());
-    if (remCps == 0) {
-        paraDisplayedUtf8_ = paraReceivedUtf8_;
-        updateParagraphBodyLayout();
-        updateParagraphHeightTarget();
-        return true;
-    }
-
-    const double cpsPerSec = paraStreamDone_
-        ? std::max(220.0, static_cast<double>(remCps) * 16.0)
-        : std::max(95.0, static_cast<double>(remCps) * 10.5);
-    paraRevealBudget_ += cpsPerSec * static_cast<double>(dt);
-    size_t stepCps = static_cast<size_t>(std::floor(paraRevealBudget_));
-    if (stepCps == 0) return false;
-    paraRevealBudget_ -= static_cast<double>(stepCps);
-    stepCps = std::min(stepCps, remCps);
-
-    size_t nextEnd = advanceUtf8ByCodepoints(paraReceivedUtf8_, paraDisplayedUtf8_.size(), stepCps);
-    if (nextEnd > paraDisplayedUtf8_.size()) {
-        paraDisplayedUtf8_.assign(paraReceivedUtf8_, 0, nextEnd);
-        updateParagraphBodyLayout();
-        updateParagraphHeightTarget();
-        return true;
-    }
-    return false;
-}
-
 void PopupWindow::appendParagraphStreamChunk(uint64_t requestId, const std::string& deltaUtf8) {
     if (!visible_ || !paragraphMode_ || requestId != activeRequestId_ || deltaUtf8.empty()) return;
     const bool wasEmpty = paraDisplayedUtf8_.empty();
     paraReceivedUtf8_ += deltaUtf8;
     if (wasEmpty) {
-        // Reveal initial token immediately for zero perceived TTFT while smoothing large bursts.
-        size_t firstEnd = advanceUtf8ByCodepoints(paraReceivedUtf8_, 0, 3);
-        paraDisplayedUtf8_.assign(paraReceivedUtf8_, 0, firstEnd);
+        paraRevealBudget_ = 3.0;
+        advanceParagraphReveal(0.0f);
         paraRevealBudget_ = 0.0;
         buildParagraphLayouts();
         updateParagraphHeightTarget();
@@ -389,7 +326,7 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
         const bool hwChanged = !prevHw.empty() && toLowerUtf8(displayedHeadword()) != toLowerUtf8(prevHw);
         if (!ai.word.empty() && (hwChanged || wasVisionFallback)) ocrHit_.word = ai.word;
         resetHoverForWordReplace();
-        if (hwChanged || wasVisionFallback) scrollY_ = targetScrollY_ = 0.0f;
+        if (hwChanged || wasVisionFallback) scroll_.reset();
     } else {
         bool dictChanged = false;
         if (!ai.word.empty() && !hasOfflineContent_) {
@@ -434,9 +371,7 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
             decision.maxScrollDip = std::max(0.0f, totalContentH_ - desiredH);
         }
     }
-    maxScrollY_ = decision.maxScrollDip;
-    scrollY_ = std::min(scrollY_, maxScrollY_);
-    targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
+    scroll_.syncMax(decision.maxScrollDip, true);
 
     if (upgradingFromPartial) {
         if (decision.shouldAnimateExpand || streamingHeightLerp_) {
@@ -472,9 +407,7 @@ void PopupWindow::reconcileHeightToContent(bool rebuildAll) {
         }
     }
     float desiredH = std::min(placement_.maxExpandHeightDip, std::max(minHeightDip_, totalContentH_));
-    maxScrollY_ = std::max(0.0f, totalContentH_ - desiredH);
-    scrollY_ = std::min(scrollY_, maxScrollY_);
-    targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
+    scroll_.syncMax(std::max(0.0f, totalContentH_ - desiredH), true);
     if (std::fabs(desiredH - currentCardH_) > 0.5f) {
         animStartH_ = currentCardH_;
         animTargetH_ = desiredH;
@@ -562,9 +495,7 @@ void PopupWindow::updateAnchorWordRect(uint64_t requestId, const RectI& wordRect
                 placement_ = nextPl;
                 currentCardH_ = std::min(currentCardH_, placement_.maxExpandHeightDip);
                 animTargetH_ = std::min(animTargetH_, placement_.maxExpandHeightDip);
-                maxScrollY_ = std::max(0.0f, totalContentH_ - currentCardH_);
-                scrollY_ = std::min(scrollY_, maxScrollY_);
-                targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
+                scroll_.syncMax(std::max(0.0f, totalContentH_ - currentCardH_), true);
                 if (surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx, true)) {
                     frameDriver_.updateTargetMonitorAt({ placement_.cardLeftPx, placement_.cardTopPx });
                     renderFrame();
@@ -637,25 +568,65 @@ void PopupWindow::toggleSentenceSpeak() {
     renderFrame();
 }
 
-void PopupWindow::hide() {
-    if (!visible_) return;
+void PopupWindow::setLayeredClickThrough(bool enable) {
+    if (!hwnd_ || clickThroughApplied_ == enable) return;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (enable) ex |= WS_EX_TRANSPARENT;
+    else ex &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+    SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+    clickThroughApplied_ = enable;
+}
+
+void PopupWindow::completeFadeOut() {
+    fadePhase_ = FadePhase::Hidden;
+    fadeAlpha_ = 0.0f;
+    hasPresentedFrame_ = false;
+    frameDriver_.cancelAnimation();
+    setLayeredClickThrough(false);
+    if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
+    releaseCachedLayoutsAndSurface();
+}
+
+void PopupWindow::resetDismissState() {
     lastSentenceAlignmentCount_ = sentenceBlock_.alignRanges.size();
-    visible_ = false;
-    pinned_ = false;
-    hoverPin_ = false;
-    aiPending_ = false;
-    visionFallbackPending_ = false;
-    paragraphMode_ = false;
-    streamingHeightLerp_ = false;
-    trackingMouseLeave_ = false;
-    hasCursorClientPt_ = false;
+    visible_ = pinned_ = hoverPin_ = aiPending_ = visionFallbackPending_ = paragraphMode_ = false;
+    streamingHeightLerp_ = animatingHeight_ = trackingMouseLeave_ = hasCursorClientPt_ = false;
+    hoverHeadword_ = hoverLemma_ = hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverParaCopy_ = copiedToastActive_ = false;
+    hoveredToggleBlock_ = -1;
     sentenceHover_ = {};
     speaker_.reset();
     frameDriver_.disarmAllDeadlines();
-    frameDriver_.cancelAnimation();
-    if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
-    releaseCachedLayoutsAndSurface();
+}
+
+void PopupWindow::hide() {
+    if (!visible_) return;
+    resetDismissState();
     notifyStateChanged();
+
+    if (!hwnd_ || !hasPresentedFrame_ || !surf_.backBuffer().valid() || fadeAlpha_ <= 0.04f) {
+        completeFadeOut();
+        return;
+    }
+    setLayeredClickThrough(true);
+    fadeStartAlpha_ = std::clamp(fadeAlpha_, 0.04f, 1.0f);
+    fadeDurationMs_ = std::max(45.0f, kFadeOutDurationMs * fadeStartAlpha_);
+    fadePhase_ = FadePhase::FadingOut;
+    fadePhaseStart_ = std::chrono::steady_clock::now();
+    frameDriver_.requestAnimation();
+}
+
+void PopupWindow::hideImmediate() {
+    if (visible_) {
+        resetDismissState();
+        completeFadeOut();
+        notifyStateChanged();
+    } else if (fadePhase_ == FadePhase::FadingOut) {
+        completeFadeOut();
+    }
+}
+
+void PopupWindow::finishDismissIfFading() {
+    if (!visible_ && fadePhase_ == FadePhase::FadingOut) completeFadeOut();
 }
 
 void PopupWindow::setPinned(bool pinned) {
@@ -670,7 +641,7 @@ void PopupWindow::togglePin() {
 }
 
 void PopupWindow::handleDisplayOrDpiChange() {
-    hide();
+    hideImmediate();
     releaseCachedLayoutsAndSurface();
     surf_.releaseTargetOnly();
 }
@@ -690,27 +661,22 @@ float PopupWindow::cardTopLocalDip() const {
 }
 
 float PopupWindow::scrollConvergenceEpsDip() const {
-    return 0.20f / std::max(1.0f, placement_.dpiScale);
+    return scroll_.eps(placement_.dpiScale);
 }
 
 bool PopupWindow::isActivelyScrolling() const {
-    return std::fabs(targetScrollY_ - scrollY_) > scrollConvergenceEpsDip();
+    return scroll_.isMoving(placement_.dpiScale);
 }
 
 void PopupWindow::handleWheelDelta(int wheelDelta) {
-    if (!visible_ || maxScrollY_ <= 0.5f || wheelDelta == 0) return;
+    if (!visible_ || scroll_.maxScroll <= 0.5f || wheelDelta == 0) return;
     const float bodyViewH = std::max(21.0f, currentCardH_ - stickyHeaderH_);
     const float stepDip = platform::win32::querySystemWheelScrollDip(wheelDelta, 21.0f, bodyViewH);
-    if (std::fabs(stepDip) < 0.01f) return;
+    if (!scroll_.addStep(-stepDip, wheelDelta)) return;
 
     sentenceHover_ = {};
     hoveredToggleBlock_ = -1;
     hoverSentenceSpeaker_ = false;
-
-    // Fine sub-detent streams (Precision Touchpad / high-res free-spin wheels) already carry OS finger
-    // tracking & inertia, so track tightly; discrete notched wheel detents glide smoothly across VBlanks.
-    scrollSmoothRate_ = (std::abs(wheelDelta) < (WHEEL_DELTA / 2)) ? 55.0f : 22.0f;
-    targetScrollY_ = std::clamp(targetScrollY_ - stepDip, 0.0f, maxScrollY_);
     frameDriver_.requestAnimation();
 }
 
@@ -719,7 +685,12 @@ std::string PopupWindow::displayedPhonetic() const {
 }
 
 void PopupWindow::finishAnimationsNow() {
+    if (!visible_) {
+        if (fadePhase_ == FadePhase::FadingOut) completeFadeOut();
+        return;
+    }
     fadeAlpha_ = 1.0f;
+    fadePhase_ = FadePhase::Steady;
     if (paragraphMode_ && paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()) {
         paraDisplayedUtf8_ = paraReceivedUtf8_;
         updateParagraphBodyLayout();
@@ -733,8 +704,8 @@ void PopupWindow::finishAnimationsNow() {
     }
     aiRevealProgress_ = 1.0f;
     senseBlock_.snapReelScrollToTarget();
-    scrollY_ = targetScrollY_;
-    scrollCueAlpha_ = (maxScrollY_ > 1.0f && scrollY_ < maxScrollY_ - 4.0f) ? 1.0f : 0.0f;
+    scroll_.value = scroll_.target;
+    scrollCueAlpha_ = (scroll_.maxScroll > 1.0f && scroll_.value < scroll_.maxScroll - 4.0f) ? 1.0f : 0.0f;
     frameDriver_.cancelAnimation();
     renderFrame();
 }
@@ -798,7 +769,7 @@ void PopupWindow::updateHoverStateAtClientPt(int clientX, int clientY, bool sche
     const bool inCard = (lx >= 0.0f && lx <= placement_.cardWidthDip && vy >= 0.0f && vy <= currentCardH_);
     const bool inHeader = inCard && (vy <= stickyHeaderH_);
     const bool inBody = inCard && (vy > stickyHeaderH_) && !isActivelyScrolling();
-    const float ly = vy + scrollY_;
+    const float ly = vy + scroll_.snappedDip(placement_.dpiScale);
     const bool pn = inHeader && !pinBtn_.empty() && pinBtn_.contains(lx, vy);
 
     if (paragraphMode_) {
@@ -832,12 +803,37 @@ void PopupWindow::updateHoverStateAtClientPt(int clientX, int clientY, bool sche
 }
 
 bool PopupWindow::tickAnimation(const ui::FrameTime& ft) {
-    bool keepRunning = false, visualDirty = false;
-    const bool fadeChanged = (fadeAlpha_ < 1.0f);
+    if (fadePhase_ == FadePhase::FadingOut) {
+        const float t = std::clamp(ft.elapsedMsSince(fadePhaseStart_) / std::max(1.0f, fadeDurationMs_), 0.0f, 1.0f);
+        const float inv = 1.0f - t;
+        fadeAlpha_ = fadeStartAlpha_ * (inv * inv);
+        if (t >= 1.0f || fadeAlpha_ <= 0.012f) {
+            completeFadeOut();
+            return false;
+        }
+        const BYTE alphaByte = static_cast<BYTE>(std::max(1, static_cast<int>(std::lround(255.0f * fadeAlpha_))));
+        if (!surf_.presentLayeredAlphaOnly(hwnd_, alphaByte)) {
+            completeFadeOut();
+            return false;
+        }
+        return true;
+    }
+    if (!visible_) return false;
 
-    if (fadeChanged) {
-        fadeAlpha_ = std::min(1.0f, easeOutCubic(ft.elapsedMsSince(showTime_) / 95.0f));
-        if (fadeAlpha_ < 1.0f) keepRunning = true;
+    bool keepRunning = false, visualDirty = false;
+    bool fadeChanged = false;
+
+    if (fadePhase_ == FadePhase::FadingIn) {
+        fadeChanged = true;
+        const float t = std::clamp(ft.elapsedMsSince(fadePhaseStart_) / kFadeInDurationMs, 0.0f, 1.0f);
+        const float inv = 1.0f - t;
+        fadeAlpha_ = std::max(0.06f, 1.0f - inv * inv);
+        if (t >= 1.0f) {
+            fadeAlpha_ = 1.0f;
+            fadePhase_ = FadePhase::Steady;
+        } else {
+            keepRunning = true;
+        }
     }
     if (paragraphMode_ && paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()) {
         advanceParagraphReveal(ft.dt);
@@ -864,15 +860,15 @@ bool PopupWindow::tickAnimation(const ui::FrameTime& ft) {
     }
     const float scrollEps = scrollConvergenceEpsDip();
     if (senseBlock_.advanceReelScroll(ft.dt, scrollEps)) { visualDirty = true; keepRunning = true; }
-    const float prevScrollY = scrollY_;
-    if (ui::stepSmoothValue(scrollY_, targetScrollY_, ft.dt, scrollSmoothRate_, scrollEps)) {
+    const float prevScrollY = scroll_.value;
+    if (scroll_.step(ft.dt, placement_.dpiScale)) {
         visualDirty = true; keepRunning = true;
-    } else if (scrollY_ != prevScrollY) {
+    } else if (scroll_.value != prevScrollY) {
         visualDirty = true;
         if (trackingMouseLeave_ && hasCursorClientPt_) updateHoverStateAtClientPt(lastCursorClientPt_.x, lastCursorClientPt_.y, false);
     }
 
-    float desiredCue = (maxScrollY_ > 1.0f && scrollY_ < maxScrollY_ - 4.0f) ? 1.0f : 0.0f;
+    float desiredCue = (scroll_.maxScroll > 1.0f && scroll_.value < scroll_.maxScroll - 4.0f) ? 1.0f : 0.0f;
     if (std::fabs(desiredCue - scrollCueAlpha_) > 0.02f) {
         visualDirty = true;
         scrollCueAlpha_ += (desiredCue - scrollCueAlpha_) * std::min(1.0f, ft.dt * 10.0f);
@@ -902,9 +898,12 @@ bool PopupWindow::tickAnimation(const ui::FrameTime& ft) {
 LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_NCHITTEST:
+            if (!visible_) return HTTRANSPARENT;
+            break;
         case WM_WINDOWPOSCHANGED: {
             const LRESULT res = DefWindowProcW(hwnd_, msg, wParam, lParam);
-            if (visible_) frameDriver_.handleWindowPosChanged(lParam);
+            if (visible_ || fadePhase_ == FadePhase::FadingOut) frameDriver_.handleWindowPosChanged(lParam);
             return res;
         }
         case WM_SETTINGCHANGE:
@@ -916,12 +915,12 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
         case WM_APP_POPUP_VSYNC:
-            frameDriver_.handleVsync([this](const ui::FrameTime& ft) { return visible_ && tickAnimation(ft); });
+            frameDriver_.handleVsync([this](const ui::FrameTime& ft) { return tickAnimation(ft); });
             return 0;
         case WM_TIMER:
             if (frameDriver_.handleTimer(
                     wParam,
-                    [this](const ui::FrameTime& ft) { return visible_ && tickAnimation(ft); },
+                    [this](const ui::FrameTime& ft) { return tickAnimation(ft); },
                     [this](size_t slot) {
                         if (slot == kDeadlineCopiedToast && copiedToastActive_) { copiedToastActive_ = false; if (visible_) renderFrame(); }
                     })) {
@@ -962,7 +961,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             float vy = static_cast<float>(GET_Y_LPARAM(lParam)) / placement_.dpiScale - cardTopLocalDip();
             if (lx < 0.0f || lx > placement_.cardWidthDip || vy < 0.0f || vy > currentCardH_) return 0;
             bool inHeader = (vy <= stickyHeaderH_);
-            float ly = vy + scrollY_;
+            float ly = vy + scroll_.snappedDip(placement_.dpiScale);
             if (inHeader && !pinBtn_.empty() && pinBtn_.contains(lx, vy)) {
                 togglePin();
                 return 0;
