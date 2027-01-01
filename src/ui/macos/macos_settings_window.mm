@@ -313,7 +313,7 @@ struct MacSettingsWindow::Impl {
     NSTextField* ttsCloudModelTf = nil;
     NSTextField* ttsCloudVoiceTf = nil;
     NSTextField* hwSummaryLbl = nil;
-    NSStackView* aiTestStatusRow = nil;
+    NSView* aiTestStatusRow = nil;
     NSImageView* aiTestStatusIcon = nil;
     NSTextField* aiTestStatusLbl = nil;
     NSLayoutConstraint* aiTestStatusLeading = nil;
@@ -414,6 +414,7 @@ struct MacSettingsWindow::Impl {
     std::string previewErrorText;
 
     int activeTab = 0;       // 0=General, 1=Languages, 2=AI Setup, 3=Offline Dictionaries, 4=About
+    int mountedTab = -1;
     int libSubtab = 0;       // 0=Installed, 1=Official Catalog, 2=Hugging Face
     int catalogFilter = 0;   // 0=All, 1=Vision, 2=Translators, 3=Speech, 4=Voice (TTS)
     UiLang lastSidebarLang = UiLang::En;
@@ -1058,7 +1059,10 @@ struct MacSettingsWindow::Impl {
                         NSLayoutConstraint* __strong & ioWidthConstraint,
                         bool resetScrollTop) {
         if (!scrollView || !doc) return;
-        if (scrollView.documentView != doc) {
+        const bool didSwap = (scrollView.documentView != doc);
+        const bool preserveScroll = (!resetScrollTop && scrollView.documentView != nil && didSwap);
+        const NSPoint savedOrigin = preserveScroll ? scrollView.contentView.bounds.origin : NSZeroPoint;
+        if (didSwap) {
             if (ioWidthConstraint) {
                 ioWidthConstraint.active = NO;
                 ioWidthConstraint = nil;
@@ -1067,9 +1071,17 @@ struct MacSettingsWindow::Impl {
             NSLayoutConstraint* wc = [doc.widthAnchor constraintEqualToAnchor:scrollView.contentView.widthAnchor];
             wc.active = YES;
             ioWidthConstraint = wc;
+            if (scrollView.window) [scrollView.window layoutIfNeeded];
+            else [scrollView layoutSubtreeIfNeeded];
         }
         if (resetScrollTop) {
             [scrollView.contentView scrollToPoint:NSZeroPoint];
+            [scrollView reflectScrolledClipView:scrollView.contentView];
+        } else if (preserveScroll) {
+            NSRect proposed = scrollView.contentView.bounds;
+            proposed.origin = savedOrigin;
+            NSRect clamped = [scrollView.contentView constrainBoundsRect:proposed];
+            [scrollView.contentView scrollToPoint:clamped.origin];
             [scrollView reflectScrolledClipView:scrollView.contentView];
         }
     }
@@ -1087,11 +1099,7 @@ struct MacSettingsWindow::Impl {
         hdrRow.alignment = NSLayoutAttributeCenterY;
         hdrRow.spacing = 12.0;
 
-        NSStackView* titles = [[NSStackView alloc] init];
-        titles.orientation = NSUserInterfaceLayoutOrientationVertical;
-        titles.alignment = NSLayoutAttributeLeading;
-        titles.spacing = 3.0;
-        [titles setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSStackView* titles = macui::makeWrappingTextColumn(3.0);
 
         NSTextField* h = [NSTextField labelWithString:macui::nsFromUtf8(title)];
         h.font = macui::uiFont(20.0, NSFontWeightBold);
@@ -1099,11 +1107,9 @@ struct MacSettingsWindow::Impl {
         [titles addArrangedSubview:h];
 
         if (!subtitle.empty()) {
-            NSTextField* sub = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(subtitle)];
-            sub.font = macui::uiFont(12.5, NSFontWeightRegular);
-            sub.textColor = [NSColor secondaryLabelColor];
-            [sub setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-            [titles addArrangedSubview:sub];
+            macui::addPinnedWrappingLabel(titles, subtitle,
+                                          macui::uiFont(12.5, NSFontWeightRegular),
+                                          [NSColor secondaryLabelColor]);
         }
 
         [hdrRow addView:titles inGravity:NSStackViewGravityLeading];
@@ -1178,21 +1184,23 @@ struct MacSettingsWindow::Impl {
         if (needDivider && cardStack.arrangedSubviews.count > 0) {
             appendCardDivider(cardStack);
         }
-        rowView.translatesAutoresizingMaskIntoConstraints = NO;
-        [cardStack addArrangedSubview:rowView];
-        [rowView.leadingAnchor constraintEqualToAnchor:cardStack.leadingAnchor].active = YES;
-        [rowView.trailingAnchor constraintEqualToAnchor:cardStack.trailingAnchor].active = YES;
+        NSView* mounted = [rowView isKindOfClass:[NSStackView class]]
+            ? macui::wrapHorizontalStackWithVerticalInsets((NSStackView*)rowView)
+            : rowView;
+        mounted.translatesAutoresizingMaskIntoConstraints = NO;
+        [cardStack addArrangedSubview:mounted];
+        [mounted.leadingAnchor constraintEqualToAnchor:cardStack.leadingAnchor].active = YES;
+        [mounted.trailingAnchor constraintEqualToAnchor:cardStack.trailingAnchor].active = YES;
     }
 
     enum class AiTestState { Hidden, Testing, Success, Error };
 
     void appendAiTestStatusRow(NSStackView* cardStack, CGFloat topInset = 0.0) {
-        aiTestStatusRow = [[NSStackView alloc] init];
-        aiTestStatusRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        aiTestStatusRow.alignment = NSLayoutAttributeCenterY;
-        aiTestStatusRow.spacing = 6.0;
-        aiTestStatusRow.edgeInsets = NSEdgeInsetsMake(topInset, 14.0, 10.0, 14.0);
-        aiTestStatusRow.hidden = YES;
+        NSStackView* statusStack = [[NSStackView alloc] init];
+        statusStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        statusStack.alignment = NSLayoutAttributeCenterY;
+        statusStack.spacing = 6.0;
+        statusStack.edgeInsets = NSEdgeInsetsMake(topInset, 14.0, 10.0, 14.0);
 
         aiTestStatusIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, 14, 14)];
         aiTestStatusIcon.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1208,8 +1216,10 @@ struct MacSettingsWindow::Impl {
         [aiTestStatusLbl setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
         [aiTestStatusLbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-        [aiTestStatusRow addArrangedSubview:aiTestStatusIcon];
-        [aiTestStatusRow addArrangedSubview:aiTestStatusLbl];
+        [statusStack addArrangedSubview:aiTestStatusIcon];
+        [statusStack addArrangedSubview:aiTestStatusLbl];
+        aiTestStatusRow = macui::wrapHorizontalStackWithVerticalInsets(statusStack);
+        aiTestStatusRow.hidden = YES;
         aiTestStatusRow.translatesAutoresizingMaskIntoConstraints = NO;
         [cardStack addArrangedSubview:aiTestStatusRow];
     }
@@ -1263,34 +1273,14 @@ struct MacSettingsWindow::Impl {
         NSView* row = [[NSView alloc] init];
         row.translatesAutoresizingMaskIntoConstraints = NO;
 
-        NSStackView* left = [[NSStackView alloc] init];
-        left.orientation = NSUserInterfaceLayoutOrientationVertical;
-        left.alignment = NSLayoutAttributeLeading;
-        left.spacing = 2.0;
-        left.translatesAutoresizingMaskIntoConstraints = NO;
-        [left setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [left setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-
-        NSTextField* t = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(title)];
-        t.font = macui::uiFont(13.0, NSFontWeightRegular);
-        t.textColor = [NSColor labelColor];
-        t.alignment = NSTextAlignmentLeft;
-        [t setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [t setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-        [left addArrangedSubview:t];
-        [t.leadingAnchor constraintEqualToAnchor:left.leadingAnchor].active = YES;
-        [t.trailingAnchor constraintEqualToAnchor:left.trailingAnchor].active = YES;
-
+        NSStackView* left = macui::makeWrappingTextColumn(2.0);
+        macui::addPinnedWrappingLabel(left, title,
+                                      macui::uiFont(13.0, NSFontWeightRegular),
+                                      [NSColor labelColor]);
         if (!subtitle.empty()) {
-            NSTextField* s = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(subtitle)];
-            s.font = macui::uiFont(11.5, NSFontWeightRegular);
-            s.textColor = [NSColor secondaryLabelColor];
-            s.alignment = NSTextAlignmentLeft;
-            [s setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-            [s setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-            [left addArrangedSubview:s];
-            [s.leadingAnchor constraintEqualToAnchor:left.leadingAnchor].active = YES;
-            [s.trailingAnchor constraintEqualToAnchor:left.trailingAnchor].active = YES;
+            macui::addPinnedWrappingLabel(left, subtitle,
+                                          macui::uiFont(11.5, NSFontWeightRegular),
+                                          [NSColor secondaryLabelColor]);
         }
 
         [row addSubview:left];
@@ -1413,8 +1403,10 @@ struct MacSettingsWindow::Impl {
 
         const int tab = std::clamp(activeTab, 0, 4);
         activeTab = tab;
+        const bool effectiveReset = resetScrollTop || (mountedTab != tab);
         if (!tabDirty[tab] && tabDocs[tab] != nil) {
-            mountScrollDoc(contentScroll, tabDocs[tab], activeDocWidthConstraint, resetScrollTop);
+            mountScrollDoc(contentScroll, tabDocs[tab], activeDocWidthConstraint, effectiveReset);
+            mountedTab = tab;
             return;
         }
 
@@ -1430,14 +1422,15 @@ struct MacSettingsWindow::Impl {
 
         tabDocs[tab] = doc;
         tabDirty[tab] = false;
-        mountScrollDoc(contentScroll, doc, activeDocWidthConstraint, true);
+        mountScrollDoc(contentScroll, doc, activeDocWidthConstraint, effectiveReset);
+        mountedTab = tab;
     }
 
     void rebuildActiveTab(bool forceSidebarReload = false) {
         const int tab = std::clamp(activeTab, 0, 4);
         tabDirty[tab] = true;
         if (tab == 2) tabDirty[1] = true; // Tab 1 displays a passive summary of the active TTS engine
-        presentActiveTab(forceSidebarReload, true);
+        presentActiveTab(forceSidebarReload, false);
     }
 
     // -----------------------------------------------------------------------
@@ -1950,11 +1943,6 @@ struct MacSettingsWindow::Impl {
             row.alignment = NSLayoutAttributeCenterY;
             row.spacing = 8.0;
             row.edgeInsets = NSEdgeInsetsMake(6, 8, 6, 8);
-            row.wantsLayer = YES;
-            row.layer.cornerRadius = 7.0;
-            if (selected) {
-                row.layer.backgroundColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.13].CGColor;
-            }
 
             HoverDictRowClickView* clickArea = [[HoverDictRowClickView alloc] init];
             clickArea.target = delegate;
@@ -2007,8 +1995,14 @@ struct MacSettingsWindow::Impl {
 
             [row addView:clickArea inGravity:NSStackViewGravityLeading];
             [row addView:playBtn inGravity:NSStackViewGravityTrailing];
-            [stack addArrangedSubview:row];
-            [row.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-16.0].active = YES;
+            NSView* rowHolder = macui::wrapHorizontalStackWithVerticalInsets(row);
+            rowHolder.wantsLayer = YES;
+            rowHolder.layer.cornerRadius = 7.0;
+            if (selected) {
+                rowHolder.layer.backgroundColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.13].CGColor;
+            }
+            [stack addArrangedSubview:rowHolder];
+            [rowHolder.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-16.0].active = YES;
         }
 
         mountScrollDoc(voicePopoverScroll, doc, voicePopoverDocWidthConstraint, true);
@@ -2092,15 +2086,16 @@ struct MacSettingsWindow::Impl {
         voicePopoverErrorLbl.hidden = YES;
         voicePopoverErrorLbl.translatesAutoresizingMaskIntoConstraints = NO;
 
-        [root addSubview:hdr];
+        NSView* hdrWrap = macui::wrapHorizontalStackWithVerticalInsets(hdr);
+        [root addSubview:hdrWrap];
         [root addSubview:topDiv];
         [root addSubview:voicePopoverScroll];
         [root addSubview:voicePopoverErrorLbl];
         [NSLayoutConstraint activateConstraints:@[
-            [hdr.topAnchor constraintEqualToAnchor:root.topAnchor],
-            [hdr.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-            [hdr.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-            [topDiv.topAnchor constraintEqualToAnchor:hdr.bottomAnchor],
+            [hdrWrap.topAnchor constraintEqualToAnchor:root.topAnchor],
+            [hdrWrap.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+            [hdrWrap.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+            [topDiv.topAnchor constraintEqualToAnchor:hdrWrap.bottomAnchor],
             [topDiv.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
             [topDiv.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
             [voicePopoverScroll.topAnchor constraintEqualToAnchor:topDiv.bottomAnchor],
@@ -2406,7 +2401,7 @@ struct MacSettingsWindow::Impl {
             row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
             row.alignment = NSLayoutAttributeCenterY;
             row.spacing = 11.0;
-            row.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
+            row.edgeInsets = NSEdgeInsetsMake(0, 14, 0, 14);
             row.translatesAutoresizingMaskIntoConstraints = NO;
 
             NSButton* radio = [NSButton radioButtonWithTitle:@"" target:delegate action:@selector(onSelectProvider:)];
@@ -2416,28 +2411,19 @@ struct MacSettingsWindow::Impl {
 
             [row addArrangedSubview:macui::makeSymbolBadge(specs[i].symbol, specs[i].tint, 26.0)];
 
-            NSStackView* txtCol = [[NSStackView alloc] init];
-            txtCol.orientation = NSUserInterfaceLayoutOrientationVertical;
-            txtCol.alignment = NSLayoutAttributeLeading;
-            txtCol.spacing = 2.0;
-            [txtCol setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-
-            NSTextField* t = [NSTextField labelWithString:macui::nsFromUtf8(trUtf8(lang, specs[i].title))];
-            t.font = macui::uiFont(13.0, selected ? NSFontWeightSemibold : NSFontWeightRegular);
-            t.textColor = [NSColor labelColor];
-            [txtCol addArrangedSubview:t];
-
-            NSTextField* s = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(trUtf8(lang, specs[i].sub))];
-            s.font = macui::uiFont(11.5, NSFontWeightRegular);
-            s.textColor = [NSColor secondaryLabelColor];
-            [s setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-            [txtCol addArrangedSubview:s];
+            NSStackView* txtCol = macui::makeWrappingTextColumn(2.0);
+            macui::addPinnedWrappingLabel(txtCol, trUtf8(lang, specs[i].title),
+                                          macui::uiFont(13.0, selected ? NSFontWeightSemibold : NSFontWeightRegular),
+                                          [NSColor labelColor]);
+            macui::addPinnedWrappingLabel(txtCol, trUtf8(lang, specs[i].sub),
+                                          macui::uiFont(11.5, NSFontWeightRegular),
+                                          [NSColor secondaryLabelColor]);
             [row addArrangedSubview:txtCol];
 
             [rowWrap addSubview:row];
             [NSLayoutConstraint activateConstraints:@[
-                [row.topAnchor constraintEqualToAnchor:rowWrap.topAnchor],
-                [row.bottomAnchor constraintEqualToAnchor:rowWrap.bottomAnchor],
+                [row.topAnchor constraintEqualToAnchor:rowWrap.topAnchor constant:10.0],
+                [row.bottomAnchor constraintEqualToAnchor:rowWrap.bottomAnchor constant:-10.0],
                 [row.leadingAnchor constraintEqualToAnchor:rowWrap.leadingAnchor],
                 [row.trailingAnchor constraintEqualToAnchor:rowWrap.trailingAnchor],
             ]];
@@ -2763,22 +2749,15 @@ struct MacSettingsWindow::Impl {
                 infoRow.edgeInsets = NSEdgeInsetsMake(10, 14, 10, 14);
                 [infoRow addArrangedSubview:macui::makeSymbolBadge(@"checkmark.seal.fill", [NSColor systemGreenColor], 24.0)];
 
-                NSStackView* infoCol = [[NSStackView alloc] init];
-                infoCol.orientation = NSUserInterfaceLayoutOrientationVertical;
-                infoCol.alignment = NSLayoutAttributeLeading;
-                infoCol.spacing = 2.0;
-                [infoCol setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-                NSTextField* itTitle = [NSTextField labelWithString:macui::nsFromUtf8(
-                    trUtf8(lang, settings_ui::officialCloudTitleId(cm)))];
-                itTitle.font = macui::uiFont(12.5, NSFontWeightSemibold);
-                itTitle.textColor = [NSColor labelColor];
-                [infoCol addArrangedSubview:itTitle];
-                NSTextField* itDesc = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(
-                    trUtf8(lang, settings_ui::officialCloudDescId(cm)))];
-                itDesc.font = macui::uiFont(11.5, NSFontWeightRegular);
-                itDesc.textColor = [NSColor secondaryLabelColor];
-                [itDesc setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-                [infoCol addArrangedSubview:itDesc];
+                NSStackView* infoCol = macui::makeWrappingTextColumn(2.0);
+                macui::addPinnedWrappingLabel(infoCol,
+                                              trUtf8(lang, settings_ui::officialCloudTitleId(cm)),
+                                              macui::uiFont(12.5, NSFontWeightSemibold),
+                                              [NSColor labelColor]);
+                macui::addPinnedWrappingLabel(infoCol,
+                                              trUtf8(lang, settings_ui::officialCloudDescId(cm)),
+                                              macui::uiFont(11.5, NSFontWeightRegular),
+                                              [NSColor secondaryLabelColor]);
                 [infoRow addArrangedSubview:infoCol];
                 appendCardRowView(cfgCard, infoRow, true);
 
@@ -3119,27 +3098,21 @@ struct MacSettingsWindow::Impl {
         ]];
         [heroRow addArrangedSubview:iconView];
 
-        NSStackView* metaCol = [[NSStackView alloc] init];
-        metaCol.orientation = NSUserInterfaceLayoutOrientationVertical;
-        metaCol.alignment = NSLayoutAttributeLeading;
-        metaCol.spacing = 3.0;
-        [metaCol setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+        NSStackView* metaCol = macui::makeWrappingTextColumn(3.0);
 
         std::string titleText = "HoverDict  v" + vinfo.version;
         if (updateSnap.updateAvailable && !updateSnap.latestVersion.empty()) {
             titleText += "  \xE2\x86\x92  v" + updateSnap.latestVersion;
         }
-        NSTextField* nameLbl = [NSTextField labelWithString:macui::nsFromUtf8(titleText)];
-        nameLbl.font = macui::uiFont(15.0, NSFontWeightSemibold);
-        nameLbl.textColor = [NSColor labelColor];
-        [metaCol addArrangedSubview:nameLbl];
+        macui::addPinnedWrappingLabel(metaCol, titleText,
+                                      macui::uiFont(15.0, NSFontWeightSemibold),
+                                      [NSColor labelColor]);
 
         std::string metaText = trFmtUtf8(lang, StrId::SetAboutBuildMetaFmt,
                                          vinfo.version, vinfo.gitCommit, platformDisplayName(vinfo.platformId));
-        NSTextField* metaLbl = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(metaText)];
-        metaLbl.font = macui::uiFont(11.5, NSFontWeightRegular);
-        metaLbl.textColor = [NSColor secondaryLabelColor];
-        [metaCol addArrangedSubview:metaLbl];
+        macui::addPinnedWrappingLabel(metaCol, metaText,
+                                      macui::uiFont(11.5, NSFontWeightRegular),
+                                      [NSColor secondaryLabelColor]);
 
         [heroRow addArrangedSubview:metaCol];
         appendCardRowView(verCard, heroRow, false);
@@ -4862,11 +4835,12 @@ struct MacSettingsWindow::Impl {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
     if (seg < 0 || seg > 3) return;
+    const hoverdict::CloudApiMode prevMode = hoverdict::inferCloudApiMode(self.owner->draft.ai);
+    const hoverdict::CloudApiMode nextMode = static_cast<hoverdict::CloudApiMode>(seg);
+    if (nextMode == prevMode && !self.owner->draft.ai.cloudApiMode.empty()) return;
     self.owner->closeVoicePopover();
     self.owner->stopVoicePreview();
     ++self.owner->aiTestGen;
-    const hoverdict::CloudApiMode prevMode = hoverdict::inferCloudApiMode(self.owner->draft.ai);
-    const hoverdict::CloudApiMode nextMode = static_cast<hoverdict::CloudApiMode>(seg);
     self.owner->captureCurrentTabInputs();
     hoverdict::switchCloudProfile(self.owner->draft, prevMode, nextMode);
     self.owner->tabDirty[1] = true;

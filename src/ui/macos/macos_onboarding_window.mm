@@ -444,8 +444,9 @@ struct MacOnboardingWindow::Impl {
             [pop.widthAnchor constraintEqualToConstant:260.0].active = YES;
             [r addArrangedSubview:lbl];
             [r addArrangedSubview:pop];
-            [langCard addArrangedSubview:r];
-            [r.widthAnchor constraintEqualToAnchor:langCard.widthAnchor].active = YES;
+            NSView* rWrap = macui::wrapHorizontalStackWithVerticalInsets(r);
+            [langCard addArrangedSubview:rWrap];
+            [rWrap.widthAnchor constraintEqualToAnchor:langCard.widthAnchor].active = YES;
         };
 
         NSPopUpButton* uiPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
@@ -787,21 +788,13 @@ struct MacOnboardingWindow::Impl {
             row.spacing = 14.0;
             [row addArrangedSubview:macui::makeSymbolBadge(t.symbol, t.tint, 34.0)];
 
-            NSStackView* col = [[NSStackView alloc] init];
-            col.orientation = NSUserInterfaceLayoutOrientationVertical;
-            col.alignment = NSLayoutAttributeLeading;
-            col.spacing = 3.0;
-            [col setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-
-            NSTextField* h = [NSTextField labelWithString:macui::nsFromUtf8(t.title)];
-            h.font = macui::uiFont(13.5, NSFontWeightSemibold);
-            [col addArrangedSubview:h];
-
-            NSTextField* b = [NSTextField wrappingLabelWithString:macui::nsFromUtf8(t.body)];
-            b.font = macui::uiFont(12.0, NSFontWeightRegular);
-            b.textColor = [NSColor secondaryLabelColor];
-            [b setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
-            [col addArrangedSubview:b];
+            NSStackView* col = macui::makeWrappingTextColumn(3.0);
+            macui::addPinnedWrappingLabel(col, t.title,
+                                          macui::uiFont(13.5, NSFontWeightSemibold),
+                                          [NSColor labelColor]);
+            macui::addPinnedWrappingLabel(col, t.body,
+                                          macui::uiFont(12.0, NSFontWeightRegular),
+                                          [NSColor secondaryLabelColor]);
 
             [row addArrangedSubview:col];
             pinCardChild(card, row);

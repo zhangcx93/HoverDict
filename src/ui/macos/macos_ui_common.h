@@ -475,6 +475,64 @@ inline NSBox* makeHairlineSeparator() {
     return line;
 }
 
+// AppKit's horizontal NSStackView enforces vertical (cross-axis) edgeInsets only at
+// huggingPriority (250) while clamping its required edge constraints to >= 0. When
+// arranged subviews have different heights (e.g. a 24pt badge beside a 2-line wrapping
+// text column), the shorter subview pulls row height down and creates a Simplex tie
+// that can crush top/bottom padding to 0pt.
+//
+// Moving top/bottom padding onto an outer container (leaving top=0, bottom=0 on the inner
+// horizontal stack) gives the inner stack a strictly unique height equal to max(subview
+// heights) and guarantees exact, required (1000) top/bottom padding — including asymmetric
+// insets and dynamically mutated subviews.
+inline NSView* wrapHorizontalStackWithVerticalInsets(NSStackView* row) {
+    if (!row || row.orientation != NSUserInterfaceLayoutOrientationHorizontal) return row;
+    const NSEdgeInsets ins = row.edgeInsets;
+    if (ins.top <= 0.0 && ins.bottom <= 0.0) return row;
+    row.edgeInsets = NSEdgeInsetsMake(0.0, ins.left, 0.0, ins.right);
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    NSView* holder = [[NSView alloc] init];
+    holder.translatesAutoresizingMaskIntoConstraints = NO;
+    [holder addSubview:row];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.topAnchor constraintEqualToAnchor:holder.topAnchor constant:ins.top],
+        [row.bottomAnchor constraintEqualToAnchor:holder.bottomAnchor constant:-ins.bottom],
+        [row.leadingAnchor constraintEqualToAnchor:holder.leadingAnchor],
+        [row.trailingAnchor constraintEqualToAnchor:holder.trailingAnchor],
+    ]];
+    return holder;
+}
+
+// Creates a vertical text column configured to expand and wrap cleanly inside horizontal
+// rows without fighting sibling controls or window/split-view width constraints.
+inline NSStackView* makeWrappingTextColumn(CGFloat spacing = 2.0) {
+    NSStackView* col = [[NSStackView alloc] init];
+    col.orientation = NSUserInterfaceLayoutOrientationVertical;
+    col.alignment = NSLayoutAttributeLeading;
+    col.spacing = spacing;
+    col.translatesAutoresizingMaskIntoConstraints = NO;
+    [col setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [col setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    return col;
+}
+
+// Appends a wrapping label pinned to the full inner width of a vertical text column.
+inline NSTextField* addPinnedWrappingLabel(NSStackView* col,
+                                           const std::string& text,
+                                           NSFont* font,
+                                           NSColor* color) {
+    NSTextField* lbl = [NSTextField wrappingLabelWithString:nsFromUtf8(text)];
+    lbl.font = font;
+    lbl.textColor = color;
+    lbl.alignment = NSTextAlignmentLeft;
+    [lbl setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [lbl setContentCompressionResistancePriority:250 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [col addArrangedSubview:lbl];
+    [lbl.leadingAnchor constraintEqualToAnchor:col.leadingAnchor constant:col.edgeInsets.left].active = YES;
+    [lbl.trailingAnchor constraintEqualToAnchor:col.trailingAnchor constant:-col.edgeInsets.right].active = YES;
+    return lbl;
+}
+
 // Iconic macOS System Settings / Setup Assistant tinted rounded-square SF Symbol badge
 inline NSView* makeSymbolBadge(NSString* symbolName, NSColor* tint, CGFloat size = 28.0) {
     NSBox* badge = [[NSBox alloc] init];
