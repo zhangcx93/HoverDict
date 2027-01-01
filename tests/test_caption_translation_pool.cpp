@@ -323,17 +323,17 @@ void testCaptionTranslationPoolConcurrencyAndInvariants() {
         EXPECT_TRUE(h.waitUntil([&]() { return h.finalFlagCalls >= baseFinalFlags + 1; }));
         EXPECT_EQ(h.srv.requestCount(), baseReqs + 1u);
 
-        // Backlog >= 10 eviction still fires onProposalCompleted(ok=false, isFinalJob=true) on every evicted piece
+        // Large finalized burst (16 pieces) drains completely without dropping or evicting finalized sentences
         { std::lock_guard<std::mutex> lk(h.mu); h.finalNotifiedOk.clear(); }
         h.pool.submit(makeJob(301, 1, "Sentence 301 burst backlog.", true, tgt));
         EXPECT_TRUE(backlogGate.waitEntered(1));
         for (uint64_t s = 302; s <= 316; ++s) h.pool.submit(makeJob(s, 1, "Sentence " + std::to_string(s) + " burst backlog.", true, tgt));
         backlogGate.release();
         EXPECT_TRUE(h.waitUntil([&]() { return h.finalNotifiedOk.size() == 16u; }));
-        int okFinals = 0, evictedFinals = 0;
-        for (const auto& kv : h.finalNotifiedOk) { if (kv.second) ++okFinals; else ++evictedFinals; }
-        EXPECT_EQ(okFinals, 11);
-        EXPECT_EQ(evictedFinals, 5);
+        int okFinals = 0, failedFinals = 0;
+        for (const auto& kv : h.finalNotifiedOk) { if (kv.second) ++okFinals; else ++failedFinals; }
+        EXPECT_EQ(okFinals, 16);
+        EXPECT_EQ(failedFinals, 0);
 
         // cancelSegment (0 leaked callbacks) + live anti-starvation coalescing
         h.pool.submit(makeJob(100, 1, "CANCEL_TARGET", false, tgt));

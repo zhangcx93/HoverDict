@@ -630,6 +630,8 @@ void testCaptionPresentationVSyncAndErrorState() {
         EXPECT_TRUE(classifyCaptionError("HTTP 402: Insufficient credits") == CaptionErrorKind::AuthOrBilling);
         EXPECT_TRUE(classifyCaptionError("HTTP 404: model_not_found") == CaptionErrorKind::ModelNotFound);
         EXPECT_TRUE(classifyCaptionError("Receive timed out") == CaptionErrorKind::NetworkTimeout);
+        EXPECT_TRUE(classifyCaptionError("Receive failed (error 12032) [phase=server_ttfb]") == CaptionErrorKind::NetworkTimeout);
+        EXPECT_TRUE(classifyCaptionError("Receive failed (connection reset (resend required)) [phase=server_ttfb]") == CaptionErrorKind::NetworkTimeout);
         EXPECT_TRUE(classifyCaptionError("Anything", true) == CaptionErrorKind::Unconfigured);
         EXPECT_TRUE(classifyCaptionError("Unexpected audio driver error") == CaptionErrorKind::General);
 

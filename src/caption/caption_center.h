@@ -576,9 +576,10 @@ struct CaptionPacingPolicy {
     uint64_t postCompleteDwellMs = 400;
     uint64_t mergeMaxPauseGapMs = 6000;
     size_t contextMaxPairs = 3;
+    size_t maxConcurrency = 5;
 
-    static CaptionPacingPolicy cloudDefault() { return CaptionPacingPolicy{ 0, 900, 400, 6000, 3 }; }
-    static CaptionPacingPolicy localDefault() { return CaptionPacingPolicy{ 450, 1600, 0, 6000, 3 }; }
+    static CaptionPacingPolicy cloudDefault() { return CaptionPacingPolicy{ 0, 900, 400, 6000, 3, 5 }; }
+    static CaptionPacingPolicy localDefault() { return CaptionPacingPolicy{ 450, 1600, 0, 6000, 3, 1 }; }
 };
 
 enum class CaptionLlmEffectKind : uint8_t {
@@ -652,6 +653,7 @@ private:
     };
 
     uint64_t allocJobId() { return nextJobId_++; }
+    void cancelSlot(uint64_t epoch, PieceWatchSlot& slot);
     uint64_t computeSlotDueMs(const PieceWatchSlot& slot, bool& outHasDue) const;
     void onStateChanged(const CaptionCenterState& state);
     void reconcile(const CaptionCenterState& state, uint64_t nowMs);

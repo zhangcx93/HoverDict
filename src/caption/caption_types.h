@@ -119,7 +119,12 @@ inline CaptionErrorKind classifyCaptionError(const std::string& rawError, bool i
     if (lo.find("timed out") != std::string::npos || lo.find("timeout") != std::string::npos ||
         lo.find("connect") != std::string::npos || lo.find("network") != std::string::npos ||
         lo.find("dns") != std::string::npos || lo.find("resolve") != std::string::npos ||
-        lo.find("unreachable") != std::string::npos || lo.find("socket") != std::string::npos) {
+        lo.find("unreachable") != std::string::npos || lo.find("socket") != std::string::npos ||
+        lo.find("resend") != std::string::npos || lo.find("error 12032") != std::string::npos ||
+        lo.find("receive failed") != std::string::npos || lo.find("send failed") != std::string::npos ||
+        lo.find("write failed") != std::string::npos || lo.find("querydata failed") != std::string::npos ||
+        lo.find("readdata failed") != std::string::npos || lo.find("tls/ssl") != std::string::npos ||
+        lo.find("reset by peer") != std::string::npos || lo.find("broken pipe") != std::string::npos) {
         return CaptionErrorKind::NetworkTimeout;
     }
     return CaptionErrorKind::General;

@@ -371,6 +371,11 @@ void testAiTransportHedgeCancelAndPhases() {
         const HttpResponse rBig = httpPostJson(srv.baseUrl() + "/echo", bigBody, "", 3000);
         EXPECT_TRUE(rBig.ok() && rBig.body == bigBody && srv.lastRequest().body == bigBody);
 
+        // >256KB POST body exercises the chunked WinHttpWriteData upload path alongside inline lpOptional
+        const std::string hugeBody = std::string("{\"blob\":\"") + std::string(300000, 'B') + "\"}";
+        const HttpResponse rHuge = httpPostJson(srv.baseUrl() + "/echo", hugeBody, "", 3000);
+        EXPECT_TRUE(rHuge.ok() && rHuge.body == hugeBody && srv.lastRequest().body == hugeBody);
+
         const auto tPost0 = std::chrono::steady_clock::now();
         const HttpResponse rPostTo = httpPostJson(srv.baseUrl() + "/slow-stall", smallBody, "", 90);
         const double postToMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tPost0).count();
@@ -471,6 +476,21 @@ void testAiTransportHedgeCancelAndPhases() {
         });
         EXPECT_FALSE(executeChatCompletion(baseReq).ok);
         EXPECT_EQ(attempt.load(), 1);
+
+        // 3e) Non-hedged streaming pre-response connection reset retries once and succeeds cleanly
+        ChatCallRequest nonHedgeReq = baseReq;
+        nonHedgeReq.allowHedge = false;
+        attempt.store(0);
+        srv.clearHistory();
+        srv.setHandler([&](const RecordedHttpRequest&) -> MockHttpReply {
+            if (++attempt == 1) return MockHttpReply::tcpReset();
+            return MockHttpReply::sse({ R"({"choices":[{"delta":{"content":"Recovered non-hedged reset"}}]})" });
+        });
+        std::string accReset;
+        const ChatCallResponse rReset = executeChatCompletionStream(nonHedgeReq, [&](const std::string& d) { accReset += d; });
+        EXPECT_TRUE(rReset.ok);
+        EXPECT_EQ(attempt.load(), 2);
+        EXPECT_EQ(accReset, std::string("Recovered non-hedged reset"));
     }
 
     srv.stop();

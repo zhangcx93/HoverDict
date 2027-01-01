@@ -155,20 +155,32 @@ void testCaptionReconcilerTurnLifecycleInvariants() {
         }
         EXPECT_TRUE(watcher.drainEffects().empty());
 
-        // Switching OriginalOnly -> Bilingual marks pieces older than last 6 as Skipped and backfills exactly 6
+        // Switching OriginalOnly -> Bilingual marks pieces older than last 6 as Skipped, dispatches
+        // up to cloud maxConcurrency (5), and pulls the 6th piece automatically as slots complete
         fb.setDisplayMode(CaptionDisplayMode::Bilingual, 2500, /*maxBackfill=*/6);
-        const auto bfEffects = watcher.drainEffects();
-        EXPECT_EQ(countEffectKind(bfEffects, CaptionLlmEffectKind::Submit), static_cast<size_t>(6));
-        for (const auto& eff : bfEffects) {
-            settleSimple(fb, eff.jobId, eff.pieceId, "ZH_" + std::to_string(eff.pieceId), false, true, 2600);
+        auto pending = watcher.drainEffects();
+        EXPECT_EQ(countEffectKind(pending, CaptionLlmEffectKind::Submit), static_cast<size_t>(5));
+        size_t totalSubmitted = 0;
+        while (!pending.empty()) {
+            for (const auto& eff : pending) {
+                if (eff.kind != CaptionLlmEffectKind::Submit) continue;
+                ++totalSubmitted;
+                settleSimple(fb, eff.jobId, eff.pieceId, "ZH_" + std::to_string(eff.pieceId), false, true, 2600);
+            }
+            pending = watcher.drainEffects();
         }
-        (void)watcher.drainEffects();
+        EXPECT_EQ(totalSubmitted, static_cast<size_t>(6));
         for (const auto& sg : fb.segments()) EXPECT_FALSE(sg.streaming);
 
         // Switching targetLanguage bumps epoch, cancels in-flight jobs, and retranslates up to maxRetranslate (4)
         fb.setTargetLanguage("Japanese", 3000, /*maxRetranslate=*/4);
         const auto jaEffects = watcher.drainEffects();
         EXPECT_EQ(countEffectKind(jaEffects, CaptionLlmEffectKind::Submit), static_cast<size_t>(4));
+        fb.sealForStop(3100);
+        watcher.resetInFlight();
+        (void)watcher.drainEffects();
+        watcher.reconcileNow(3200);
+        EXPECT_TRUE(watcher.drainEffects().empty());
     }
 
     // 4) Context & TOON window builders, concurrent overlapping multi-turn ASR, & reopenFailedTranslations
@@ -258,14 +270,26 @@ void testCaptionReconcilerModelSplitAndMergePrev() {
         CaptionPieceSnapshot dummyPrev;
         EXPECT_FALSE(ct.mergeCandidateFor(ct.segments()[1].id, dummyPrev, 1250, 6000));
 
-        // ASR edits digits/spelling ("26"->"twenty-six", extends tail) -> `projectCaptionOffsets` preserves partition cleanly!
-        ct.applyTurnUpdate(makeTurnUpd(1, "We lived in Spain for twenty-six years. Now I am back.", true), 1400);
+        // Late ASR language metadata on an already-committed foreign split must not dirty or resubmit it,
+        // while a polarity flip from ASR SameLanguage -> Foreign cleanly reopens and submits once without cancel loops
+        ct.applyTurnUpdate(makeTurnUpd(1, "We lived in Spain for 26 years. Now I am back.", false, {}, "en"), 1300);
+        auto langMetaEffs = watcher.drainEffects();
+        for (const auto& eff : langMetaEffs) EXPECT_NE(eff.pieceId, p0);
+
+        // ASR edits digits/spelling ("26"->"twenty-six", extends tail) -> `projectCaptionOffsets` preserves partition cleanly
+        // and submits a single final re-translation on `p0` without zombie cancel-resubmits on subsequent notifies!
+        ct.applyTurnUpdate(makeTurnUpd(1, "We lived in Spain for twenty-six years. Now I am back.", true, {}, "en"), 1400);
         EXPECT_EQ(ct.segments().size(), static_cast<size_t>(2));
         if (ct.segments().size() == 2u) {
             EXPECT_EQ(ct.segments()[0].original, std::string("We lived in Spain for twenty-six years."));
             EXPECT_EQ(ct.segments()[0].translation, std::string("\xE6\x88\x91\xE4\xBB\xAC\xE5\x9C\xA8\xE8\xA5\xBF\xE7\x8F\xAD\xE7\x89\x99\xE4\xBD\x8F\xE4\xBA\x86""26\xE5\xB9\xB4\xE3\x80\x82"));
             EXPECT_EQ(ct.segments()[1].original, std::string("Now I am back."));
         }
+        const auto editedEffs = watcher.drainEffects();
+        EXPECT_EQ(countEffectKind(editedEffs, CaptionLlmEffectKind::Submit), static_cast<size_t>(2));
+        ct.applyTurnUpdate(makeTurnUpd(2, "Next turn arrives.", false, {}, "en"), 1500);
+        const auto nextTurnEffs = watcher.drainEffects();
+        for (const auto& eff : nextTurnEffs) EXPECT_NE(eff.pieceId, p0);
 
         // Collapsed non-tail partition unmount when ASR completely drops prefix + non-final vs final retraction
         CaptionCenter koCt;
@@ -654,16 +678,34 @@ void testCaptionRoutingAndSpeculativeGate() {
         auto deDue = deltaW.tick(2000);
         EXPECT_TRUE(deDue.size() == 1u && deDue[0].pieceId == de1[0].pieceId);
 
-        // Local policy (firstDelay=450ms, cadence=1600ms) + immediate release on `speakerPaused`
+        // Local policy (firstDelay=450ms, cadence=1600ms, maxConcurrency=1) + immediate release on `speakerPaused`
         CaptionCenter locCt;
         LlmTranslationWatcher locW(locCt, CaptionPacingPolicy::localDefault(), true);
         locCt.applyTurnUpdate(makeTurnUpd(1, "Local step one", false), 1000);
         EXPECT_TRUE(locW.drainEffects().empty() && locW.nextDueMs() == 1450ULL);
         EXPECT_TRUE(locW.tick(1449).empty());
-        EXPECT_EQ(locW.tick(1450).size(), static_cast<size_t>(1));
+        const auto locE1 = locW.tick(1450);
+        EXPECT_EQ(locE1.size(), static_cast<size_t>(1));
 
+        // While the single local slot is busy, turn 2 waits (nextDueMs == 0 prevents busy spin) and launches once slot frees
         locCt.applyTurnUpdate(makeTurnUpd(2, "Paused turn fires immediately", false, {}, {}, /*paused=*/true), 2000);
-        EXPECT_EQ(locW.drainEffects().size(), static_cast<size_t>(1));
+        EXPECT_TRUE(locW.drainEffects().empty());
+        EXPECT_EQ(locW.nextDueMs(), 0ULL);
+        settleSimple(locCt, locE1[0].jobId, locE1[0].pieceId, "\xE6\x9C\xAC\xE5\x9C\xB0", false, false, 2100, locE1[0].basedOnSourceRev, "Local step one");
+        const auto locE2 = locW.drainEffects();
+        EXPECT_TRUE(locE2.size() == 1u && locE2[0].pieceId != locE1[0].pieceId);
+
+        // ASR language flip ("zh" SameLanguage -> "en" Foreign) on an open turn cleanly submits once without cancel-looping
+        CaptionCenter flipCt;
+        LlmTranslationWatcher flipW(flipCt, CaptionPacingPolicy::cloudDefault(), true);
+        flipCt.applyTurnUpdate(makeTurnUpd(1, "Hello world", false, {}, "zh"), 1000);
+        EXPECT_TRUE(flipW.drainEffects().empty());
+        flipCt.applyTurnUpdate(makeTurnUpd(1, "Hello world.", true, {}, "en"), 1100);
+        const auto flipE1 = flipW.drainEffects();
+        EXPECT_TRUE(flipE1.size() == 1u && flipE1[0].kind == CaptionLlmEffectKind::Submit);
+        flipCt.applyTurnUpdate(makeTurnUpd(2, "Another line.", false, {}, "en"), 1200);
+        const auto flipE2 = flipW.drainEffects();
+        for (const auto& eff : flipE2) EXPECT_NE(eff.pieceId, flipE1[0].pieceId);
     }
 
     // 3) CaptionOrchestrator config/displayMode sync & stale jobId causality rejection

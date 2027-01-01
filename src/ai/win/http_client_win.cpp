@@ -272,6 +272,7 @@ std::string describeWinHttpError(DWORD err) {
         case ERROR_WINHTTP_NAME_NOT_RESOLVED:   return "DNS lookup failed";
         case ERROR_WINHTTP_CANNOT_CONNECT:      return "cannot connect";
         case ERROR_WINHTTP_CONNECTION_ERROR:    return "connection reset";
+        case ERROR_WINHTTP_RESEND_REQUEST:      return "connection reset (resend required)";
         case ERROR_WINHTTP_SECURE_FAILURE:      return "TLS/SSL error";
         case ERROR_WINHTTP_OPERATION_CANCELLED: return "Cancelled";
         default: return "error " + std::to_string(err);
@@ -290,6 +291,7 @@ struct AsyncHttpState {
 
     // Heap-owned buffers & parent connection hold outliving WinHttpCloseHandle until HANDLE_CLOSING
     std::wstring headersBuf;
+    std::string bodyBuf;
     std::vector<char> ioBuf;
     std::shared_ptr<PooledConnect> connHold;
 
@@ -414,7 +416,9 @@ public:
 
     bool waitForStep(DWORD expected, const char* stepName, uint64_t deadline,
                      const std::atomic<bool>* cancelFlag, bool& outCancelled, std::string& outErr,
-                     const char* defaultPhase = nullptr, uint64_t postSendDeadline = 0) {
+                     const char* defaultPhase = nullptr, uint64_t postSendDeadline = 0,
+                     DWORD* outAsyncErr = nullptr) {
+        if (outAsyncErr) *outAsyncErr = 0;
         const auto isRecvPhase = [](const char* ph) {
             return ph && (std::strcmp(ph, "server_ttfb") == 0 || std::strcmp(ph, "read") == 0);
         };
@@ -450,6 +454,7 @@ public:
                 const DWORD st = state_->lastStatus.load(std::memory_order_acquire);
                 if (st == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR) {
                     const DWORD err = state_->asyncError.load(std::memory_order_acquire);
+                    if (outAsyncErr) *outAsyncErr = err;
                     if (err == ERROR_WINHTTP_OPERATION_CANCELLED && isCancelled(cancelFlag)) {
                         outCancelled = true;
                         outErr = "Cancelled";
@@ -476,50 +481,97 @@ public:
                         const std::atomic<bool>* cancelFlag, bool& outCancelled, std::string& outErr) {
         state_->headersBuf = headers;
         const DWORD totalBytes = (body && !body->empty()) ? static_cast<DWORD>(body->size()) : 0;
+        // Pass typical JSON/VLM bodies inline via heap-owned `state_->bodyBuf` (kept alive until
+        // HANDLE_CLOSING) so WinHTTP can transparently resend stale/GOAWAY HTTP/2 connections via
+        // WINHTTP_OPTION_FAILED_CONNECTION_RETRIES instead of failing with ERROR_WINHTTP_RESEND_REQUEST (12032).
+        static constexpr DWORD kMaxInlineBodyBytes = 256u * 1024u;
+        const bool inlineBody = (totalBytes > 0 && totalBytes <= kMaxInlineBodyBytes);
+        if (inlineBody) state_->bodyBuf = *body;
+        else state_->bodyBuf.clear();
 
-        transportFailed_ = false;
-        state_->requestSent.store(false, std::memory_order_release);
-        state_->lastPhase.store(0, std::memory_order_release);
-        resetStep();
-        // Stream non-empty bodies via WinHttpWriteData using heap-owned `state_->ioBuf` so WinHTTP completes
-        // Send/Write cleanly and never reads caller stack memory if cancelled mid-flight.
-        if (!WinHttpSendRequest(hRequest_, state_->headersBuf.c_str(),
-                                static_cast<DWORD>(state_->headersBuf.size()),
-                                WINHTTP_NO_REQUEST_DATA, 0, totalBytes, ctxVal_)) {
-            transportFailed_ = true;
-            outErr = "Send failed (" + describeWinHttpError(GetLastError()) + ")" + describePhaseTag("connect");
-            return false;
-        }
-        if (!waitForStep(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, "Send", transportDeadline,
-                         cancelFlag, outCancelled, outErr, "connect",
-                         totalBytes == 0 ? recvDeadline : 0)) return false;
+        static constexpr int kMaxResendAttempts = 2;
+        bool headersAttached = false;
+        for (int resendAttempt = 0; resendAttempt <= kMaxResendAttempts; ++resendAttempt) {
+            outErr.clear();
+            transportFailed_ = false;
+            state_->requestSent.store(false, std::memory_order_release);
+            state_->lastPhase.store(0, std::memory_order_release);
 
-        for (size_t offset = 0; totalBytes > 0 && offset < body->size(); ) {
-            const DWORD chunkLen = static_cast<DWORD>(std::min<size_t>(32768, body->size() - offset));
-            if (state_->ioBuf.size() < chunkLen) state_->ioBuf.resize(chunkLen);
-            std::memcpy(state_->ioBuf.data(), body->data() + offset, chunkLen);
+            const uint64_t stepTransportDeadline = (resendAttempt == 0)
+                ? transportDeadline
+                : std::min(recvDeadline, std::max(transportDeadline, GetTickCount64() + 4000ULL));
+            auto canResendAfter = [&](DWORD err) -> bool {
+                return err == ERROR_WINHTTP_RESEND_REQUEST && !outCancelled && !isCancelled(cancelFlag) &&
+                       resendAttempt < kMaxResendAttempts && GetTickCount64() + 300ULL < recvDeadline;
+            };
+
             resetStep();
-            if (!WinHttpWriteData(hRequest_, state_->ioBuf.data(), chunkLen, nullptr)) {
-                transportFailed_ = true;
-                outErr = "Write failed (" + describeWinHttpError(GetLastError()) + ")" + describePhaseTag("upload");
+            LPCWSTR hdrPtr = (!headersAttached && !state_->headersBuf.empty())
+                ? state_->headersBuf.c_str() : WINHTTP_NO_ADDITIONAL_HEADERS;
+            const DWORD hdrLen = (!headersAttached && !state_->headersBuf.empty())
+                ? static_cast<DWORD>(state_->headersBuf.size()) : 0;
+            LPVOID optPtr = inlineBody ? static_cast<LPVOID>(state_->bodyBuf.data()) : WINHTTP_NO_REQUEST_DATA;
+            const DWORD optLen = inlineBody ? totalBytes : 0;
+            if (!WinHttpSendRequest(hRequest_, hdrPtr, hdrLen, optPtr, optLen, totalBytes, ctxVal_)) {
+                const DWORD err = GetLastError();
+                if (canResendAfter(err)) continue;
+                transportFailed_ = (err != ERROR_WINHTTP_OPERATION_CANCELLED);
+                outErr = "Send failed (" + describeWinHttpError(err) + ")" + describePhaseTag("connect");
                 return false;
             }
-            if (!waitForStep(WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, "Write", transportDeadline,
-                             cancelFlag, outCancelled, outErr, "upload")) return false;
-            const DWORD written = state_->bytesResult.load(std::memory_order_acquire);
-            if (written == 0) { transportFailed_ = true; outErr = "Write stalled (0 bytes written)"; return false; }
-            offset += written;
-        }
+            headersAttached = true;
+            DWORD stepErr = 0;
+            if (!waitForStep(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, "Send", stepTransportDeadline,
+                             cancelFlag, outCancelled, outErr, "connect",
+                             (totalBytes == 0 || inlineBody) ? recvDeadline : 0, &stepErr)) {
+                if (canResendAfter(stepErr)) continue;
+                return false;
+            }
 
-        resetStep();
-        if (!WinHttpReceiveResponse(hRequest_, nullptr)) {
-            const DWORD err = GetLastError();
-            if (err != ERROR_WINHTTP_OPERATION_CANCELLED) transportFailed_ = true;
-            outErr = "Receive failed (" + describeWinHttpError(err) + ")" + describePhaseTag("server_ttfb");
+            bool resendRequested = false;
+            if (!inlineBody && totalBytes > 0) {
+                for (size_t offset = 0; offset < body->size(); ) {
+                    const DWORD chunkLen = static_cast<DWORD>(std::min<size_t>(32768, body->size() - offset));
+                    if (state_->ioBuf.size() < chunkLen) state_->ioBuf.resize(chunkLen);
+                    std::memcpy(state_->ioBuf.data(), body->data() + offset, chunkLen);
+                    resetStep();
+                    if (!WinHttpWriteData(hRequest_, state_->ioBuf.data(), chunkLen, nullptr)) {
+                        const DWORD err = GetLastError();
+                        if (canResendAfter(err)) { resendRequested = true; break; }
+                        transportFailed_ = (err != ERROR_WINHTTP_OPERATION_CANCELLED);
+                        outErr = "Write failed (" + describeWinHttpError(err) + ")" + describePhaseTag("upload");
+                        return false;
+                    }
+                    stepErr = 0;
+                    if (!waitForStep(WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE, "Write", stepTransportDeadline,
+                                     cancelFlag, outCancelled, outErr, "upload", 0, &stepErr)) {
+                        if (canResendAfter(stepErr)) { resendRequested = true; break; }
+                        return false;
+                    }
+                    const DWORD written = state_->bytesResult.load(std::memory_order_acquire);
+                    if (written == 0) { transportFailed_ = true; outErr = "Write stalled (0 bytes written)"; return false; }
+                    offset += written;
+                }
+            }
+            if (resendRequested) continue;
+
+            resetStep();
+            if (!WinHttpReceiveResponse(hRequest_, nullptr)) {
+                const DWORD err = GetLastError();
+                if (canResendAfter(err)) continue;
+                if (err != ERROR_WINHTTP_OPERATION_CANCELLED) transportFailed_ = true;
+                outErr = "Receive failed (" + describeWinHttpError(err) + ")" + describePhaseTag("server_ttfb");
+                return false;
+            }
+            stepErr = 0;
+            if (waitForStep(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, "Receive", recvDeadline,
+                            cancelFlag, outCancelled, outErr, "server_ttfb", 0, &stepErr)) {
+                return true;
+            }
+            if (canResendAfter(stepErr)) continue;
             return false;
         }
-        return waitForStep(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, "Receive", recvDeadline,
-                           cancelFlag, outCancelled, outErr, "server_ttfb");
+        return false;
     }
 
     void expireConnection() {

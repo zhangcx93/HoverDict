@@ -112,10 +112,13 @@ public:
     void setForceCloudConcurrencyForTests(bool force);
     void setOnWorkerRetired(std::function<void()> fn);
 
-    bool isSegmentInFlight(uint64_t segId) const;
     bool hasActiveWork() const;
 
 private:
+    struct SegSeq {
+        uint64_t latest = 0;
+        uint64_t applied = 0;
+    };
     struct QueuedEntry {
         CaptionTranslateJob job;
         uint64_t seq = 0;
@@ -142,6 +145,8 @@ private:
     void wakeIdleWorkersLocked(size_t count = 1);
     void wakeAllIdleWorkersLocked();
     void resetQueueAndCachesLocked();
+    bool isLocalJobLocked(const CaptionTranslateTarget& t) const;
+    bool isRunnableEntryLocked(const QueuedEntry& cand, bool localAvail) const;
     int findBestRunnablePendingLocked() const;
     size_t countRunnablePendingLocked() const;
     void scaleWorkersLocked();
@@ -171,9 +176,7 @@ private:
     bool forceCloudConcurrencyForTests_ = false;
 
     std::deque<QueuedEntry> pending_;
-    std::unordered_map<uint64_t, uint64_t> latestSeqBySeg_;
-    std::unordered_map<uint64_t, uint64_t> latestFinalSeqBySeg_;
-    std::unordered_map<uint64_t, uint64_t> latestAppliedSeqBySeg_;
+    std::unordered_map<uint64_t, SegSeq> segSeq_;
     std::unordered_map<std::string, std::string> activeModelFallback_;
     std::vector<InFlightSlot> inFlight_;
     size_t activeLocalCount_ = 0;

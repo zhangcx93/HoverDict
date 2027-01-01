@@ -245,14 +245,24 @@ uint64_t LlmTranslationWatcher::computeSlotDueMs(const PieceWatchSlot& slot, boo
     return due;
 }
 
+void LlmTranslationWatcher::cancelSlot(uint64_t epoch, PieceWatchSlot& slot) {
+    if (slot.inFlightJobId == 0) return;
+    outbox_.push_back(CaptionLlmEffect{ CaptionLlmEffectKind::Cancel, epoch, slot.inFlightJobId, slot.pieceId });
+    slot.inFlightJobId = 0;
+    slot.inFlightIsFinal = false;
+}
+
 uint64_t LlmTranslationWatcher::nextDueMs() const {
     uint64_t best = 0;
+    size_t inFlight = 0;
     for (const auto& kv : slots_) {
+        if (kv.second.inFlightJobId != 0) {
+            if (policy_.maxConcurrency > 0 && ++inFlight >= policy_.maxConcurrency) return 0;
+            continue;
+        }
         bool hasDue = false;
         const uint64_t d = computeSlotDueMs(kv.second, hasDue);
-        if (hasDue && (best == 0 || d < best)) {
-            best = (d == 0) ? 1ULL : d;
-        }
+        if (hasDue && (best == 0 || d < best)) best = (d == 0) ? 1ULL : d;
     }
     return best;
 }
@@ -265,17 +275,9 @@ std::vector<CaptionLlmEffect> LlmTranslationWatcher::tick(uint64_t nowMs) {
 void LlmTranslationWatcher::resetInFlight() {
     const uint64_t ep = center_.epoch();
     for (auto& kv : slots_) {
-        auto& slot = kv.second;
-        if (slot.inFlightJobId != 0) {
-            outbox_.push_back(CaptionLlmEffect{
-                CaptionLlmEffectKind::Cancel, ep, slot.inFlightJobId, slot.pieceId
-            });
-            slot.inFlightJobId = 0;
-            slot.inFlightIsFinal = false;
-        }
-        slot.lastSubmittedRev = 0;
-        slot.lastSubmitMs = 0;
-        slot.hasPendingDirty = false;
+        cancelSlot(ep, kv.second);
+        kv.second.lastSubmittedRev = kv.second.lastSubmitMs = 0;
+        kv.second.hasPendingDirty = false;
     }
 }
 
@@ -290,13 +292,7 @@ void LlmTranslationWatcher::onStateChanged(const CaptionCenterState& state) {
 
 void LlmTranslationWatcher::reconcile(const CaptionCenterState& state, uint64_t nowMs) {
     if (state.epoch != observedEpoch_) {
-        for (const auto& kv : slots_) {
-            if (kv.second.inFlightJobId != 0) {
-                outbox_.push_back(CaptionLlmEffect{
-                    CaptionLlmEffectKind::Cancel, observedEpoch_, kv.second.inFlightJobId, kv.second.pieceId
-                });
-            }
-        }
+        for (auto& kv : slots_) cancelSlot(observedEpoch_, kv.second);
         slots_.clear();
         observedEpoch_ = state.epoch;
     }
@@ -306,38 +302,21 @@ void LlmTranslationWatcher::reconcile(const CaptionCenterState& state, uint64_t 
     for (const auto& p : state.pieces) byId[p.id] = &p;
 
     for (auto it = slots_.begin(); it != slots_.end(); ) {
-        const uint64_t pid = it->first;
-        PieceWatchSlot& slot = it->second;
-        auto pit = byId.find(pid);
+        auto pit = byId.find(it->first);
         if (pit == byId.end()) {
-            if (slot.inFlightJobId != 0) {
-                outbox_.push_back(CaptionLlmEffect{
-                    CaptionLlmEffectKind::Cancel, state.epoch, slot.inFlightJobId, pid
-                });
-            }
+            cancelSlot(state.epoch, it->second);
             it = slots_.erase(it);
             continue;
         }
-
         const CaptionPieceSnapshot& p = *pit->second;
-        if (slot.inFlightJobId != 0) {
-            if (p.translation.appliedJobId >= slot.inFlightJobId || p.translation.isSettledOrSkipped()) {
-                if (!slot.inFlightIsFinal && p.translation.appliedJobId >= slot.inFlightJobId && nowMs > 0) {
-                    slot.lastCompleteMs = nowMs;
-                }
-                slot.inFlightJobId = 0;
-                slot.inFlightIsFinal = false;
-            }
+        PieceWatchSlot& slot = it->second;
+        if (slot.inFlightJobId != 0 && p.translation.appliedJobId >= slot.inFlightJobId) {
+            if (!slot.inFlightIsFinal && nowMs > 0) slot.lastCompleteMs = nowMs;
+            slot.inFlightJobId = 0;
+            slot.inFlightIsFinal = false;
         }
-
         if (!p.needsLlmTranslation(state.displayMode, state.targetLanguage, state.canTranslate)) {
-            if (slot.inFlightJobId != 0) {
-                outbox_.push_back(CaptionLlmEffect{
-                    CaptionLlmEffectKind::Cancel, state.epoch, slot.inFlightJobId, pid
-                });
-                slot.inFlightJobId = 0;
-                slot.inFlightIsFinal = false;
-            }
+            cancelSlot(state.epoch, slot);
             slot.hasPendingDirty = false;
         }
         ++it;
@@ -345,6 +324,8 @@ void LlmTranslationWatcher::reconcile(const CaptionCenterState& state, uint64_t 
 
     if (!state.canTranslate) return;
 
+    std::vector<const CaptionPieceSnapshot*> dueFinals, dueLives;
+    size_t inFlightCount = 0;
     for (const auto& p : state.pieces) {
         if (!p.needsLlmTranslation(state.displayMode, state.targetLanguage, state.canTranslate)) continue;
         PieceWatchSlot& slot = slots_[p.id];
@@ -353,54 +334,48 @@ void LlmTranslationWatcher::reconcile(const CaptionCenterState& state, uint64_t 
         if (p.source.isFinal()) {
             slot.hasPendingDirty = false;
             if (slot.inFlightJobId != 0) {
-                if (slot.inFlightIsFinal && slot.inFlightSourceRev == p.source.rev) continue;
+                if (slot.inFlightIsFinal && slot.inFlightSourceRev == p.source.rev) { ++inFlightCount; continue; }
                 if (!slot.inFlightIsFinal && isStructuredBackend_ && slot.inFlightSourceText == p.source.text) {
                     slot.inFlightIsFinal = true;
                     slot.inFlightSourceRev = p.source.rev;
                     outbox_.push_back(CaptionLlmEffect{
-                        CaptionLlmEffectKind::PromoteToFinal,
-                        state.epoch,
-                        slot.inFlightJobId,
-                        p.id,
-                        p.source.rev,
-                        true,
-                        {}
+                        CaptionLlmEffectKind::PromoteToFinal, state.epoch, slot.inFlightJobId, p.id, p.source.rev, true, {}
                     });
+                    ++inFlightCount;
                     continue;
                 }
-                outbox_.push_back(CaptionLlmEffect{
-                    CaptionLlmEffectKind::Cancel, state.epoch, slot.inFlightJobId, p.id
-                });
-                slot.inFlightJobId = 0;
-                slot.inFlightIsFinal = false;
+                cancelSlot(state.epoch, slot);
             }
-            submitForPiece(state, p, slot, /*isFinal=*/true, nowMs);
+            dueFinals.push_back(&p);
             continue;
         }
-
         if (slot.inFlightJobId != 0) {
+            ++inFlightCount;
             if (p.source.rev > slot.lastSubmittedRev) {
                 if (!slot.hasPendingDirty) slot.dirtySinceMs = nowMs;
                 slot.hasPendingDirty = true;
             }
             continue;
         }
-
-        if (p.source.rev == slot.lastSubmittedRev && slot.lastSubmitMs != 0) {
-            slot.hasPendingDirty = false;
-            continue;
-        }
-
-        if (!slot.hasPendingDirty) {
-            slot.dirtySinceMs = nowMs;
-            slot.hasPendingDirty = true;
-        }
+        if (p.source.rev == slot.lastSubmittedRev && slot.lastSubmitMs != 0) { slot.hasPendingDirty = false; continue; }
+        if (!slot.hasPendingDirty) { slot.dirtySinceMs = nowMs; slot.hasPendingDirty = true; }
         bool hasDue = false;
         const uint64_t dueMs = computeSlotDueMs(slot, hasDue);
         const bool immediate = p.source.speakerPaused || (p.splitFromId != 0 && slot.lastSubmitMs == 0);
         if (!immediate && hasDue && nowMs < dueMs) continue;
-        submitForPiece(state, p, slot, /*isFinal=*/false, nowMs);
+        dueLives.push_back(&p);
     }
+
+    auto dispatch = [&](const std::vector<const CaptionPieceSnapshot*>& list, bool isFinal) {
+        for (const CaptionPieceSnapshot* p : list) {
+            if (policy_.maxConcurrency > 0 && inFlightCount >= policy_.maxConcurrency) return;
+            PieceWatchSlot& slot = slots_[p->id];
+            submitForPiece(state, *p, slot, isFinal, nowMs);
+            if (slot.inFlightJobId != 0) ++inFlightCount;
+        }
+    };
+    dispatch(dueFinals, true);
+    dispatch(dueLives, false);
 }
 
 void LlmTranslationWatcher::submitForPiece(const CaptionCenterState& state,

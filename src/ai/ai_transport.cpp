@@ -13,8 +13,8 @@ namespace ai_detail {
 
 namespace {
 
-bool isLocalConnectionReset(bool isLocal, const HttpResponse& resp) {
-    return isLocal && resp.statusCode == 0 && resp.error.find("connection reset") != std::string::npos;
+bool isPreResponseConnectionReset(const HttpResponse& resp) {
+    return resp.statusCode == 0 && resp.error.find("connection reset") != std::string::npos;
 }
 
 size_t trailingIncompleteUtf8Bytes(const std::string& s) {
@@ -303,7 +303,7 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
 
     std::string bodyStr = buildBody();
     HttpResponse resp;
-    bool retriedLocalReset = false;
+    bool retriedConnReset = false;
     bool retriedThinkingBudget = false;
 
     for (int pass = 0; pass < 2; ++pass) {
@@ -311,7 +311,8 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
         if (now >= overallDeadline) { resp.error = "Timed out"; resp.statusCode = 0; break; }
         int remMs = static_cast<int>(overallDeadline - now);
 
-        if (pass == 0 && canHedge && !retriedThinkingBudget) {
+        const bool usedHedge = (pass == 0 && canHedge && !retriedThinkingBudget);
+        if (usedHedge) {
             HedgeCallParams hp{
                 ctx.targetUrl, bodyStr, ctx.bearerTok, ctx.extraHdrs, ctx.capKey,
                 ctx.isLocal, ctx.hasImg, hasAud, isSlowerCloudReasoningModel(req.model),
@@ -322,14 +323,15 @@ ChatCallResponse executeChatCompletion(const ChatCallRequest& req) {
             resp = httpPostJson(ctx.targetUrl, bodyStr, ctx.bearerTok, remMs, req.cancelFlag, ctx.extraHdrs);
         }
 
-        // Retry once immediately when a pooled loopback keep-alive socket was closed by Ollama/local server.
-        if (!retriedLocalReset && isLocalConnectionReset(ctx.isLocal, resp) &&
-            !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
+        // Retry once immediately when a pooled keep-alive/HTTP2 socket resets before any response headers arrive.
+        if (!usedHedge && !retriedConnReset && isPreResponseConnectionReset(resp) &&
+            !(req.cancelFlag && req.cancelFlag->load(std::memory_order_acquire))) {
             uint64_t nowR = platform::monotonicMs();
             if (nowR + 800 < overallDeadline) {
-                retriedLocalReset = true;
+                retriedConnReset = true;
                 resp = httpPostJson(ctx.targetUrl, bodyStr, ctx.bearerTok,
-                                    static_cast<int>(overallDeadline - nowR), req.cancelFlag, ctx.extraHdrs);
+                                    static_cast<int>(overallDeadline - nowR), req.cancelFlag, ctx.extraHdrs,
+                                    /*isolatedConnection=*/!ctx.isLocal);
             }
         }
 
@@ -709,7 +711,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
     std::string accumulated, reasoningText, usageSummary, streamErr, finishReason;
     HttpResponse resp;
 
-    auto runOnce = [&](int callTimeoutMs) {
+    auto runOnce = [&](int callTimeoutMs, bool isolated = false) {
         accumulated.clear();
         reasoningText.clear();
         streamErr.clear();
@@ -729,7 +731,7 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
                                       extractor.feed(data, len, emitChunk);
                                       return true;
                                   },
-                                  req.cancelFlag, ctx.extraHdrs);
+                                  req.cancelFlag, ctx.extraHdrs, isolated);
         if (resp.ok()) {
             extractor.finish(emitChunk);
             usageSummary = extractor.usageSummary();
@@ -760,9 +762,9 @@ ChatCallResponse executeChatCompletionStream(const ChatCallRequest& req,
         emittedAny = hr.emittedAny;
     } else {
         runOnce(budgetMs);
-        if (!emittedAny && isLocalConnectionReset(ctx.isLocal, resp) &&
-            !(req.cancelFlag && req.cancelFlag->load(std::memory_order_relaxed))) {
-            if (int rem = remainingBudgetMs(); rem >= 800) runOnce(rem);
+        if (!emittedAny && isPreResponseConnectionReset(resp) &&
+            !(req.cancelFlag && req.cancelFlag->load(std::memory_order_acquire))) {
+            if (int rem = remainingBudgetMs(); rem >= 800) runOnce(rem, /*isolated=*/!ctx.isLocal);
         }
     }
 

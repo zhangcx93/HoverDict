@@ -630,11 +630,14 @@ class CaptionPiece:
                 based_on_source_rev=self.source.rev if self.source.is_final else self.translation.based_on_source_rev,
             )
         else:
+            flipped_from_same = (self.translation.polarity == LanguagePolarity.SAME_LANGUAGE)
             self.translation = replace(
                 self.translation,
                 polarity=LanguagePolarity.FOREIGN,
                 polarity_origin=PolarityOrigin.ASR_METADATA,
                 target_language=target_language,
+                status=TrackStatus.IDLE if flipped_from_same else self.translation.status,
+                based_on_source_rev=0 if flipped_from_same else self.translation.based_on_source_rev,
             )
 
     def on_source_frame(
@@ -654,8 +657,10 @@ class CaptionPiece:
         eff_lang = language.strip() or self.source.language
 
         text_changed = (clean != self.source.text)
-        rev_bump = text_changed or (next_status != self.source.status) or (eff_lang != self.source.language)
-        if not (rev_bump or eff_conf != self.source.confirmed_len or speaker_paused != self.source.speaker_paused):
+        status_changed = (next_status != self.source.status)
+        lang_changed = (eff_lang != self.source.language)
+        rev_bump = text_changed or status_changed
+        if not (rev_bump or lang_changed or eff_conf != self.source.confirmed_len or speaker_paused != self.source.speaker_paused):
             return False
 
         prev_rev = self.source.rev
@@ -671,7 +676,7 @@ class CaptionPiece:
             updated_at_ms=now_ms if rev_bump else self.source.updated_at_ms,
         )
         covered_prev = (prev_rev > 0 and self.translation.based_on_source_rev >= prev_rev)
-        if text_changed and self.translation.is_settled_or_skipped and not has_native_translation:
+        if rev_bump and self.translation.is_settled_or_skipped and not has_native_translation:
             self.translation = replace(self.translation, status=TrackStatus.STREAMING)
 
         self._apply_asr_language_metadata(target_language)
@@ -887,7 +892,9 @@ class CaptionPiece:
         if not self.accepts_job(job_id):
             return False
         next_job_id = max(self.translation.applied_job_id, job_id)
-        seal_fail = is_final_job and self.source.is_final and not self.translation.is_final
+        seal_fail = is_final_job and self.source.is_final and (
+            not self.translation.is_final or self.translation.based_on_source_rev < self.source.rev
+        )
         self.translation = replace(
             self.translation,
             applied_job_id=next_job_id,
@@ -932,6 +939,8 @@ class CaptionPiece:
             confirmed_len=max(0, min(len(clean), confirmed_len)),
             updated_at_ms=now_ms,
         )
+        if self.translation.is_settled_or_skipped:
+            self.translation = replace(self.translation, status=TrackStatus.STREAMING)
 
     def commit_segment(
         self,
@@ -1063,12 +1072,15 @@ class CaptionPiece:
                 rev=self.source.rev + 1,
                 updated_at_ms=now_ms,
             )
+            if self.translation.is_settled_or_skipped and not self.source.has_native_translation:
+                self.translation = replace(self.translation, status=TrackStatus.STREAMING)
             self._apply_asr_language_metadata(self.translation.target_language)
             changed = True
-        if (force_translation_final or self.translation.same_language or self.source.has_native_translation) and not self.translation.is_settled_or_skipped:
+        seal_trans = force_translation_final or self.translation.same_language or self.source.has_native_translation
+        if seal_trans and (not self.translation.is_settled_or_skipped or self.translation.based_on_source_rev < self.source.rev):
             self.translation = replace(
                 self.translation,
-                status=TrackStatus.FINAL,
+                status=self.translation.status if self.translation.is_settled_or_skipped else TrackStatus.FINAL,
                 based_on_source_rev=self.source.rev,
                 updated_at_ms=now_ms or self.translation.updated_at_ms,
             )
@@ -2091,14 +2103,15 @@ class PacingPolicy:
     post_complete_dwell_ms: int = 400
     merge_max_pause_gap_ms: int = 6000
     context_max_pairs: int = 3
+    max_concurrency: int = 5
 
     @staticmethod
     def cloud_default() -> PacingPolicy:
-        return PacingPolicy(0, 900, 400)
+        return PacingPolicy(0, 900, 400, 6000, 3, 5)
 
     @staticmethod
     def local_default() -> PacingPolicy:
-        return PacingPolicy(450, 1600, 0)
+        return PacingPolicy(450, 1600, 0, 6000, 3, 1)
 
 
 class LlmEffectKind(Enum):
@@ -2349,7 +2362,16 @@ class LlmTranslationWatcher:
             due = max(due, slot.last_complete_ms + self.policy.post_complete_dwell_ms)
         return due
 
+    def _cancel_slot(self, epoch: int, slot: _PieceWatchSlot) -> None:
+        if slot.in_flight_job_id == 0:
+            return
+        self._emit(LlmEffect(LlmEffectKind.CANCEL, epoch, slot.in_flight_job_id, slot.piece_id))
+        slot.in_flight_job_id = 0
+        slot.in_flight_is_final = False
+
     def next_due_ms(self) -> Optional[int]:
+        if self.policy.max_concurrency > 0 and sum(1 for s in self._slots.values() if s.in_flight_job_id != 0) >= self.policy.max_concurrency:
+            return None
         dues = [d for s in self._slots.values() if (d := self._compute_slot_due_ms(s)) is not None]
         return min(dues) if dues else None
 
@@ -2363,72 +2385,61 @@ class LlmTranslationWatcher:
     def _reconcile(self, state: CaptionState, now_ms: int) -> None:
         if state.epoch != self._observed_epoch:
             for slot in self._slots.values():
-                if slot.in_flight_job_id != 0:
-                    self._emit(LlmEffect(LlmEffectKind.CANCEL, self._observed_epoch, slot.in_flight_job_id, slot.piece_id))
+                self._cancel_slot(self._observed_epoch, slot)
             self._slots.clear()
             self._observed_epoch = state.epoch
 
         by_id = {p.id: p for p in state.pieces}
-
         for pid in list(self._slots.keys()):
             p, slot = by_id.get(pid), self._slots[pid]
             if p is None:
-                if slot.in_flight_job_id != 0:
-                    self._emit(LlmEffect(LlmEffectKind.CANCEL, state.epoch, slot.in_flight_job_id, pid))
+                self._cancel_slot(state.epoch, slot)
                 del self._slots[pid]
                 continue
-
-            if slot.in_flight_job_id != 0:
-                if p.applied_job_id >= slot.in_flight_job_id or p.translation.is_settled_or_skipped:
-                    if not slot.in_flight_is_final and p.applied_job_id >= slot.in_flight_job_id and now_ms > 0:
-                        slot.last_complete_ms = now_ms
-                    slot.in_flight_job_id = 0
-                    slot.in_flight_is_final = False
-
+            if slot.in_flight_job_id != 0 and p.applied_job_id >= slot.in_flight_job_id:
+                if not slot.in_flight_is_final and now_ms > 0:
+                    slot.last_complete_ms = now_ms
+                slot.in_flight_job_id = 0
+                slot.in_flight_is_final = False
             if not p.needs_llm_translation(state.display_mode, state.target_language, state.can_translate):
-                if slot.in_flight_job_id != 0:
-                    self._emit(LlmEffect(LlmEffectKind.CANCEL, state.epoch, slot.in_flight_job_id, pid))
-                    slot.in_flight_job_id = 0
+                self._cancel_slot(state.epoch, slot)
                 slot.has_pending_dirty = False
 
         if not state.can_translate:
             return
 
+        due_finals: List[PieceSnapshot] = []
+        due_lives: List[PieceSnapshot] = []
+        in_flight = 0
         for p in state.pieces:
             if not p.needs_llm_translation(state.display_mode, state.target_language, state.can_translate):
                 continue
             slot = self._slots.setdefault(p.id, _PieceWatchSlot(piece_id=p.id))
-
             if p.source.is_final:
                 slot.has_pending_dirty = False
                 if slot.in_flight_job_id != 0:
                     if slot.in_flight_is_final and slot.in_flight_source_rev == p.source_rev:
+                        in_flight += 1
                         continue
                     if not slot.in_flight_is_final and self.is_structured_backend and slot.in_flight_source_text == p.source_text:
                         slot.in_flight_is_final = True
                         slot.in_flight_source_rev = p.source_rev
-                        self._emit(LlmEffect(
-                            LlmEffectKind.PROMOTE_TO_FINAL, state.epoch, slot.in_flight_job_id,
-                            p.id, p.source_rev, True,
-                        ))
+                        self._emit(LlmEffect(LlmEffectKind.PROMOTE_TO_FINAL, state.epoch, slot.in_flight_job_id, p.id, p.source_rev, True))
+                        in_flight += 1
                         continue
-                    self._emit(LlmEffect(LlmEffectKind.CANCEL, state.epoch, slot.in_flight_job_id, p.id))
-                    slot.in_flight_job_id = 0
-
-                self._submit_for_piece(state, p, slot, is_final=True, now_ms=now_ms)
+                    self._cancel_slot(state.epoch, slot)
+                due_finals.append(p)
                 continue
-
             if slot.in_flight_job_id != 0:
+                in_flight += 1
                 if p.source_rev > slot.last_submitted_rev:
                     if not slot.has_pending_dirty:
                         slot.dirty_since_ms = now_ms
                     slot.has_pending_dirty = True
                 continue
-
             if p.source_rev == slot.last_submitted_rev and slot.last_submit_ms != 0:
                 slot.has_pending_dirty = False
                 continue
-
             if not slot.has_pending_dirty:
                 slot.dirty_since_ms = now_ms
                 slot.has_pending_dirty = True
@@ -2436,7 +2447,16 @@ class LlmTranslationWatcher:
             immediate = p.speaker_paused or (p.split_from_id is not None and slot.last_submit_ms == 0)
             if not immediate and due_ms is not None and now_ms < due_ms:
                 continue
-            self._submit_for_piece(state, p, slot, is_final=False, now_ms=now_ms)
+            due_lives.append(p)
+
+        for is_final, group in ((True, due_finals), (False, due_lives)):
+            for p in group:
+                if self.policy.max_concurrency > 0 and in_flight >= self.policy.max_concurrency:
+                    return
+                slot = self._slots[p.id]
+                self._submit_for_piece(state, p, slot, is_final=is_final, now_ms=now_ms)
+                if slot.in_flight_job_id != 0:
+                    in_flight += 1
 
     def _submit_for_piece(self, state: CaptionState, p: PieceSnapshot, slot: _PieceWatchSlot, is_final: bool, now_ms: int) -> None:
         window = self.center.build_llm_window(

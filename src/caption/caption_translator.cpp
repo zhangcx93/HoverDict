@@ -179,37 +179,35 @@ void CaptionTranslationPool::setOnWorkerRetired(std::function<void()> fn) {
     onWorkerRetired_ = std::move(fn);
 }
 
+bool CaptionTranslationPool::isLocalJobLocked(const CaptionTranslateTarget& t) const {
+    return forceCloudConcurrencyForTests_ ? t.isLocalServer : isLocalTranslateTarget(t);
+}
+
+bool CaptionTranslationPool::isRunnableEntryLocked(const QueuedEntry& cand, bool localAvail) const {
+    if (cand.job.sessionGen != activeSessionGen_ || cand.poolEpoch != poolEpoch_) return false;
+    const bool isLocal = isLocalJobLocked(cand.job.target);
+    if (isLocal && !localAvail) return false;
+    for (const auto& slot : inFlight_) {
+        if (slot.segId == cand.job.effect.pieceId &&
+            (isLocal || !slot.cancel || !slot.cancel->load(std::memory_order_acquire))) return false;
+    }
+    return true;
+}
+
 int CaptionTranslationPool::findBestRunnablePendingLocked() const {
     int bestIdx = -1;
+    const bool localAvail = (activeLocalCount_ == 0);
     for (size_t i = 0; i < pending_.size(); ++i) {
         const auto& cand = pending_[i];
-        if (cand.job.sessionGen != activeSessionGen_ || cand.poolEpoch != poolEpoch_) continue;
-        const bool isLocal = forceCloudConcurrencyForTests_ ? cand.job.target.isLocalServer
-                                                            : isLocalTranslateTarget(cand.job.target);
-        if (isLocal && activeLocalCount_ >= 1) continue;
-
-        bool segBusy = false;
-        for (const auto& slot : inFlight_) {
-            if (slot.segId == cand.job.effect.pieceId &&
-                (isLocal || !slot.cancel || !slot.cancel->load(std::memory_order_acquire))) {
-                segBusy = true;
-                break;
-            }
-        }
-        if (segBusy) continue;
-
-        if (bestIdx < 0) {
+        if (!isRunnableEntryLocked(cand, localAvail)) continue;
+        if (bestIdx < 0) { bestIdx = static_cast<int>(i); continue; }
+        const auto& cur = pending_[static_cast<size_t>(bestIdx)];
+        const bool candFin = cand.job.effect.isFinal, curFin = cur.job.effect.isFinal;
+        if ((candFin && !curFin) ||
+            (candFin == curFin &&
+             (candFin ? (cand.job.effect.pieceId < cur.job.effect.pieceId)
+                      : (cand.job.effect.pieceId > cur.job.effect.pieceId)))) {
             bestIdx = static_cast<int>(i);
-        } else {
-            const auto& cur = pending_[static_cast<size_t>(bestIdx)];
-            const bool candFin = cand.job.effect.isFinal;
-            const bool curFin = cur.job.effect.isFinal;
-            if ((candFin && !curFin) ||
-                (candFin == curFin &&
-                 (candFin ? (cand.job.effect.pieceId < cur.job.effect.pieceId)
-                          : (cand.job.effect.pieceId > cur.job.effect.pieceId)))) {
-                bestIdx = static_cast<int>(i);
-            }
         }
     }
     return bestIdx;
@@ -219,22 +217,8 @@ size_t CaptionTranslationPool::countRunnablePendingLocked() const {
     size_t count = 0;
     bool localAvail = (activeLocalCount_ == 0);
     for (const auto& cand : pending_) {
-        if (cand.job.sessionGen != activeSessionGen_ || cand.poolEpoch != poolEpoch_) continue;
-        const bool isLocal = forceCloudConcurrencyForTests_ ? cand.job.target.isLocalServer
-                                                            : isLocalTranslateTarget(cand.job.target);
-        if (isLocal && !localAvail) continue;
-
-        bool segBusy = false;
-        for (const auto& slot : inFlight_) {
-            if (slot.segId == cand.job.effect.pieceId &&
-                (isLocal || !slot.cancel || !slot.cancel->load(std::memory_order_acquire))) {
-                segBusy = true;
-                break;
-            }
-        }
-        if (segBusy) continue;
-
-        if (isLocal) localAvail = false;
+        if (!isRunnableEntryLocked(cand, localAvail)) continue;
+        if (isLocalJobLocked(cand.job.target)) localAvail = false;
         ++count;
     }
     return count;
@@ -265,9 +249,7 @@ std::string CaptionTranslationPool::resolveEffectiveModelLocked(const std::strin
 void CaptionTranslationPool::resetQueueAndCachesLocked() {
     ++poolEpoch_;
     pending_.clear();
-    latestSeqBySeg_.clear();
-    latestFinalSeqBySeg_.clear();
-    latestAppliedSeqBySeg_.clear();
+    segSeq_.clear();
     for (auto& slot : inFlight_) if (slot.cancel) signalCancel(*slot.cancel);
 }
 
@@ -322,8 +304,8 @@ void CaptionTranslationPool::promoteToFinal(uint64_t sessionGen,
             if (slot.promotedSourceRev && newSourceRev > 0) {
                 slot.promotedSourceRev->store(newSourceRev, std::memory_order_release);
             }
-            if (slot.seq > latestSeqBySeg_[pieceId]) latestSeqBySeg_[pieceId] = slot.seq;
-            latestFinalSeqBySeg_[pieceId] = slot.seq;
+            auto& ss = segSeq_[pieceId];
+            if (slot.seq > ss.latest) ss.latest = slot.seq;
         }
     }
     for (auto& q : pending_) {
@@ -337,7 +319,6 @@ void CaptionTranslationPool::promoteToFinal(uint64_t sessionGen,
                     if (pv.id == pieceId) pv.isFinal = true;
                 }
             }
-            latestFinalSeqBySeg_[pieceId] = q.seq;
         }
     }
 }
@@ -348,8 +329,7 @@ void CaptionTranslationPool::cancelJob(uint64_t sessionGen, uint64_t pieceId, ui
     if (exit_ || sessionGen != activeSessionGen_) return;
     if (jobId == 0) {
         const uint64_t seq = ++nextJobSeq_;
-        latestSeqBySeg_[pieceId] = latestAppliedSeqBySeg_[pieceId] = seq;
-        latestFinalSeqBySeg_.erase(pieceId);
+        segSeq_[pieceId] = SegSeq{ seq, seq };
     }
     pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const QueuedEntry& e) {
         return e.job.effect.pieceId == pieceId && (jobId == 0 || e.job.effect.jobId == jobId);
@@ -359,15 +339,6 @@ void CaptionTranslationPool::cancelJob(uint64_t sessionGen, uint64_t pieceId, ui
             signalCancel(*slot.cancel);
         }
     }
-}
-
-bool CaptionTranslationPool::isSegmentInFlight(uint64_t segId) const {
-    if (segId == 0) return false;
-    std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& slot : inFlight_) {
-        if (slot.segId == segId && (!slot.cancel || !slot.cancel->load(std::memory_order_acquire))) return true;
-    }
-    return false;
 }
 
 bool CaptionTranslationPool::hasActiveWork() const {
@@ -384,32 +355,20 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
 
     reapRetiredThreads();
     const std::string effTargetLang = effectiveTargetLanguage(job.target, job.effect);
-    std::vector<CaptionTranslateJob> evictedFinals;
-    CaptionTranslateCallbacks evictedCbs;
-    bool notifyWorker = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (exit_ || job.sessionGen != activeSessionGen_) return;
         sessionActive_ = true;
-        if (!job.effect.isFinal && latestFinalSeqBySeg_.find(segId) != latestFinalSeqBySeg_.end()) return;
-        if (!job.effect.isFinal && (forceCloudConcurrencyForTests_ ? job.target.isLocalServer
-                                                                   : isLocalTranslateTarget(job.target))) {
-            size_t queuedFinals = 0;
-            for (const auto& q : pending_) if (q.job.effect.isFinal) ++queuedFinals;
-            if (queuedFinals >= 2u) return;
-        }
 
         const uint64_t seq = ++nextJobSeq_;
         if (job.effect.jobId == 0) job.effect.jobId = seq;
-        latestSeqBySeg_[segId] = seq;
-        if (job.effect.isFinal) latestFinalSeqBySeg_[segId] = seq;
+        segSeq_[segId].latest = seq;
 
-        if (latestSeqBySeg_.size() > 256) {
+        if (segSeq_.size() > 256) {
             const uint64_t minKeep = (segId > 128) ? (segId - 128) : 0;
-            auto prune = [minKeep](auto& mp) {
-                for (auto it = mp.begin(); it != mp.end(); ) it = (it->first < minKeep) ? mp.erase(it) : std::next(it);
-            };
-            prune(latestSeqBySeg_); prune(latestFinalSeqBySeg_); prune(latestAppliedSeqBySeg_);
+            for (auto it = segSeq_.begin(); it != segSeq_.end(); ) {
+                it = (it->first < minKeep) ? segSeq_.erase(it) : std::next(it);
+            }
         }
 
         const std::string wantModel = resolveEffectiveModelLocked(job.target.endpoint, job.target.model);
@@ -424,44 +383,18 @@ void CaptionTranslationPool::submit(CaptionTranslateJob job) {
         bool coalesced = false;
         for (auto& q : pending_) {
             if (q.job.effect.pieceId == segId) {
-                if (q.job.effect.isFinal && !job.effect.isFinal) return;
                 q.job = std::move(job);
                 q.seq = seq;
                 q.poolEpoch = poolEpoch_;
-                coalesced = notifyWorker = true;
+                coalesced = true;
                 break;
             }
         }
         if (!coalesced) {
-            while (pending_.size() >= 10) {
-                auto specIt = std::find_if(pending_.begin(), pending_.end(),
-                                           [](const QueuedEntry& e) { return !e.job.effect.isFinal; });
-                if (specIt != pending_.end()) {
-                    pending_.erase(specIt);
-                } else {
-                    if (evictedFinals.empty()) evictedCbs = cbs_;
-                    evictedFinals.push_back(std::move(pending_.front().job));
-                    pending_.pop_front();
-                }
-            }
             pending_.push_back(QueuedEntry{ std::move(job), seq, poolEpoch_ });
-            notifyWorker = true;
         }
-        if (notifyWorker) {
-            scaleWorkersLocked();
-            wakeIdleWorkersLocked(countRunnablePendingLocked());
-        }
-    }
-    if (!evictedFinals.empty() && evictedCbs.onProposalCompleted) {
-        ScopedPoolCallbackEmit emitScope(this, cbEmitMu_);
-        const uint64_t nowMs = platform::monotonicMs();
-        for (const auto& ev : evictedFinals) {
-            const std::string lang = effectiveTargetLanguage(ev.target, ev.effect);
-            evictedCbs.onProposalCompleted(
-                ev.sessionGen,
-                makeFailedProposal(ev.effect, true, ev.effect.basedOnSourceRev, lang, ev.target.model, nowMs),
-                "Translation backlog evicted");
-        }
+        scaleWorkersLocked();
+        wakeIdleWorkersLocked(countRunnablePendingLocked());
     }
 }
 
@@ -515,10 +448,7 @@ bool CaptionTranslationPool::popNextJob(WorkerNode* selfNode,
                 outPromotedFinal,
                 outPromotedRev
             });
-            if (forceCloudConcurrencyForTests_ ? outEntry.job.target.isLocalServer
-                                               : isLocalTranslateTarget(outEntry.job.target)) {
-                ++activeLocalCount_;
-            }
+            if (isLocalJobLocked(outEntry.job.target)) ++activeLocalCount_;
             ++busyWorkers_;
             inOutWasBusy = true;
             return true;
@@ -557,8 +487,7 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
         const std::string fallbackKey = entry.job.target.endpoint + "|" + entry.job.target.model;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            isLocal = forceCloudConcurrencyForTests_ ? entry.job.target.isLocalServer
-                                                     : isLocalTranslateTarget(entry.job.target);
+            isLocal = isLocalJobLocked(entry.job.target);
             cfg = cfgSnap_;
             cbs = cbs_;
             activeModel = resolveEffectiveModelLocked(entry.job.target.endpoint, entry.job.target.model);
@@ -568,15 +497,9 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
         auto checkCurrentLocked = [&](bool effFinal) -> bool {
             if (cancel->load(std::memory_order_acquire) || exit_ ||
                 entry.job.sessionGen != activeSessionGen_ || entry.poolEpoch != poolEpoch_) return false;
-            auto fit = latestFinalSeqBySeg_.find(segId);
-            if (fit != latestFinalSeqBySeg_.end() && fit->second > entry.seq) return false;
-            auto ait = latestAppliedSeqBySeg_.find(segId);
-            if (ait != latestAppliedSeqBySeg_.end() && ait->second >= entry.seq) return false;
-            if (effFinal) {
-                auto it = latestSeqBySeg_.find(segId);
-                return it != latestSeqBySeg_.end() && it->second == entry.seq;
-            }
-            return true;
+            auto it = segSeq_.find(segId);
+            if (it == segSeq_.end() || it->second.applied >= entry.seq) return false;
+            return !effFinal || it->second.latest == entry.seq;
         };
         auto isStillCurrent = [&]() -> bool {
             if (cancel->load(std::memory_order_acquire)) return false;
@@ -604,11 +527,11 @@ void CaptionTranslationPool::workerMain(WorkerNode* selfNode) {
                 if (pr > effRev) effRev = pr;
                 stillCurrent = checkCurrentLocked(effFinal);
                 if (stillCurrent && !jobOk && !effFinal) {
-                    auto lit = latestSeqBySeg_.find(segId);
-                    if (lit != latestSeqBySeg_.end() && lit->second > entry.seq) stillCurrent = false;
+                    auto lit = segSeq_.find(segId);
+                    if (lit != segSeq_.end() && lit->second.latest > entry.seq) stillCurrent = false;
                 }
                 if (stillCurrent && jobOk) {
-                    auto& applied = latestAppliedSeqBySeg_[segId];
+                    auto& applied = segSeq_[segId].applied;
                     if (entry.seq > applied) applied = entry.seq;
                 }
             }

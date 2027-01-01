@@ -414,9 +414,14 @@ void CaptionPieceObj::applyAsrLanguageMetadata(const std::string& targetLanguage
             translation.basedOnSourceRev = source.rev;
         }
     } else {
+        const bool flippedFromSame = (translation.polarity == CaptionPolarity::SameLanguage);
         translation.polarity = CaptionPolarity::Foreign;
         translation.polarityOrigin = CaptionPolarityOrigin::AsrMetadata;
         translation.targetLanguage = targetLanguage;
+        if (flippedFromSame) {
+            translation.status = CaptionTrackStatus::Idle;
+            translation.basedOnSourceRev = 0;
+        }
     }
 }
 
@@ -436,9 +441,13 @@ bool CaptionPieceObj::onSourceFrame(const std::string& text,
     const std::string effLang = cleanLang.empty() ? source.language : cleanLang;
 
     const bool textChanged = (clean != source.text);
-    const bool revBump = textChanged || (nextStatus != source.status) || (effLang != source.language);
-    if (!revBump && effConf == source.confirmedBytes && speakerPaused == source.speakerPaused &&
-        hasNativeTranslation == source.hasNativeTranslation) return false;
+    const bool statusChanged = (nextStatus != source.status);
+    const bool langChanged = (effLang != source.language);
+    const bool revBump = textChanged || statusChanged;
+    if (!revBump && !langChanged && effConf == source.confirmedBytes &&
+        speakerPaused == source.speakerPaused && hasNativeTranslation == source.hasNativeTranslation) {
+        return false;
+    }
 
     const uint64_t prevRev = source.rev;
     source.text = clean;
@@ -450,7 +459,7 @@ bool CaptionPieceObj::onSourceFrame(const std::string& text,
     source.hasNativeTranslation = hasNativeTranslation;
 
     const bool coveredPrev = (prevRev > 0 && translation.basedOnSourceRev >= prevRev);
-    if (textChanged && translation.isSettledOrSkipped() && !hasNativeTranslation) {
+    if (revBump && translation.isSettledOrSkipped() && !hasNativeTranslation) {
         translation.status = CaptionTrackStatus::Streaming;
     }
     applyAsrLanguageMetadata(targetLanguage);
@@ -634,7 +643,8 @@ bool CaptionPieceObj::onLlmFailed(uint64_t jobId, uint64_t basedOnSourceRev, boo
     const uint64_t prevApplied = translation.appliedJobId;
     const uint64_t prevBasedRev = translation.basedOnSourceRev;
     const uint64_t nextJobId = std::max(prevApplied, jobId);
-    const bool sealFail = isFinalJob && source.isFinal() && !translation.isFinal();
+    const bool sealFail = isFinalJob && source.isFinal() &&
+                          (!translation.isFinal() || translation.basedOnSourceRev < source.rev);
     translation.appliedJobId = nextJobId;
     translation.streamingJobId = std::max(translation.streamingJobId, nextJobId);
     translation.basedOnSourceRev = sealFail ? source.rev : std::max(translation.basedOnSourceRev, basedOnSourceRev);
@@ -667,6 +677,7 @@ void CaptionPieceObj::absorbMergedNeighbor(uint64_t absorbedPieceId,
     source.status = isStreaming ? CaptionTrackStatus::Streaming : CaptionTrackStatus::Final;
     source.confirmedBytes = std::min(clean.size(), confirmedBytes);
     source.updatedAtMs = nowMs;
+    if (translation.isSettledOrSkipped()) translation.status = CaptionTrackStatus::Streaming;
 }
 
 void CaptionPieceObj::commitSegment(const std::string& sourceSlice,
@@ -761,12 +772,15 @@ bool CaptionPieceObj::seal(uint64_t nowMs, bool forceTranslationFinal) {
         source.confirmedBytes = source.text.size();
         ++source.rev;
         source.updatedAtMs = nowMs;
+        if (translation.isSettledOrSkipped() && !source.hasNativeTranslation) {
+            translation.status = CaptionTrackStatus::Streaming;
+        }
         applyAsrLanguageMetadata(translation.targetLanguage);
         changed = true;
     }
-    if ((forceTranslationFinal || translation.sameLanguage() || source.hasNativeTranslation) &&
-        !translation.isSettledOrSkipped()) {
-        translation.status = CaptionTrackStatus::Final;
+    const bool sealTrans = forceTranslationFinal || translation.sameLanguage() || source.hasNativeTranslation;
+    if (sealTrans && (!translation.isSettledOrSkipped() || translation.basedOnSourceRev < source.rev)) {
+        if (!translation.isSettledOrSkipped()) translation.status = CaptionTrackStatus::Final;
         translation.basedOnSourceRev = source.rev;
         if (nowMs > 0) translation.updatedAtMs = nowMs;
         changed = true;
