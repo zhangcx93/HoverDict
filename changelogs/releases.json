@@ -2,6 +2,77 @@
   "schema_version": 1,
   "releases": [
     {
+      "version": "1.8.2",
+      "date": "2027-01-01",
+      "highlights": {
+        "en": [
+          "Live Caption stability and HTTP/2 connection-reset resilience: fixed WinHTTP 12032 resend errors and pooled keep-alive/GOAWAY resets via inline request bodies, bounded resend handling, and pre-response reset retries; simplified CaptionPieceObj, LlmTranslationWatcher, and CaptionTranslationPool to a single revision/settled invariant with pull-based concurrency-bounded dispatch — eliminating 'Translation backlog evicted' error flashes, metadata-induced cancel/resubmit storms, outbox stranding, and cross-session piece resurrections",
+          "Reactive UI kit, smooth scrolling, and popup animations: introduced OS-neutral ReactiveFrameController, WindowFrameDriver, SmoothScroller (adaptive touchpad/wheel smoothing), structured event-driven cancellation, on-focus Direct2D edit rendering in Windows Settings (eliminating scroll desync and flicker), smooth fade-in/out animations for Windows and macOS hover popups, and macOS Settings scroll-offset and wrapping-layout fixes",
+          "Precision multi-line word highlights: added OCR bounding-box alignment and cross-line multi-segment word highlighting for cleaner pickup overlays on wrapped text"
+        ],
+        "zh-Hans": [
+          "实时字幕稳定性与 HTTP/2 连接重置容错优化：通过内联请求体发送、有界重发机制与响应前连接重置自动重试彻底修复 WinHTTP 12032 报错与连接池 GOAWAY/断连弹窗；将 CaptionPieceObj、LlmTranslationWatcher 与 CaptionTranslationPool 精简为单一版本与完成态不变量及拉取式并发上限调度，彻底消除「Translation backlog evicted」误报闪烁、语言标签元数据触发的取消/重提风暴、发件箱滞留与跨会话旧句复活问题",
+          "响应式 UI 套件、顺滑滚动与弹窗过渡动画：引入跨平台 ReactiveFrameController、WindowFrameDriver、SmoothScroller（触控板与滚轮自适应平滑滚动）及结构化事件驱动取消机制；Windows 设置页输入框改为聚焦时才实例化原生控件并采用 Direct2D 直绘，消除滚动错位与闪烁；为 Windows 与 macOS 悬停查词弹窗新增柔和淡入/淡出动画，并修复 macOS 设置页滚动位置保持与换行布局问题",
+          "精准跨行取词高亮：新增 OCR 边界框对齐与跨行多段文字高亮，让折行文本上的取词覆盖层更贴合、清晰"
+        ],
+        "zh-Hant": [
+          "即時字幕穩定性與 HTTP/2 連線重設容錯最佳化：透過內嵌請求主體傳送、有界重發機制與回應前連線重設自動重試，徹底修復 WinHTTP 12032 報錯與連線池 GOAWAY／斷線彈窗；將 CaptionPieceObj、LlmTranslationWatcher 與 CaptionTranslationPool 精簡為單一版本與完成態不變量及拉取式並發上限排程，徹底消除「Translation backlog evicted」誤報閃爍、語言標籤中繼資料觸發的取消／重送風暴、寄件匣滯留與跨工作階段舊句復活問題",
+          "響應式 UI 套件、滑順捲動與彈窗過渡動畫：導入跨平台 ReactiveFrameController、WindowFrameDriver、SmoothScroller（觸控板與滾輪自適應平滑捲動）及結構化事件驅動取消機制；Windows 設定頁輸入框改為聚焦時才實體化原生控制項並以 Direct2D 直接繪製，消除捲動錯位與閃爍；為 Windows 與 macOS 懸停查詞彈窗新增柔和淡入／淡出動畫，並修復 macOS 設定頁捲動位置保留與換行版面問題",
+          "精準跨行取詞醒目提示：新增 OCR 邊界框對齊與跨行多段文字醒目提示，讓換行文字上的取詞覆蓋層更加貼合清晰"
+        ],
+        "tr": [
+          "Canlı Altyazı kararlılığı ve HTTP/2 bağlantı sıfırlama dayanıklılığı: satır içi istek gövdeleri, sınırlı yeniden gönderim ve yanıt öncesi bağlantı sıfırlama yeniden denemeleriyle WinHTTP 12032 ve havuzlanmış GOAWAY/keep-alive hataları giderildi; CaptionPieceObj, LlmTranslationWatcher ve CaptionTranslationPool tek bir sürüm/tamamlanma değişmezine ve çekme tabanlı eşzamanlılık sınırına sadeleştirilerek 'Translation backlog evicted' uyarı yanıp sönmeleri, dil etiketi kaynaklı iptal/yeniden gönderim döngüleri, giden kutusu tıkanmaları ve oturumlar arası eski satır dirilmeleri ortadan kaldırıldı",
+          "Reaktif arayüz kiti, akıcı kaydırma ve açılır kart animasyonları: platformdan bağımsız ReactiveFrameController, WindowFrameDriver, SmoothScroller (dokunmatik yüzey ve tekerlek uyarlamalı yumuşatma), yapılandırılmış olay güdümlü iptal, Windows Ayarlar'da kaydırma kayması ve titremeyi gideren odak anında Direct2D metin kutusu çizimi, Windows ve macOS arama kartları için yumuşak belirme/kaybolma animasyonları ile macOS Ayarlar kaydırma konumu ve satır sarma düzeni düzeltmeleri eklendi",
+          "Hassas çok satırlı kelime vurgusu: sarılmış metinlerde daha temiz vurgulama için OCR sınırlayıcı kutu hizalaması ve satırlar arası çok parçalı kelime vurgulaması eklendi"
+        ],
+        "ja": [
+          "ライブ字幕の安定性と HTTP/2 接続リセット耐性の向上：インラインリクエスト送信、回数制限付き再送、応答前接続リセット時の自動再試行により WinHTTP 12032 エラーや GOAWAY／切断ポップアップを解消しました。さらに CaptionPieceObj・LlmTranslationWatcher・CaptionTranslationPool を単一の版数／完了不変条件とプル型並列数制限制御へ簡素化し、「Translation backlog evicted」エラーの点滅、言語メタデータ起因のキャンセル／再送ループ、アウトボックス滞留、セッションを跨ぐ過去文の再翻訳を根絶しました",
+          "リアクティブ UI キット、滑らかなスクロール、ポップアップアニメーション：OS 非依存の ReactiveFrameController・WindowFrameDriver・SmoothScroller（トラックパッド／ホイール適応スムージング）と構造化イベント駆動キャンセルを導入。Windows 設定ではフォーカス時のみネイティブ編集コントロールを生成し非フォーカス時は Direct2D 直接描画とすることでスクロールずれやちらつきを解消し、Windows／macOS のホバーポップアップにフェードイン／アウトを追加、macOS 設定のスクロール位置保持と折り返しレイアウトも修正しました",
+          "高精度な複数行ハイライト：折り返しテキスト上でも正確に追従する OCR バウンディングボックス整列と行を跨ぐマルチセグメント単語ハイライトを追加しました"
+        ],
+        "ko": [
+          "실시간 자막 안정성 및 HTTP/2 연결 재설정 복원력 강화: 인라인 요청 본문 전송, 제한된 재전송 처리, 응답 전 연결 끊김 자동 재시도로 WinHTTP 12032 오류와 풀링된 GOAWAY/keep-alive 오류 팝업을 해결했습니다. 또한 CaptionPieceObj, LlmTranslationWatcher, CaptionTranslationPool을 단일 리비전/완료 불변식과 풀(pull) 기반 동시성 제한 디스패치로 단순화하여 'Translation backlog evicted' 깜빡임, 언어 메타데이터로 인한 취소/재전송 폭주, 아웃박스 정체 및 세션 간 이전 문장 재번역을 제거했습니다",
+          "리액티브 UI 키트, 부드러운 스크롤 및 팝업 애니메이션: OS 독립형 ReactiveFrameController, WindowFrameDriver, SmoothScroller(터치패드/휠 적응형 스무딩)와 구조화된 이벤트 기반 취소를 도입했습니다. Windows 설정의 입력 필드는 포커스 시에만 네이티브 컨트롤을 생성하고 Direct2D로 직접 렌더링해 스크롤 어긋남과 깜빡임을 없앴으며, Windows·macOS 호버 팝업에 페이드 인/아웃 애니메이션을 추가하고 macOS 설정의 스크롤 위치 유지 및 줄바꿈 레이아웃을 수정했습니다",
+          "정밀한 여러 줄 단어 하이라이트: 줄바꿈된 텍스트에서도 깔끔하게 표시되도록 OCR 바운딩 박스 정렬과 줄 간 다중 세그먼트 단어 하이라이트를 추가했습니다"
+        ],
+        "es": [
+          "Estabilidad de Subtítulos en vivo y resiliencia ante reinicios HTTP/2: se corrigieron los errores WinHTTP 12032 y los reinicios de conexiones reutilizadas/GOAWAY mediante cuerpos en línea, reenvío acotado y reintentos previos a la respuesta; se simplificaron CaptionPieceObj, LlmTranslationWatcher y CaptionTranslationPool a un único invariante de revisión/finalización con despacho por demanda limitado a la concurrencia real, eliminando los parpadeos de 'Translation backlog evicted', las tormentas de cancelación/reenvío por metadatos de idioma, el bloqueo de la bandeja de salida y la resurrección de frases entre sesiones",
+          "Kit de interfaz reactiva, desplazamiento suave y animaciones de ventanas emergentes: se incorporaron ReactiveFrameController, WindowFrameDriver, SmoothScroller (suavizado adaptativo para panel táctil y rueda), cancelación estructurada basada en eventos, renderizado Direct2D bajo foco en los campos de Ajustes de Windows (eliminando desincronización y parpadeo al desplazar), animaciones de entrada/salida gradual en las tarjetas emergentes de Windows y macOS, y correcciones de posición de desplazamiento y ajuste de líneas en Ajustes de macOS",
+          "Resaltado preciso en varias líneas: se añadieron alineación de cuadros delimitadores OCR y resaltado de palabras en múltiples segmentos entre líneas para texto envuelto"
+        ],
+        "fr": [
+          "Stabilité des Sous-titres en direct et résilience aux réinitialisations HTTP/2 : correction des erreurs WinHTTP 12032 et des coupures GOAWAY/keep-alive via l'envoi en ligne du corps de requête, la réémission bornée et la relance avant réponse ; simplification de CaptionPieceObj, LlmTranslationWatcher et CaptionTranslationPool autour d'un invariant unique de révision/complétion avec distribution à la demande bornée par la concurrence réelle — supprimant les alertes clignotantes 'Translation backlog evicted', les boucles d'annulation/renvoi déclenchées par les métadonnées de langue, le blocage de la file d'envoi et la résurrection d'anciens segments entre sessions",
+          "Kit d'interface réactive, défilement fluide et animations des infobulles : ajout de ReactiveFrameController, WindowFrameDriver, SmoothScroller (lissage adaptatif pavé tactile/molette), annulation structurée événementielle, rendu Direct2D à la prise de focus des champs dans les Paramètres Windows (éliminant le décalage et le scintillement au défilement), animations fluides de fondu d'apparition/disparition des cartes sur Windows et macOS, et correctifs de position de défilement et de mise en page sur macOS",
+          "Surlignage précis sur plusieurs lignes : ajout de l'alignement des boîtes englobantes OCR et du surlignage multi-segments inter-lignes pour les textes avec retour à la ligne"
+        ],
+        "de": [
+          "Stabilität der Live-Untertitel und HTTP/2-Verbindungsresilienz: WinHTTP-12032-Fehler sowie GOAWAY-/Keep-Alive-Verbindungsabbrüche durch Inline-Request-Bodies, begrenzte Neuübermittlung und automatische Wiederholung vor Antwortbeginn behoben; CaptionPieceObj, LlmTranslationWatcher und CaptionTranslationPool auf eine einzige Revisions-/Abschlussinvariante mit Pull-basiertem Concurrency-Limit vereinfacht — beseitigt aufblitzende 'Translation backlog evicted'-Meldungen, durch Sprachmetadaten ausgelöste Abbruch-/Neusendeschleifen, feststeckende Outbox-Einträge und sitzungsübergreifend wiederbelebte Zeilen",
+          "Reaktives UI-Kit, flüssiges Scrollen und Popup-Animationen: plattformunabhängige ReactiveFrameController, WindowFrameDriver, SmoothScroller (adaptives Touchpad-/Mausrad-Smoothing), strukturierte ereignisgesteuerte Abbrüche, Direct2D-Rendering für Textfelder in den Windows-Einstellungen erst bei Fokus (ohne Scroll-Versatz oder Flackern), weiche Ein-/Ausblendanimationen für Hover-Popups unter Windows und macOS sowie Korrekturen für Scroll-Position und Zeilenumbruch in den macOS-Einstellungen",
+          "Präzise mehrzeilige Wortmarkierung: OCR-Bounding-Box-Ausrichtung und zeilenübergreifende Mehrsegment-Wortmarkierungen für sauberere Hervorhebungen bei umgebrochenem Text hinzugefügt"
+        ],
+        "ru": [
+          "Стабильность Живых субтитров и устойчивость к сбросам HTTP/2: устранены ошибки WinHTTP 12032 и сбросы пула соединений/GOAWAY благодаря встроенной отправке тела запроса, ограниченной повторной отправке и повтору при обрыве до ответа; CaptionPieceObj, LlmTranslationWatcher и CaptionTranslationPool упрощены до единого инварианта ревизии и завершённости с pull-планированием по реальному лимиту потоков — исчезли мигающие ошибки «Translation backlog evicted», циклы отмены/повторной отправки из-за языковых метаданных, зависания очереди и повторные переводы строк из прошлых сессий",
+          "Реактивный UI-набор, плавная прокрутка и анимации всплывающих карточек: добавлены кроссплатформенные ReactiveFrameController, WindowFrameDriver, SmoothScroller (адаптивное сглаживание для тачпада и колеса мыши), структурированная событийная отмена, отрисовка полей ввода в Настройках Windows через Direct2D с созданием нативного поля только при фокусе (без рассинхрона и мерцания при прокрутке), плавное появление и исчезновение всплывающих карточек на Windows и macOS, а также исправления прокрутки и переносов в Настройках macOS",
+          "Точная многострочная подсветка слов: добавлены выравнивание ограничивающих рамок OCR и многосегментная подсветка слов при переносе на несколько строк"
+        ],
+        "ar": [
+          "استقرار الترجمة الفورية ومرونة اتصالات HTTP/2: إصلاح أخطاء إعادة الإرسال WinHTTP 12032 وانقطاعات الاتصالات المعاد استخدامها وGOAWAY عبر الإرسال المضمن لجسم الطلب وإعادة الإرسال المحدودة وإعادة المحاولة قبل الاستجابة؛ وتبسيط CaptionPieceObj وLlmTranslationWatcher وCaptionTranslationPool إلى ثابت موحّد للإصدار والاكتمال مع جدولة سحب محدودة بالتزامن الفعلي — مما أزال وميض تنبيه 'Translation backlog evicted' وحلقات الإلغاء وإعادة الإرسال الناتجة عن بيانات اللغة الوصفية وتوقف صندوق الإرسال وعودة الجمل القديمة بين الجلسات",
+          "حزمة واجهة تفاعلية وتمرير سلس وحركات للنوافذ المنبثقة: تقديم ReactiveFrameController وWindowFrameDriver وSmoothScroller (تجانس تكيفي للوحة اللمس وعجلة الفأرة) والإلغاء المهيكل المعتمد على الأحداث، وعرض حقول التحرير في إعدادات Windows عبر Direct2D مع إنشاء عنصر الإدخال الأصلي عند التركيز فقط لمنع التقطيع والوميض أثناء التمرير، وحركات تلاشي ناعمة لبطاقات التمرير على Windows وmacOS، مع إصلاح حفظ موضع التمرير وتخطيط الالتفاف في إعدادات macOS",
+          "تمييز دقيق للكلمات متعددة الأسطر: إضافة محاذاة مربعات إحاطة OCR وتمييز الكلمات متعددة المقاطع عبر الأسطر لطبقة التقاط أنظف على النصوص الملتفة"
+        ],
+        "pt": [
+          "Estabilidade das Legendas ao vivo e resiliência a reinícios HTTP/2: corrigidos erros WinHTTP 12032 e reinícios de conexões em pool/GOAWAY com envio inline do corpo da requisição, reenvio limitado e nova tentativa antes da resposta; simplificados CaptionPieceObj, LlmTranslationWatcher e CaptionTranslationPool para um único invariante de revisão/conclusão com despacho sob demanda limitado à concorrência real — eliminando os avisos piscantes de 'Translation backlog evicted', tempestades de cancelamento/reenvio por metadados de idioma, travamentos da fila de saída e ressurreição de frases entre sessões",
+          "Kit de UI reativa, rolagem suave e animações de popup: adicionados ReactiveFrameController, WindowFrameDriver, SmoothScroller (suavização adaptativa para touchpad e roda do mouse), cancelamento estruturado orientado a eventos, renderização Direct2D sob foco nos campos das Configurações do Windows (eliminando dessincronização e cintilação na rolagem), animações suaves de fade-in/fade-out nos popups do Windows e macOS, e correções de preservação da rolagem e quebra de layout nas Configurações do macOS",
+          "Destaque preciso de palavras em múltiplas linhas: adicionados alinhamento de caixas delimitadoras OCR e destaque multissegmento entre linhas para sobreposições mais limpas em textos quebrados"
+        ],
+        "it": [
+          "Stabilità dei Sottotitoli live e resilienza ai reset HTTP/2: risolti gli errori WinHTTP 12032 e i reset delle connessioni in pool/GOAWAY tramite invio inline del corpo della richiesta, reinvio limitato e ripetizione prima della risposta; semplificati CaptionPieceObj, LlmTranslationWatcher e CaptionTranslationPool attorno a un unico invariante di revisione/completamento con invio pull limitato alla concorrenza effettiva — eliminando i lampeggi di 'Translation backlog evicted', le tempeste di annullamento/reinvio causate dai metadati di lingua, i blocchi della coda in uscita e la ricomparsa di frasi da sessioni precedenti",
+          "Kit UI reattivo, scorrimento fluido e animazioni dei popup: introdotti ReactiveFrameController, WindowFrameDriver, SmoothScroller (smorzamento adattivo per touchpad e rotella), cancellazione strutturata guidata da eventi, rendering Direct2D al focus dei campi nelle Impostazioni Windows (eliminando desincronizzazione e sfarfallio durante lo scorrimento), animazioni di dissolvenza in entrata/uscita per i popup su Windows e macOS e correzioni per posizione di scorrimento e layout a capo nelle Impostazioni macOS",
+          "Evidenziazione precisa su più righe: aggiunti allineamento dei riquadri OCR ed evidenziazione multi-segmento tra righe per overlay di selezione più puliti su testi mandati a capo"
+        ]
+      }
+    },
+    {
       "version": "1.8.1",
       "date": "2027-01-01",
       "highlights": {

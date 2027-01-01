@@ -3,6 +3,12 @@
 All notable changes to HoverDict are documented here.
 This file is automatically synchronized from `changelogs/releases.json` (which powers the in-app 13-language What's New view).
 
+## v1.8.2 (2027-01-01)
+
+- Live Caption stability and HTTP/2 connection-reset resilience: fixed WinHTTP 12032 resend errors and pooled keep-alive/GOAWAY resets via inline request bodies, bounded resend handling, and pre-response reset retries; simplified CaptionPieceObj, LlmTranslationWatcher, and CaptionTranslationPool to a single revision/settled invariant with pull-based concurrency-bounded dispatch — eliminating 'Translation backlog evicted' error flashes, metadata-induced cancel/resubmit storms, outbox stranding, and cross-session piece resurrections
+- Reactive UI kit, smooth scrolling, and popup animations: introduced OS-neutral ReactiveFrameController, WindowFrameDriver, SmoothScroller (adaptive touchpad/wheel smoothing), structured event-driven cancellation, on-focus Direct2D edit rendering in Windows Settings (eliminating scroll desync and flicker), smooth fade-in/out animations for Windows and macOS hover popups, and macOS Settings scroll-offset and wrapping-layout fixes
+- Precision multi-line word highlights: added OCR bounding-box alignment and cross-line multi-segment word highlighting for cleaner pickup overlays on wrapped text
+
 ## v1.8.1 (2027-01-01)
 
 - Reactive zero-heuristic Live Caption architecture and flicker-free 60+ FPS translation rendering: replaced procedural content-heuristic caption reconcilers with an observable CaptionCenter domain model (CaptionPieceObj, Myers/LCS CaptionAsrTurn range-partition projection, MergeCheckpoint rollback, structured ASR language-tag fast path, and reactive LlmTranslationWatcher with zero-HTTP PromoteToFinal); enforced multi-job SSE prefix monotonicity, clean null focus translation slots, split-child cluster conservation, and bilingual mid-stream holds so live translations stream and refine smoothly without flash-deletions, re-typing animations, or vertical focus jumps
