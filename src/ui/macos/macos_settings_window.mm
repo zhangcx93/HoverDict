@@ -7,6 +7,7 @@
 #include "audio/tts_voices.h"
 #include "caption/caption_client.h"
 #include "capture/macos/screen_capture_mac.h"
+#include "common/cancel_signal.h"
 #include "common/config.h"
 #include "common/fs_utils.h"
 #include "common/i18n.h"
@@ -464,11 +465,21 @@ struct MacSettingsWindow::Impl {
     std::vector<MarketSearchHit> hfHits;
     MarketRepoInspect hfInspect;
     uint64_t aiTestGen = 0;
+    std::shared_ptr<std::atomic<bool>> aiTestCancel;
     std::shared_ptr<std::atomic<bool>> aliveToken = std::make_shared<std::atomic<bool>>(true);
+
+    uint64_t cancelPendingAiTest() {
+        const uint64_t nextGen = ++aiTestGen;
+        if (aiTestCancel) {
+            signalCancel(*aiTestCancel);
+            aiTestCancel.reset();
+        }
+        return nextGen;
+    }
 
     ~Impl() {
         aliveToken->store(false, std::memory_order_release);
-        ++aiTestGen;
+        cancelPendingAiTest();
         if (dictDl && dictObsToken != 0) {
             dictDl->removeProgressObserver(dictObsToken);
             dictObsToken = 0;
@@ -4532,7 +4543,7 @@ struct MacSettingsWindow::Impl {
     if (!self.owner) return;
     if (notification.object == self.owner->window) {
         self.owner->open = false;
-        ++self.owner->aiTestGen;
+        self.owner->cancelPendingAiTest();
         [self.owner->window makeFirstResponder:nil];
         self.owner->captureCurrentTabInputs();
         self.owner->applyDraftIfChanged();
@@ -4589,7 +4600,7 @@ struct MacSettingsWindow::Impl {
     if (p == self.owner->draft.ai.effectiveProvider()) return;
     self.owner->closeVoicePopover();
     self.owner->stopVoicePreview();
-    ++self.owner->aiTestGen;
+    self.owner->cancelPendingAiTest();
     self.owner->captureCurrentTabInputs();
     self.owner->draft.ai.provider = hoverdict::aiProviderToString(p);
     self.owner->draft.ai.enabled = (p != hoverdict::AiProvider::Off);
@@ -4685,35 +4696,42 @@ struct MacSettingsWindow::Impl {
         hoverdict::MacSettingsWindow::Impl::AiTestState::Testing,
         hoverdict::trUtf8(lang, isExtProv ? hoverdict::StrId::SetStatusTestingExt : hoverdict::StrId::SetStatusTestingCloud));
 
-    const uint64_t reqGen = ++self.owner->aiTestGen;
+    const uint64_t reqGen = self.owner->cancelPendingAiTest();
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    self.owner->aiTestCancel = cancelFlag;
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        const auto stillActive = [&]() {
+            return token->load(std::memory_order_acquire) &&
+                   !cancelFlag->load(std::memory_order_acquire);
+        };
         std::string msg;
-        bool ok = hoverdict::AiClient::testConnection(ep, md, key, msg);
-        if (ok && testExtSplit && token->load(std::memory_order_acquire)) {
+        bool ok = hoverdict::AiClient::testConnection(ep, md, key, msg, cancelFlag.get());
+        if (ok && testExtSplit && stillActive()) {
             std::string trMsg;
             if (!hoverdict::AiClient::testConnection(cfg.ai.effectiveTranslateEndpoint(),
                                                      cfg.ai.effectiveTranslateModel(),
-                                                     cfg.ai.effectiveTranslateApiKey(), trMsg)) {
+                                                     cfg.ai.effectiveTranslateApiKey(), trMsg,
+                                                     cancelFlag.get())) {
                 ok = false;
                 msg = "Primary OK, split translator " + trMsg;
             } else {
                 msg += " (split OK)";
             }
         }
-        if (ok && testExtAsr && token->load(std::memory_order_acquire)) {
+        if (ok && testExtAsr && stillActive()) {
             std::string asrErr;
-            if (!hoverdict::testExternalAsrConnection(cfg, asrErr)) {
+            if (!hoverdict::testExternalAsrConnection(cfg, asrErr, cancelFlag.get())) {
                 ok = false;
                 msg = "Primary OK, ASR failed (" + asrErr + ")";
             } else {
                 msg += " · ASR OK";
             }
         }
-        if (ok && testExtTts && token->load(std::memory_order_acquire)) {
+        if (ok && testExtTts && stillActive()) {
             hoverdict::TtsStreamResult ttsRes = hoverdict::synthesizeCloudTtsStream(
-                hoverdict::TtsCloudConfig::fromAppConfig(cfg), "Hi", nullptr, nullptr, "-");
+                hoverdict::TtsCloudConfig::fromAppConfig(cfg), "Hi", nullptr, cancelFlag.get(), "-");
             if (!ttsRes.ok) {
                 ok = false;
                 msg = "Primary OK, TTS failed (" + ttsRes.error + ")";
@@ -4721,9 +4739,9 @@ struct MacSettingsWindow::Impl {
                 msg += " · TTS OK";
             }
         }
-        if (ok && !cloudTrMd.empty() && cloudTrMd != md && token->load(std::memory_order_acquire)) {
+        if (ok && !cloudTrMd.empty() && cloudTrMd != md && stillActive()) {
             std::string trMsg;
-            if (!hoverdict::AiClient::testConnection(ep, cloudTrMd, key, trMsg)) {
+            if (!hoverdict::AiClient::testConnection(ep, cloudTrMd, key, trMsg, cancelFlag.get())) {
                 ok = false;
                 msg = "Primary OK, translator " + trMsg;
             } else {
@@ -4734,9 +4752,9 @@ struct MacSettingsWindow::Impl {
             (hoverdict::isGeminiDecisionsTarget(ep, cloudDecMd) ||
              hoverdict::isBailianDecisionsTarget(ep, cloudDecMd) ||
              (cloudDecMd != md && cloudDecMd != cloudTrMd));
-        if (ok && distinctDec && token->load(std::memory_order_acquire)) {
+        if (ok && distinctDec && stillActive()) {
             std::string decMsg;
-            if (!hoverdict::testDecisionConnection(ep, cloudDecMd, key, decMsg)) {
+            if (!hoverdict::testDecisionConnection(ep, cloudDecMd, key, decMsg, cancelFlag.get())) {
                 ok = false;
                 msg = "Primary OK, decision " + decMsg;
             } else {
@@ -4760,7 +4778,7 @@ struct MacSettingsWindow::Impl {
     self.owner->setAiTestStatus(
         hoverdict::MacSettingsWindow::Impl::AiTestState::Testing,
         hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusScanningExt));
-    const uint64_t reqGen = ++self.owner->aiTestGen;
+    const uint64_t reqGen = self.owner->cancelPendingAiTest();
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -4798,7 +4816,7 @@ struct MacSettingsWindow::Impl {
     size_t idx = static_cast<size_t>([(NSButton*)sender tag]);
     const auto& pre = hoverdict::settings_ui::externalPresets();
     if (idx < pre.size()) {
-        ++self.owner->aiTestGen;
+        self.owner->cancelPendingAiTest();
         self.owner->captureCurrentTabInputs();
         hoverdict::settings_ui::applyExternalPreset(self.owner->draft.ai, pre[idx]);
         self.owner->applyDraftIfChanged();
@@ -4810,7 +4828,7 @@ struct MacSettingsWindow::Impl {
     if (!self.owner || ![sender isKindOfClass:[NSSegmentedControl class]]) return;
     NSInteger seg = [(NSSegmentedControl*)sender selectedSegment];
     if (seg < 0 || seg > 1) return;
-    ++self.owner->aiTestGen;
+    self.owner->cancelPendingAiTest();
     self.owner->captureCurrentTabInputs();
     self.owner->draft.ai.externalAsrMode = (seg == 1) ? "external" : "builtin";
     self.owner->applyDraftIfChanged();
@@ -4823,7 +4841,7 @@ struct MacSettingsWindow::Impl {
     if (seg < 0 || seg > 2) return;
     self.owner->closeVoicePopover();
     self.owner->stopVoicePreview();
-    ++self.owner->aiTestGen;
+    self.owner->cancelPendingAiTest();
     self.owner->captureCurrentTabInputs();
     self.owner->draft.ai.externalTtsMode = (seg == 2) ? "external" : (seg == 1 ? "builtin" : "system");
     self.owner->tabDirty[1] = true;
@@ -4840,7 +4858,7 @@ struct MacSettingsWindow::Impl {
     if (nextMode == prevMode && !self.owner->draft.ai.cloudApiMode.empty()) return;
     self.owner->closeVoicePopover();
     self.owner->stopVoicePreview();
-    ++self.owner->aiTestGen;
+    self.owner->cancelPendingAiTest();
     self.owner->captureCurrentTabInputs();
     hoverdict::switchCloudProfile(self.owner->draft, prevMode, nextMode);
     self.owner->tabDirty[1] = true;
@@ -4852,7 +4870,7 @@ struct MacSettingsWindow::Impl {
     if (!self.owner || ![sender isKindOfClass:[NSPopUpButton class]]) return;
     NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
     if (idx < 0) return;
-    ++self.owner->aiTestGen;
+    self.owner->cancelPendingAiTest();
     self.owner->captureCurrentTabInputs();
     const hoverdict::CloudApiMode cm = hoverdict::inferCloudApiMode(self.owner->draft.ai);
     hoverdict::applyOfficialCloudTranslateOption(self.owner->draft, cm, static_cast<int>(idx));
@@ -4866,7 +4884,7 @@ struct MacSettingsWindow::Impl {
     size_t idx = static_cast<size_t>([(NSButton*)sender tag]);
     const auto& pre = hoverdict::settings_ui::cloudPresets();
     if (idx < pre.size()) {
-        ++self.owner->aiTestGen;
+        self.owner->cancelPendingAiTest();
         self.owner->captureCurrentTabInputs();
         hoverdict::settings_ui::applyCloudPreset(self.owner->draft.ai, pre[idx]);
         hoverdict::stashCloudProfile(self.owner->draft, hoverdict::CloudApiMode::Custom);
@@ -5825,6 +5843,7 @@ void MacSettingsWindow::close() {
     @autoreleasepool {
         if (impl_) {
             impl_->open = false;
+            impl_->cancelPendingAiTest();
             impl_->closeVoicePopover();
             impl_->stopVoicePreview();
             if (impl_->aboutProgressBar) [impl_->aboutProgressBar stopAnimation:nil];

@@ -1,4 +1,5 @@
 #include "caption/realtime_caption_session.h"
+#include "common/cancel_signal.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
@@ -123,7 +124,7 @@ void RealtimeCaptionSession::runLoop() {
         connectCancel_.store(false, std::memory_order_release);
         if (stopRequested_.load(std::memory_order_acquire)) break;
         if (paused_.load(std::memory_order_acquire)) {
-            connectCancel_.store(true, std::memory_order_release);
+            signalCancel(connectCancel_);
             useManualActivity = false;
             continue;
         }

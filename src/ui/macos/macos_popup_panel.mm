@@ -54,6 +54,7 @@ struct TextBoxLayout {
     std::string utf8Text;
     CGSize size = CGSizeZero;
     CGFloat fontSize = 13.2;
+    CGFloat builtMaxWidth = 0.0;
 
     void clear() {
         storage = nil;
@@ -63,9 +64,14 @@ struct TextBoxLayout {
         currentColor = nil;
         utf8Text.clear();
         size = CGSizeZero;
+        builtMaxWidth = 0.0;
     }
 
     bool valid() const { return storage != nil && layoutManager != nil && container != nil && nsText.length > 0; }
+
+    bool matches(const std::string& utf8, CGFloat maxWidth) const {
+        return valid() && utf8Text == utf8 && std::fabs(builtMaxWidth - maxWidth) < 0.5;
+    }
 
     void build(const std::string& utf8, NSFont* font, NSColor* color, CGFloat maxWidth,
                CGFloat lineSpacing = 2.8, bool singleLineTruncate = false) {
@@ -75,6 +81,7 @@ struct TextBoxLayout {
         nsText = macui::nsFromUtf8(utf8);
         if (nsText.length == 0) return;
         fontSize = font.pointSize;
+        builtMaxWidth = maxWidth;
 
         NSMutableParagraphStyle* ps = [[NSMutableParagraphStyle alloc] init];
         ps.lineSpacing = lineSpacing;
@@ -278,6 +285,14 @@ static std::vector<NSRange> subtractNsRanges(const std::vector<NSRange>& base,
     return cur;
 }
 
+static bool textSpansEqual(const std::vector<TextSpan>& a, const std::vector<TextSpan>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].start != b[i].start || a[i].length != b[i].length) return false;
+    }
+    return true;
+}
+
 static NSImage* popupContinuousMaskImage(CGFloat radius) {
     static NSImage* sMask = nil;
     static CGFloat sRadius = 0.0;
@@ -335,7 +350,19 @@ static NSImage* popupContinuousMaskImage(CGFloat radius) {
 @property (nonatomic, assign) void* ownerImpl;
 - (void)updateGradientWithAccent:(const hoverdict::ui::RgbaColor&)accent
                             glow:(const hoverdict::ui::RgbaColor&)glow;
-- (void)updatePhase:(float)phase;
+- (void)setAnimating:(BOOL)animating;
+@end
+
+// Pure GPU CoreAnimation overlay view for pulsing aiPending dot & streaming paragraph caret
+// (zero drawRect: calls and zero CADisplayLink CPU wakeups while waiting for LLM TTFB).
+@interface HoverDictPopupPendingOverlayView : NSView
+- (void)updateDotVisible:(BOOL)dotVis
+                dotFrame:(CGRect)dotFrame
+               dotRadius:(CGFloat)dotRadius
+           dotMinOpacity:(float)dotMinOpacity
+            caretVisible:(BOOL)caretVis
+              caretFrame:(CGRect)caretFrame
+             accentColor:(NSColor*)accentColor;
 @end
 
 @interface HoverDictPopupScrollObserver : NSObject
@@ -354,6 +381,7 @@ struct MacPopupPresenter::Impl {
     HoverDictPopupHeaderView* headerView = nil;
     NSScrollView* bodyScroll = nil;
     HoverDictPopupBodyView* bodyView = nil;
+    HoverDictPopupPendingOverlayView* pendingOverlayView = nil;
     HoverDictPopupShimmerView* shimmerView = nil;
     HoverDictPopupScrollObserver* scrollObserver = nil;
     macui::MacDisplayFramePacer animPacer;
@@ -418,10 +446,13 @@ struct MacPopupPresenter::Impl {
     bool streamingHeightLerp = false;
     float aiRevealProgress = 1.0f;
     CFTimeInterval aiRevealStartSec = 0.0;
-    float shimmerPhase = 0.0f;
     float speakPulse = 0.0f;
     float lastHeaderScrollHairlineAlpha = 0.0f;
     CFTimeInterval lastTickSec = 0.0;
+    bool lastSenseMatchHadAi = false;
+    std::string lastSenseMatchCtxMeaning;
+    std::vector<TextSpan> cachedSrcHlSpans;
+    std::vector<TextSpan> cachedTrHlSpans;
 
     // Sticky header + native scrollable body metrics
     CGFloat stickyHeaderH = 56.0;
@@ -569,7 +600,11 @@ struct MacPopupPresenter::Impl {
         layParaStatus.clear();
         srcHlRanges.clear();
         trHlRanges.clear();
+        cachedSrcHlSpans.clear();
+        cachedTrHlSpans.clear();
         alignRanges.clear();
+        lastSenseMatchHadAi = false;
+        lastSenseMatchCtxMeaning.clear();
     }
 
     ui::ThemePalette popupPalette() const {
@@ -606,13 +641,64 @@ struct MacPopupPresenter::Impl {
         return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceTransparency] ? true : false;
     }
 
+    void syncPendingIndicators() {
+        const bool pendingNow = visible && aiPending;
+        if (shimmerView) {
+            shimmerView.hidden = !pendingNow;
+            [shimmerView setAnimating:pendingNow];
+        }
+        if (!pendingOverlayView) return;
+
+        bool showDot = false;
+        CGRect dotFrame = CGRectZero;
+        CGFloat dotRadius = 3.2;
+        float dotMinOpacity = 0.40f;
+        bool showCaret = false;
+        CGRect caretFrame = CGRectZero;
+
+        if (pendingNow) {
+            if (paragraphMode) {
+                const CGFloat tx = kPadX + 12.0;
+                if (layParaBody.valid()) {
+                    const NSPoint caret = layParaBody.endCaretPosition(NSMakePoint(tx, paraBodyY));
+                    showCaret = true;
+                    caretFrame = CGRectMake(caret.x, caret.y, 2.2, 14.5);
+                }
+                if (layParaStatus.valid()) {
+                    showDot = true;
+                    dotRadius = 3.4;
+                    dotMinOpacity = 0.45f;
+                    dotFrame = CGRectMake(tx, paraStatusY + 8.5 - dotRadius, dotRadius * 2.0, dotRadius * 2.0);
+                }
+            } else if (!hasAi || !ai.ok) {
+                if (!hasOfflineContent && layEmptyHint.valid()) {
+                    showDot = true;
+                    dotRadius = 3.6;
+                    dotMinOpacity = 0.45f;
+                    dotFrame = CGRectMake(kPadX, emptyHintBodyY + 9.0 - dotRadius, dotRadius * 2.0, dotRadius * 2.0);
+                } else if (hasOfflineContent && layAiLoading.valid()) {
+                    showDot = true;
+                    dotRadius = 3.2;
+                    dotMinOpacity = 0.40f;
+                    dotFrame = CGRectMake(kPadX, aiLoadingBodyY + 7.5 - dotRadius, dotRadius * 2.0, dotRadius * 2.0);
+                }
+            }
+        }
+
+        const ui::ThemePalette pal = popupPalette();
+        [pendingOverlayView updateDotVisible:showDot
+                                    dotFrame:dotFrame
+                                   dotRadius:dotRadius
+                               dotMinOpacity:dotMinOpacity
+                                caretVisible:showCaret
+                                  caretFrame:caretFrame
+                                 accentColor:macui::toNsColor(pal.accent)];
+    }
+
     void redrawAll() {
         if (headerView) [headerView setNeedsDisplay:YES];
         if (bodyView) [bodyView setNeedsDisplay:YES];
-        if (shimmerView) {
-            shimmerView.hidden = !aiPending;
-            if (aiPending) [shimmerView updatePhase:shimmerPhase];
-        }
+        syncPendingIndicators();
     }
 
     void ensurePanel() {
@@ -652,19 +738,29 @@ struct MacPopupPresenter::Impl {
         backdropView.state = NSVisualEffectStateActive;
         backdropView.maskImage = popupContinuousMaskImage(kCardRadius);
         backdropView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        // Subviews are positioned explicitly by applyPanelFrame/syncSubviewFrames; disabling AppKit
+        // autoresizing prevents spurious headerView invalidations during streaming height lerps.
+        backdropView.autoresizesSubviews = NO;
 
         rootView = [[HoverDictPopupRootView alloc] initWithFrame:bounds];
         rootView.ownerImpl = this;
-        rootView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        rootView.autoresizingMask = NSViewNotSizable;
+        rootView.autoresizesSubviews = NO;
+        rootView.clipsToBounds = YES;
         rootView.wantsLayer = YES;
+        rootView.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         rootView.layer.cornerRadius = kCardRadius;
         rootView.layer.cornerCurve = kCACornerCurveContinuous;
         rootView.layer.masksToBounds = YES;
 
         headerView = [[HoverDictPopupHeaderView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, 56)];
         headerView.ownerImpl = this;
+        // On macOS 14+, NSView.clipsToBounds defaults to NO, which expands headerView's backing layer
+        // to the full window and triggers drawRect: on every streaming height setFrame: step.
+        headerView.clipsToBounds = YES;
         headerView.wantsLayer = YES;
         headerView.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        headerView.layerContentsPlacement = NSViewLayerContentsPlacementTopLeft;
         [rootView addSubview:headerView];
 
         // Genuine native macOS NSScrollView -> authentic continuous trackpad scroll,
@@ -685,8 +781,14 @@ struct MacPopupPresenter::Impl {
 
         bodyView = [[HoverDictPopupBodyView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height - 56)];
         bodyView.ownerImpl = this;
+        bodyView.clipsToBounds = YES;
         bodyView.wantsLayer = YES;
         bodyView.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+        bodyView.layerContentsPlacement = NSViewLayerContentsPlacementTopLeft;
+        bodyView.autoresizesSubviews = NO;
+        pendingOverlayView = [[HoverDictPopupPendingOverlayView alloc] initWithFrame:bodyView.bounds];
+        pendingOverlayView.clipsToBounds = YES;
+        [bodyView addSubview:pendingOverlayView];
         bodyScroll.documentView = bodyView;
         bodyScroll.contentView.postsBoundsChangedNotifications = YES;
 
@@ -704,10 +806,12 @@ struct MacPopupPresenter::Impl {
         [rootView addSubview:bodyScroll];
         shimmerView = [[HoverDictPopupShimmerView alloc] initWithFrame:NSMakeRect(0, frame.size.height - 2.5, frame.size.width, 2.5)];
         shimmerView.ownerImpl = this;
+        shimmerView.clipsToBounds = YES;
         shimmerView.hidden = YES;
         [rootView addSubview:shimmerView];
 
         rimView = [[HoverDictPopupRimView alloc] initWithFrame:bounds];
+        rimView.clipsToBounds = YES;
         rimView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
         [backdropView addSubview:rootView];
@@ -774,6 +878,7 @@ struct MacPopupPresenter::Impl {
         if (shimmerView) {
             [shimmerView updateGradientWithAccent:pal.accent glow:pal.accentGlow];
         }
+        syncPendingIndicators();
     }
 
     void syncGlassAppearance() {
@@ -821,33 +926,43 @@ struct MacPopupPresenter::Impl {
         const CGFloat prevDocH = bodyView ? bodyView.frame.size.height : 0.0;
         const CGFloat prevDocW = bodyView ? bodyView.frame.size.width : 0.0;
 
-        if (rootView) rootView.frame = NSMakeRect(0, 0, cardW, cardH);
-        if (rimView) rimView.frame = NSMakeRect(0, 0, cardW, cardH);
-        if (headerView) {
-            headerView.frame = NSMakeRect(0, 0, cardW, hdrH);
+        const NSRect rootRect = NSMakeRect(0, 0, cardW, cardH);
+        const NSRect hdrRect = NSMakeRect(0, 0, cardW, hdrH);
+        const NSRect scrollRect = NSMakeRect(0, hdrH, cardW, viewportH);
+        const NSRect docRect = NSMakeRect(0, 0, cardW, docH);
+        const NSRect shimmerRect = NSMakeRect(0, std::max<CGFloat>(0.0, cardH - 2.5), cardW, 2.5);
+
+        if (rootView && !NSEqualRects(rootView.frame, rootRect)) rootView.frame = rootRect;
+        if (rimView && !NSEqualRects(rimView.frame, rootRect)) rimView.frame = rootRect;
+        if (headerView && !NSEqualRects(headerView.frame, hdrRect)) {
+            headerView.frame = hdrRect;
             if (std::fabs(prevHdrW - cardW) > 0.01 || std::fabs(prevHdrH - hdrH) > 0.01) {
                 [headerView setNeedsDisplay:YES];
             }
         }
-        if (bodyScroll) bodyScroll.frame = NSMakeRect(0, hdrH, cardW, viewportH);
-        if (bodyView) {
-            bodyView.frame = NSMakeRect(0, 0, cardW, docH);
+        if (bodyScroll && !NSEqualRects(bodyScroll.frame, scrollRect)) bodyScroll.frame = scrollRect;
+        if (bodyView && !NSEqualRects(bodyView.frame, docRect)) {
+            bodyView.frame = docRect;
             if (std::fabs(prevDocW - cardW) > 0.01) {
                 [bodyView setNeedsDisplay:YES];
             } else if (docH > prevDocH + 0.5 && prevDocH > 0.0) {
                 [bodyView setNeedsDisplayInRect:NSMakeRect(0.0, prevDocH - 1.0, cardW, (docH - prevDocH) + 2.0)];
             }
         }
-        if (shimmerView) {
-            shimmerView.frame = NSMakeRect(0, std::max<CGFloat>(0.0, cardH - 2.5), cardW, 2.5);
-            shimmerView.hidden = !aiPending;
-            if (aiPending) [shimmerView updatePhase:shimmerPhase];
+        if (pendingOverlayView && !NSEqualRects(pendingOverlayView.frame, docRect)) {
+            pendingOverlayView.frame = docRect;
         }
+        if (shimmerView && !NSEqualRects(shimmerView.frame, shimmerRect)) {
+            shimmerView.frame = shimmerRect;
+        }
+        syncPendingIndicators();
         if (bodyScroll) {
             CGFloat maxY = std::max<CGFloat>(0.0, docH - viewportH);
             CGFloat clampedY = std::clamp<CGFloat>(prevScroll, 0.0, maxY);
-            [bodyScroll.contentView scrollToPoint:NSMakePoint(0.0, clampedY)];
-            [bodyScroll reflectScrolledClipView:bodyScroll.contentView];
+            if (std::fabs(clampedY - currentScrollY()) > 0.01) {
+                [bodyScroll.contentView scrollToPoint:NSMakePoint(0.0, clampedY)];
+                [bodyScroll reflectScrolledClipView:bodyScroll.contentView];
+            }
         }
     }
 
@@ -932,19 +1047,29 @@ struct MacPopupPresenter::Impl {
         }
     }
 
-    void syncOfflineSenseMatches(bool snapImmediate = false) {
-        if (!hasOfflineContent || dictBlockLayouts.empty()) return;
+    bool syncOfflineSenseMatches(bool snapImmediate = false, bool force = true) {
+        if (!hasOfflineContent || dictBlockLayouts.empty()) return false;
+        const bool curHasAi = (hasAi && ai.ok);
+        const std::string& curCtx = curHasAi ? ai.contextMeaning : std::string{};
+        if (!force && curHasAi == lastSenseMatchHadAi && curCtx == lastSenseMatchCtxMeaning) {
+            return false;
+        }
+        lastSenseMatchHadAi = curHasAi;
+        lastSenseMatchCtxMeaning = curCtx;
         ui::DictCardModel model = ui::buildDictCardModel(
             dict, targetLang, uiLang, expandedBlocks, ui::DictCollapsePolicy::CompactPopup);
-        if (hasAi && ai.ok) {
+        if (curHasAi) {
             ui::applyAiSenseMatchesToCardModel(model, dict, ai, targetLang);
         }
         applySenseMatchesToBlockLayouts(model, snapImmediate);
+        return true;
     }
 
     void ensureAnimTimer() {
+        // aiPending shimmer, loading dot, and streaming caret run on GPU CABasicAnimation layers
+        // (zero CADisplayLink CPU wakeups while waiting for LLM TTFB).
         const bool needTimer = visible && (heightAnimating || streamingHeightLerp || paraLayoutDirty ||
-                                           aiPending || aiRevealProgress < 0.999f || isAnyReelAnimating() ||
+                                           aiRevealProgress < 0.999f || isAnyReelAnimating() ||
                                            speaker.speaking || copiedToastActive);
         if (needTimer) {
             if (!animPacer.isRunning()) {
@@ -986,16 +1111,11 @@ struct MacPopupPresenter::Impl {
 
         bool headerChanged = false;
         bool bodyChanged = false;
-        bool shimmerChanged = false;
         bool pulseWordSpeakerOnly = false;
         bool pulseSentenceSpeakerOnly = false;
 
         flushPendingParagraphLayout(bodyChanged);
 
-        if (aiPending) {
-            shimmerPhase = std::fmod(shimmerPhase + dt * 1.15f, 1.0f);
-            shimmerChanged = true;
-        }
         if (speaker.speaking) {
             speakPulse = std::fmod(speakPulse + dt * 1.45f, 1.0f);
             if (speaker.isWordPulsing()) pulseWordSpeakerOnly = true;
@@ -1045,35 +1165,9 @@ struct MacPopupPresenter::Impl {
         if (bodyView) {
             if (bodyChanged) {
                 [bodyView setNeedsDisplay:YES];
-            } else {
-                // Only invalidate the tiny pulsing status dot / streaming caret / speaker icon rect
-                // rather than rasterizing all dictionary NSLayoutManager blocks at 60-120Hz.
-                if (aiPending) {
-                    if (paragraphMode) {
-                        const CGFloat tx = kPadX + 12.0;
-                        if (layParaBody.valid()) {
-                            const NSPoint caret = layParaBody.endCaretPosition(NSMakePoint(tx, paraBodyY));
-                            [bodyView setNeedsDisplayInRect:NSMakeRect(caret.x - 3.0, caret.y - 3.0, 9.0, 21.0)];
-                        }
-                        if (layParaStatus.valid()) {
-                            [bodyView setNeedsDisplayInRect:NSMakeRect(tx - 2.0, paraStatusY + 8.5 - 5.4, 10.8, 10.8)];
-                        }
-                    } else if (!hasAi || !ai.ok) {
-                        if (!hasOfflineContent && layEmptyHint.valid()) {
-                            [bodyView setNeedsDisplayInRect:NSMakeRect(kPadX - 2.0, emptyHintBodyY + 9.0 - 5.6, 11.2, 11.2)];
-                        } else if (hasOfflineContent && layAiLoading.valid()) {
-                            [bodyView setNeedsDisplayInRect:NSMakeRect(kPadX - 2.0, aiLoadingBodyY + 7.5 - 5.2, 10.4, 10.4)];
-                        }
-                    }
-                }
-                if (pulseSentenceSpeakerOnly && !paragraphMode && !CGRectIsEmpty(sentenceSpeakerRect)) {
-                    [bodyView setNeedsDisplayInRect:NSInsetRect(NSRectFromCGRect(sentenceSpeakerRect), -3.0, -3.0)];
-                }
+            } else if (pulseSentenceSpeakerOnly && !paragraphMode && !CGRectIsEmpty(sentenceSpeakerRect)) {
+                [bodyView setNeedsDisplayInRect:NSInsetRect(NSRectFromCGRect(sentenceSpeakerRect), -3.0, -3.0)];
             }
-        }
-        if (shimmerView) {
-            shimmerView.hidden = !aiPending;
-            if (shimmerChanged && aiPending) [shimmerView updatePhase:shimmerPhase];
         }
         ensureAnimTimer();
     }
@@ -1547,11 +1641,15 @@ struct MacPopupPresenter::Impl {
         }
 
         if (!dictBlockLayouts.empty()) {
+            lastSenseMatchHadAi = (hasAi && ai.ok);
+            lastSenseMatchCtxMeaning = lastSenseMatchHadAi ? ai.contextMeaning : std::string{};
             applySenseMatchesToBlockLayouts(model, /*snapImmediate=*/true);
             hasOfflineContent = true;
             offlineBodyH = by + kPadBottom;
             onlineStartBodyY = by + 10.0;
         } else {
+            lastSenseMatchHadAi = false;
+            lastSenseMatchCtxMeaning.clear();
             hasOfflineContent = false;
             emptyHintBodyY = 4.0;
             std::string msg;
@@ -1568,25 +1666,27 @@ struct MacPopupPresenter::Impl {
         totalContentH = stickyHeaderH + bodyContentH;
     }
 
-    void buildOnlineLayouts() {
+    void buildOnlineLayouts(bool reuseUnchanged = false) {
         const ui::ThemePalette pal = popupPalette();
-        layAiHeader.clear();
-        layAiProvider.clear();
-        layContextMeaning.clear();
-        laySentSrc.clear();
-        laySentTr.clear();
-        layAiLoading.clear();
-        layAiError.clear();
-        srcHlRanges.clear();
-        trHlRanges.clear();
-        alignRanges.clear();
-        sentenceBoxRect = sentenceSpeakerRect = CGRectZero;
-        hoveredAlignIdx = -1;
-
         const CGFloat cardW = placement.cardWidthDip;
         const CGFloat contentW = std::max<CGFloat>(160.0, cardW - kPadX * 2.0);
 
         if (!hasAi || !ai.ok) {
+            layAiHeader.clear();
+            layAiProvider.clear();
+            layContextMeaning.clear();
+            laySentSrc.clear();
+            laySentTr.clear();
+            layAiLoading.clear();
+            layAiError.clear();
+            srcHlRanges.clear();
+            trHlRanges.clear();
+            cachedSrcHlSpans.clear();
+            cachedTrHlSpans.clear();
+            alignRanges.clear();
+            sentenceBoxRect = sentenceSpeakerRect = CGRectZero;
+            hoveredAlignIdx = -1;
+
             if (hasOfflineContent && aiPending) {
                 aiLoadingBodyY = onlineStartBodyY + 8.0;
                 std::string msg = trUtf8(uiLang, StrId::PopupAiLoading);
@@ -1606,32 +1706,54 @@ struct MacPopupPresenter::Impl {
             return;
         }
 
+        if (layAiLoading.valid()) layAiLoading.clear();
+        if (layAiError.valid()) layAiError.clear();
+
         CGFloat y = onlineStartBodyY + 10.0;
         const bool hasSentenceBlock = !ai.sentence.text.empty() || !ai.translation.text.empty();
         const bool hasTranslation = !ai.translation.text.empty() || (ai.isPartial && !ai.sentence.text.empty());
 
         aiHeaderBodyY = y;
         std::string hdr = trUtf8(uiLang, hasTranslation ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
-        layAiHeader.build(hdr, macui::uiFont(kFontSection, NSFontWeightSemibold),
-                          macui::toNsColor(pal.accentText), 210.0, 0.0, true);
+        if (!reuseUnchanged || !layAiHeader.matches(hdr, 210.0)) {
+            layAiHeader.build(hdr, macui::uiFont(kFontSection, NSFontWeightSemibold),
+                              macui::toNsColor(pal.accentText), 210.0, 0.0, true);
+        }
         aiHeaderMidBodyY = aiHeaderBodyY + layAiHeader.size.height * 0.5;
 
         if (!ai.providerLabel.empty()) {
-            layAiProvider.build(ai.providerLabel, macui::uiFont(kFontMeta, NSFontWeightRegular),
-                                macui::toNsColor(pal.textMuted), 180.0, 0.0, true);
+            if (!reuseUnchanged || !layAiProvider.matches(ai.providerLabel, 180.0)) {
+                layAiProvider.build(ai.providerLabel, macui::uiFont(kFontMeta, NSFontWeightRegular),
+                                    macui::toNsColor(pal.textMuted), 180.0, 0.0, true);
+            }
+        } else if (layAiProvider.valid()) {
+            layAiProvider.clear();
         }
         y += std::max<CGFloat>(17.0, layAiHeader.size.height) + 7.0;
 
         CGFloat ctxBottomY = y;
         if (!ai.contextMeaning.empty()) {
             contextMeaningBodyY = y;
-            layContextMeaning.build(ai.contextMeaning, macui::uiFont(kFontDef, NSFontWeightRegular),
-                                    macui::toNsColor(pal.textPrimary), contentW, 3.0, false);
+            if (!reuseUnchanged || !layContextMeaning.matches(ai.contextMeaning, contentW)) {
+                layContextMeaning.build(ai.contextMeaning, macui::uiFont(kFontDef, NSFontWeightRegular),
+                                        macui::toNsColor(pal.textPrimary), contentW, 3.0, false);
+            }
             ctxBottomY = y + std::max<CGFloat>(20.0, layContextMeaning.size.height);
             y = ctxBottomY + (hasSentenceBlock ? 10.0 : 0.0);
+        } else if (layContextMeaning.valid()) {
+            layContextMeaning.clear();
         }
 
         if (!hasSentenceBlock) {
+            if (laySentSrc.valid()) laySentSrc.clear();
+            if (laySentTr.valid()) laySentTr.clear();
+            srcHlRanges.clear();
+            trHlRanges.clear();
+            cachedSrcHlSpans.clear();
+            cachedTrHlSpans.clear();
+            alignRanges.clear();
+            sentenceBoxRect = sentenceSpeakerRect = CGRectZero;
+            hoveredAlignIdx = -1;
             bodyContentH = ctxBottomY + kPadBottom;
             totalContentH = stickyHeaderH + bodyContentH;
             return;
@@ -1645,26 +1767,49 @@ struct MacPopupPresenter::Impl {
 
         if (!ai.sentence.text.empty()) {
             sentSrcBodyY = innerY;
-            laySentSrc.build(ai.sentence.text, macui::uiFont(kFontSent, NSFontWeightRegular),
-                             macui::toNsColor(pal.textPrimary),
-                             std::max<CGFloat>(100.0, contentW - kBoxPadX * 2.0 - spkReserve), 3.4, false);
-            srcHlRanges = laySentSrc.rangesFromUtf8Spans(ai.sentence.highlights);
+            const CGFloat srcW = std::max<CGFloat>(100.0, contentW - kBoxPadX * 2.0 - spkReserve);
+            const bool srcRebuilt = !reuseUnchanged || !laySentSrc.matches(ai.sentence.text, srcW);
+            if (srcRebuilt) {
+                laySentSrc.build(ai.sentence.text, macui::uiFont(kFontSent, NSFontWeightRegular),
+                                 macui::toNsColor(pal.textPrimary), srcW, 3.4, false);
+            }
+            if (srcRebuilt || !textSpansEqual(cachedSrcHlSpans, ai.sentence.highlights)) {
+                srcHlRanges = laySentSrc.rangesFromUtf8Spans(ai.sentence.highlights);
+                cachedSrcHlSpans = ai.sentence.highlights;
+            }
             sentenceSpeakerRect = CGRectMake(kPadX + contentW - kBoxPadX - 22.0,
                                              innerY - 1.0, 22.0, 22.0);
             innerY += std::max<CGFloat>(20.0, laySentSrc.size.height);
+        } else {
+            if (laySentSrc.valid()) laySentSrc.clear();
+            srcHlRanges.clear();
+            cachedSrcHlSpans.clear();
+            sentenceSpeakerRect = CGRectZero;
         }
 
         if (!ai.translation.text.empty()) {
             if (!ai.sentence.text.empty()) innerY += 6.0;
             sentTrBodyY = innerY;
-            laySentTr.build(ai.translation.text, macui::uiFont(kFontSent, NSFontWeightRegular),
-                            macui::toNsColor(pal.textSecondary),
-                            std::max<CGFloat>(100.0, contentW - kBoxPadX * 2.0), 3.8, false);
-            trHlRanges = laySentTr.rangesFromUtf8Spans(ai.translation.highlights);
+            const CGFloat trW = std::max<CGFloat>(100.0, contentW - kBoxPadX * 2.0);
+            const bool trRebuilt = !reuseUnchanged || !laySentTr.matches(ai.translation.text, trW);
+            if (trRebuilt) {
+                laySentTr.build(ai.translation.text, macui::uiFont(kFontSent, NSFontWeightRegular),
+                                macui::toNsColor(pal.textSecondary), trW, 3.8, false);
+            }
+            if (trRebuilt || !textSpansEqual(cachedTrHlSpans, ai.translation.highlights)) {
+                trHlRanges = laySentTr.rangesFromUtf8Spans(ai.translation.highlights);
+                cachedTrHlSpans = ai.translation.highlights;
+            }
             innerY += std::max<CGFloat>(20.0, laySentTr.size.height);
+        } else {
+            if (laySentTr.valid()) laySentTr.clear();
+            trHlRanges.clear();
+            cachedTrHlSpans.clear();
         }
 
-        rebuildAlignmentRanges();
+        if (!ai.alignments.empty() || !alignRanges.empty()) {
+            rebuildAlignmentRanges();
+        }
 
         CGFloat boxH = (innerY - boxTop) + kBoxPadY;
         sentenceBoxRect = CGRectMake(kPadX, boxTop, contentW, boxH);
@@ -1908,19 +2053,12 @@ struct MacPopupPresenter::Impl {
                 const CGFloat tx = kPadX + 12.0;
                 if (layParaBody.valid()) {
                     layParaBody.drawAt(NSMakePoint(tx, paraBodyY));
-                    if (aiPending) {
-                        NSPoint caret = layParaBody.endCaretPosition(NSMakePoint(tx, paraBodyY));
-                        float caretAlpha = 0.45f + 0.55f * (0.5f + 0.5f * std::sin(shimmerPhase * 6.28318f * 1.4f));
-                        macui::fillRoundedRect(ctx, CGRectMake(caret.x, caret.y, 2.2, 14.5), 1.1,
-                                               pal.accent.withAlpha(caretAlpha));
-                    }
                 }
                 if (layParaStatus.valid()) {
-                    float dotPulse = aiPending ? (0.45f + 0.55f * (0.5f + 0.5f * std::sin(shimmerPhase * 6.28318f))) : 0.88f;
-                    ui::RgbaColor dotCol = aiPending
-                        ? pal.accent.withAlpha(dotPulse)
-                        : (paraError ? pal.warning.withAlpha(0.90f) : pal.textMuted.withAlpha(0.72f));
-                    drawStatusDot(ctx, tx, paraStatusY + 8.5, 3.4, dotCol);
+                    if (!aiPending) {
+                        ui::RgbaColor dotCol = paraError ? pal.warning.withAlpha(0.90f) : pal.textMuted.withAlpha(0.72f);
+                        drawStatusDot(ctx, tx, paraStatusY + 8.5, 3.4, dotCol);
+                    }
                     layParaStatus.drawAt(NSMakePoint(tx + 13.0, paraStatusY));
                 }
             }
@@ -2107,11 +2245,12 @@ struct MacPopupPresenter::Impl {
                 }
             }
         } else if (layEmptyHint.valid() && (!hasAi || !ai.ok)) {
-            float dotPulse = aiPending ? (0.45f + 0.55f * (0.5f + 0.5f * std::sin(shimmerPhase * 6.28318f))) : 0.80f;
-            ui::RgbaColor dotCol = aiPending
-                ? pal.accent.withAlpha(dotPulse)
-                : (!aiErrorText.empty() ? pal.warning.withAlpha(0.90f) : pal.textMuted.withAlpha(0.65f));
-            drawStatusDot(ctx, kPadX, emptyHintBodyY + 9.0, 3.6, dotCol);
+            if (!aiPending) {
+                ui::RgbaColor dotCol = !aiErrorText.empty()
+                    ? pal.warning.withAlpha(0.90f)
+                    : pal.textMuted.withAlpha(0.65f);
+                drawStatusDot(ctx, kPadX, emptyHintBodyY + 9.0, 3.6, dotCol);
+            }
             layEmptyHint.drawAt(NSMakePoint(kPadX + 14.0, emptyHintBodyY));
         }
 
@@ -2186,8 +2325,6 @@ struct MacPopupPresenter::Impl {
             CGContextAddLineToPoint(ctx, cardW - kPadX, onlineStartBodyY);
             CGContextStrokePath(ctx);
 
-            float dotPulse = 0.40f + 0.60f * (0.5f + 0.5f * std::sin(shimmerPhase * 6.28318f));
-            drawStatusDot(ctx, kPadX, aiLoadingBodyY + 7.5, 3.2, pal.accent.withAlpha(dotPulse));
             layAiLoading.drawAt(NSMakePoint(kPadX + 12.0, aiLoadingBodyY));
         } else if (hasOfflineContent && !aiPending && layAiError.valid()) {
             drawStatusDot(ctx, kPadX, aiErrorBodyY + 7.5, 3.2, pal.warning.withAlpha(0.88f));
@@ -2443,6 +2580,8 @@ struct MacPopupPresenter::Impl {
 
 @implementation HoverDictPopupRootView
 - (BOOL)isFlipped { return YES; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {}
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
     auto* impl = static_cast<hoverdict::MacPopupPresenter::Impl*>(self.ownerImpl);
@@ -2612,7 +2751,8 @@ struct MacPopupPresenter::Impl {
 
 @implementation HoverDictPopupShimmerView {
     CAGradientLayer* _barLayer;
-    float _lastPhase;
+    BOOL _animating;
+    CGFloat _lastAnimW;
 }
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
@@ -2624,7 +2764,8 @@ struct MacPopupPresenter::Impl {
         _barLayer.endPoint = CGPointMake(1.0, 0.5);
         _barLayer.locations = @[ @0.0, @0.5, @1.0 ];
         [self.layer addSublayer:_barLayer];
-        _lastPhase = 0.0f;
+        _animating = NO;
+        _lastAnimW = 0.0;
     }
     return self;
 }
@@ -2642,21 +2783,120 @@ struct MacPopupPresenter::Impl {
     _barLayer.colors = @[ (id)c0.CGColor, (id)c1.CGColor, (id)c0.CGColor ];
     [CATransaction commit];
 }
-- (void)setFrameSize:(NSSize)newSize {
-    [super setFrameSize:newSize];
-    [self updatePhase:_lastPhase];
-}
-- (void)updatePhase:(float)phase {
+- (void)syncBarAnimationForce:(BOOL)force {
     if (!_barLayer) return;
-    _lastPhase = phase;
     const CGFloat w = self.bounds.size.width;
     const CGFloat h = self.bounds.size.height;
-    if (w <= 1.0 || h <= 0.1) return;
+    if (!_animating || w <= 1.0 || h <= 0.1) {
+        [_barLayer removeAnimationForKey:@"shimmerSweep"];
+        _lastAnimW = 0.0;
+        return;
+    }
+    if (!force && std::fabs(_lastAnimW - w) < 0.5 && [_barLayer animationForKey:@"shimmerSweep"] != nil) {
+        return;
+    }
+    _lastAnimW = w;
     const CGFloat barW = w * 0.36;
-    const CGFloat x0 = -barW + static_cast<CGFloat>(phase) * (w + barW);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _barLayer.frame = CGRectMake(x0, 0.0, barW, h);
+    _barLayer.bounds = CGRectMake(0.0, 0.0, barW, h);
+    _barLayer.position = CGPointMake(-barW * 0.5, h * 0.5);
+    [CATransaction commit];
+
+    CABasicAnimation* anim = [CABasicAnimation animationWithKeyPath:@"position.x"];
+    anim.fromValue = @(-barW * 0.5);
+    anim.toValue = @(w + barW * 0.5);
+    anim.duration = 0.87;
+    anim.repeatCount = HUGE_VALF;
+    anim.removedOnCompletion = NO;
+    [_barLayer addAnimation:anim forKey:@"shimmerSweep"];
+}
+- (void)setFrameSize:(NSSize)newSize {
+    [super setFrameSize:newSize];
+    if (_animating) [self syncBarAnimationForce:NO];
+}
+- (void)setAnimating:(BOOL)animating {
+    if (_animating == animating && (!animating || [_barLayer animationForKey:@"shimmerSweep"] != nil)) {
+        return;
+    }
+    _animating = animating;
+    [self syncBarAnimationForce:YES];
+}
+@end
+
+@implementation HoverDictPopupPendingOverlayView {
+    CALayer* _dotLayer;
+    CALayer* _caretLayer;
+}
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.masksToBounds = NO;
+        _dotLayer = [CALayer layer];
+        _dotLayer.hidden = YES;
+        _caretLayer = [CALayer layer];
+        _caretLayer.cornerRadius = 1.1;
+        _caretLayer.hidden = YES;
+        [self.layer addSublayer:_dotLayer];
+        [self.layer addSublayer:_caretLayer];
+    }
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {}
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (void)updateDotVisible:(BOOL)dotVis
+                dotFrame:(CGRect)dotFrame
+               dotRadius:(CGFloat)dotRadius
+           dotMinOpacity:(float)dotMinOpacity
+            caretVisible:(BOOL)caretVis
+              caretFrame:(CGRect)caretFrame
+             accentColor:(NSColor*)accentColor {
+    CGColorRef cgAccent = accentColor ? accentColor.CGColor : nil;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (dotVis) {
+        if (!CGRectEqualToRect(_dotLayer.frame, dotFrame)) _dotLayer.frame = dotFrame;
+        _dotLayer.cornerRadius = dotRadius;
+        _dotLayer.backgroundColor = cgAccent;
+        _dotLayer.hidden = NO;
+        if (![_dotLayer animationForKey:@"pulseOpacity"]) {
+            CABasicAnimation* pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            pulse.fromValue = @(1.0);
+            pulse.toValue = @(dotMinOpacity);
+            pulse.duration = 0.44;
+            pulse.autoreverses = YES;
+            pulse.repeatCount = HUGE_VALF;
+            pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+            pulse.removedOnCompletion = NO;
+            [_dotLayer addAnimation:pulse forKey:@"pulseOpacity"];
+        }
+    } else if (!_dotLayer.hidden || [_dotLayer animationForKey:@"pulseOpacity"] != nil) {
+        [_dotLayer removeAnimationForKey:@"pulseOpacity"];
+        _dotLayer.hidden = YES;
+    }
+
+    if (caretVis) {
+        if (!CGRectEqualToRect(_caretLayer.frame, caretFrame)) _caretLayer.frame = caretFrame;
+        _caretLayer.backgroundColor = cgAccent;
+        _caretLayer.hidden = NO;
+        if (![_caretLayer animationForKey:@"caretPulse"]) {
+            CABasicAnimation* pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            pulse.fromValue = @(1.0);
+            pulse.toValue = @(0.45);
+            pulse.duration = 0.31;
+            pulse.autoreverses = YES;
+            pulse.repeatCount = HUGE_VALF;
+            pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+            pulse.removedOnCompletion = NO;
+            [_caretLayer addAnimation:pulse forKey:@"caretPulse"];
+        }
+    } else if (!_caretLayer.hidden || [_caretLayer animationForKey:@"caretPulse"] != nil) {
+        [_caretLayer removeAnimationForKey:@"caretPulse"];
+        _caretLayer.hidden = YES;
+    }
     [CATransaction commit];
 }
 @end
@@ -2864,9 +3104,10 @@ void MacPopupPresenter::applyAiResult(uint64_t requestId, const AiExplainResult&
             impl_->aiRevealStartSec = CACurrentMediaTime();
         }
 
+        bool senseMatchChanged = false;
         if (dictChanged) impl_->buildOfflineLayouts();
-        else impl_->syncOfflineSenseMatches(/*snapImmediate=*/false);
-        impl_->buildOnlineLayouts();
+        else senseMatchChanged = impl_->syncOfflineSenseMatches(/*snapImmediate=*/false, /*force=*/!upgradingFromPartial);
+        impl_->buildOnlineLayouts(/*reuseUnchanged=*/upgradingFromPartial && !dictChanged);
         impl_->syncSubviewFrames(impl_->placement.cardWidthDip, impl_->currentCardH, true);
 
         auto tr = decideOnlineTransition(impl_->placement, static_cast<float>(impl_->currentCardH),
@@ -2893,7 +3134,21 @@ void MacPopupPresenter::applyAiResult(uint64_t requestId, const AiExplainResult&
             impl_->transitionHeightTo(tr.targetHeightDip, tr.shouldAnimateExpand);
         }
         impl_->ensureAnimTimer();
-        impl_->redrawAll();
+        if (!upgradingFromPartial || dictChanged) {
+            impl_->redrawAll();
+        } else {
+            impl_->syncPendingIndicators();
+            if (impl_->bodyView) {
+                if (senseMatchChanged || impl_->aiRevealProgress < 0.999f || impl_->isAnyReelAnimating() ||
+                    !impl_->hasOfflineContent) {
+                    [impl_->bodyView setNeedsDisplay:YES];
+                } else {
+                    const CGFloat dirtyY = std::max<CGFloat>(0.0, impl_->onlineStartBodyY - 4.0);
+                    const CGFloat dirtyH = std::max<CGFloat>(16.0, impl_->bodyView.frame.size.height - dirtyY + 4.0);
+                    [impl_->bodyView setNeedsDisplayInRect:NSMakeRect(0.0, dirtyY, impl_->placement.cardWidthDip, dirtyH)];
+                }
+            }
+        }
     }
 }
 
@@ -3108,6 +3363,7 @@ void MacPopupPresenter::hide() {
         impl_->speaker.reset();
         impl_->clearHover();
         impl_->animPacer.stop();
+        impl_->syncPendingIndicators();
         if (impl_->panel) {
             impl_->panel.acceptsMouseMovedEvents = NO;
             [impl_->panel orderOut:nil];

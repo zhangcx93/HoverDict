@@ -40,9 +40,9 @@ const CaptionCenterState& CaptionCenter::state() const {
     return cachedState_;
 }
 
-uint64_t CaptionCenter::subscribe(StateSubscriber subscriber) {
+uint64_t CaptionCenter::subscribe(StateSubscriber subscriber, bool includePreviewDeltas) {
     const uint64_t id = nextSubId_++;
-    subscribers_.push_back(SubEntry{ id, std::move(subscriber) });
+    subscribers_.push_back(SubEntry{ id, includePreviewDeltas, std::move(subscriber) });
     return id;
 }
 
@@ -56,10 +56,48 @@ const CaptionCenterState& CaptionCenter::notify(uint64_t nowMs) {
     ++version_;
     if (nowMs > 0) lastActivityMs_ = nowMs;
     cacheValid_ = false;
-    const CaptionCenterState snap = state();
-    const auto subsCopy = subscribers_;
-    for (const auto& sub : subsCopy) {
-        if (sub.fn) sub.fn(snap);
+    if (!subscribers_.empty()) {
+        const CaptionCenterState snap = state();
+        const auto subsCopy = subscribers_;
+        for (const auto& sub : subsCopy) {
+            if (sub.fn) sub.fn(snap);
+        }
+    }
+    return state();
+}
+
+const CaptionCenterState& CaptionCenter::notifyPreviewDelta(const CaptionPieceObj& updatedPiece, uint64_t nowMs) {
+    ++version_;
+    if (nowMs > 0) lastActivityMs_ = nowMs;
+    if (cacheValid_ && cachedState_.pieces.size() == pieces_.size()) {
+        cachedState_.version = version_;
+        cachedState_.lastActivityMs = lastActivityMs_;
+        bool patched = false;
+        for (size_t i = cachedState_.pieces.size(); i > 0; --i) {
+            if (cachedState_.pieces[i - 1u].id == updatedPiece.id) {
+                cachedState_.pieces[i - 1u].translation = updatedPiece.translation;
+                patched = true;
+                break;
+            }
+        }
+        if (!patched) cacheValid_ = false;
+    } else {
+        cacheValid_ = false;
+    }
+
+    bool anyPreviewSub = false;
+    for (const auto& sub : subscribers_) {
+        if (sub.includePreviewDeltas && sub.fn) {
+            anyPreviewSub = true;
+            break;
+        }
+    }
+    if (anyPreviewSub) {
+        const CaptionCenterState snap = state();
+        const auto subsCopy = subscribers_;
+        for (const auto& sub : subsCopy) {
+            if (sub.includePreviewDeltas && sub.fn) sub.fn(snap);
+        }
     }
     return state();
 }
@@ -431,7 +469,7 @@ const CaptionCenterState& CaptionCenter::onLlmStreamDelta(const CaptionLlmStream
     CaptionPieceObj* p = findPiecePtr(ev.pieceId);
     if (!p) return state();
     return p->onLlmStream(ev.jobId, ev.deltaPreview, ev.isFinalJob, isOpenTailOfTurn(p->id), ev.nowMs)
-        ? notify(ev.nowMs) : state();
+        ? notifyPreviewDelta(*p, ev.nowMs) : state();
 }
 
 const CaptionCenterState& CaptionCenter::onLlmProposalCompleted(const CaptionLlmProposalCompleted& ev) {

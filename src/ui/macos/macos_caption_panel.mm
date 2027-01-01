@@ -2,6 +2,7 @@
 #include "ui/macos/macos_ui_common.h"
 #include "ui/caption_animator.h"
 
+#include "audio/macos/audio_meter_wake_mac.h"
 #include "common/i18n.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
@@ -455,7 +456,10 @@ struct MacCaptionPanel::Impl {
     macui::MacDisplayFramePacer animPacer;
     NSTimer* caretFadeTimer = nil;
     NSTimer* meterTimer = nil;
-    NSTimer* lockHoverTimer = nil;
+    id lockGlobalMouseMonitor = nil;
+    id lockLocalMouseMonitor = nil;
+    uint64_t lastLockHoverPollMs = 0;
+    std::shared_ptr<std::atomic<bool>> aliveToken = std::make_shared<std::atomic<bool>>(true);
 
     // Native CoreAnimation retained layer tree (all sublayers of contentView.layer)
     CALayer* cardBackdropLayer = nil;
@@ -1446,7 +1450,14 @@ struct MacCaptionPanel::Impl {
                     std::ceil(static_cast<CGFloat>(c.contentWidthDip)) + kLinePadX + kLineRightPad);
                 const CGFloat layerH = std::ceil(static_cast<CGFloat>(c.heightDip)) + kLinePadY * 2.0;
                 const CGRect targetFrame = CGRectMake(localX - kLinePadX, feedY - kLinePadY, layerW, layerH);
-                const CGRect subBounds = CGRectMake(0.0, 0.0, layerW, layerH);
+                // Quantize bitmap sublayer width to 128pt buckets so streaming lines reuse the same
+                // Retina IOSurface backing store across incremental word appends (lyr.frame stays
+                // tight to layerW so transparent strip backgrounds still hug text width exactly).
+                constexpr CGFloat kBmpBucketW = 128.0;
+                const CGFloat bmpW = std::min<CGFloat>(
+                    clipCg.size.width,
+                    std::max<CGFloat>(layerW, std::ceil(layerW / kBmpBucketW) * kBmpBucketW));
+                const CGRect subBounds = CGRectMake(0.0, 0.0, bmpW, layerH);
 
                 if (!CGRectEqualToRect(lyr.frame, targetFrame)) {
                     lyr.frame = targetFrame;
@@ -2086,6 +2097,44 @@ struct MacCaptionPanel::Impl {
         }
     }
 
+    void stopLockMouseMonitors() {
+        if (lockGlobalMouseMonitor) {
+            [NSEvent removeMonitor:lockGlobalMouseMonitor];
+            lockGlobalMouseMonitor = nil;
+        }
+        if (lockLocalMouseMonitor) {
+            [NSEvent removeMonitor:lockLocalMouseMonitor];
+            lockLocalMouseMonitor = nil;
+        }
+    }
+
+    void updateLockHoverFromMouse(bool force = false) {
+        if (!visible || minimized || !state.locked || !panel) return;
+        const uint64_t nowMs = platform::monotonicMs();
+        if (!force && lastLockHoverPollMs != 0 && nowMs < lastLockHoverPollMs + 30ULL) return;
+        lastLockHoverPollMs = nowMs;
+        PointI q = macui::appKitPointToQuartz([NSEvent mouseLocation]);
+        float lx = static_cast<float>(q.x - winLeftPts);
+        float ly = static_cast<float>(q.y - winTopPts);
+        bool overZone = chrome.unlockRevealZoneDip.contains(lx, ly);
+        bool overPill = chrome.unlockPillDip.contains(lx, ly);
+        bool changed = false;
+        if (overPill != state.unlockPillHovered) {
+            state.unlockPillHovered = overPill;
+            panel.ignoresMouseEvents = overPill ? NO : YES;
+            hoveredControl = overPill ? ui::CaptionControlHit::LockToggle : ui::CaptionControlHit::None;
+            changed = true;
+        }
+        if (overZone != state.unlockZoneHovered) {
+            state.unlockZoneHovered = overZone;
+            changed = true;
+        }
+        if (changed) {
+            syncChromeLayers();
+            ensureAnimTimer(/*fullRate=*/true);
+        }
+    }
+
     void setLocked(bool newLocked) {
         if (newLocked && !state.transparentMode) newLocked = false;
         if (state.locked == newLocked) return;
@@ -2100,35 +2149,22 @@ struct MacCaptionPanel::Impl {
             panel.acceptsMouseMovedEvents = state.locked ? NO : YES;
         }
         syncTopmostPolicy();
-        [lockHoverTimer invalidate];
-        lockHoverTimer = nil;
+        stopLockMouseMonitors();
+        lastLockHoverPollMs = 0;
         if (state.locked && visible && !minimized) {
             Impl* raw = this;
-            lockHoverTimer = [NSTimer timerWithTimeInterval:0.09 repeats:YES block:^(NSTimer*) {
-                if (!raw->visible || !raw->state.locked || !raw->panel) return;
-                PointI q = macui::appKitPointToQuartz([NSEvent mouseLocation]);
-                float lx = static_cast<float>(q.x - raw->winLeftPts);
-                float ly = static_cast<float>(q.y - raw->winTopPts);
-                bool overZone = raw->chrome.unlockRevealZoneDip.contains(lx, ly);
-                bool overPill = raw->chrome.unlockPillDip.contains(lx, ly);
-                bool changed = false;
-                if (overPill != raw->state.unlockPillHovered) {
-                    raw->state.unlockPillHovered = overPill;
-                    raw->panel.ignoresMouseEvents = overPill ? NO : YES;
-                    raw->hoveredControl = overPill ? ui::CaptionControlHit::LockToggle : ui::CaptionControlHit::None;
-                    changed = true;
-                }
-                if (overZone != raw->state.unlockZoneHovered) {
-                    raw->state.unlockZoneHovered = overZone;
-                    changed = true;
-                }
-                if (changed) {
-                    raw->syncChromeLayers();
-                    raw->ensureAnimTimer(/*fullRate=*/true);
-                }
+            auto tok = aliveToken;
+            // Event-driven mouse-move monitors avoid 90ms polling wakeups while the pointer is still.
+            lockGlobalMouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved
+                                                                            handler:^(NSEvent*) {
+                if (tok->load(std::memory_order_acquire)) raw->updateLockHoverFromMouse();
             }];
-            lockHoverTimer.tolerance = 0.025;
-            [[NSRunLoop mainRunLoop] addTimer:lockHoverTimer forMode:NSRunLoopCommonModes];
+            lockLocalMouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved
+                                                                          handler:^NSEvent*(NSEvent* ev) {
+                if (tok->load(std::memory_order_acquire)) raw->updateLockHoverFromMouse();
+                return ev;
+            }];
+            updateLockHoverFromMouse(/*force=*/true);
         }
         rebuildLayouts(false, false);
         syncAllLayers();
@@ -2170,7 +2206,27 @@ struct MacCaptionPanel::Impl {
         return false;
     }
 
+    void wakeMeterFromAudio() {
+        if (!visible || minimized) return;
+        const bool wasQuiet = (quietMeterTicks >= 8u);
+        quietMeterTicks = 0;
+        if (wasQuiet) {
+            if (!animPacer.isRunning() && state.displayedSnapshot.active &&
+                state.isMeterVisible() && state.isSessionLiveUnpaused()) {
+                const float rawMeter = cbs.queryLiveMeter ? cbs.queryLiveMeter() : 0.0f;
+                if (state.stepIdleMeter(0.16f, rawMeter)) {
+                    syncMeterLayers();
+                }
+            }
+            syncMeterTimer();
+        }
+    }
+
     void syncMeterTimer() {
+        const bool sleepingOnMeter = visible && !minimized && !animPacer.isRunning() &&
+            state.displayedSnapshot.active && state.isMeterVisible() &&
+            state.isSessionLiveUnpaused() && quietMeterTicks >= 8u;
+        setMacCaptionMeterSleeping(sleepingOnMeter);
         if (!needsIdleMeterTimer()) {
             if (meterTimer) {
                 [meterTimer invalidate];
@@ -2352,10 +2408,10 @@ struct MacCaptionPanel::Impl {
 
             stopAnimTimer();
             cancelCaretFadeTimer();
+            setMacCaptionMeterSleeping(false);
             [meterTimer invalidate];
             meterTimer = nil;
-            [lockHoverTimer invalidate];
-            lockHoverTimer = nil;
+            stopLockMouseMonitors();
 
             if (!state.displayedSnapshot.paused) {
                 pausedByMinimize = true;
@@ -3016,6 +3072,10 @@ namespace hoverdict {
 MacCaptionPanel::MacCaptionPanel() : impl_(std::make_unique<Impl>()) {}
 
 MacCaptionPanel::~MacCaptionPanel() {
+    if (impl_ && impl_->aliveToken) {
+        impl_->aliveToken->store(false, std::memory_order_release);
+    }
+    setMacCaptionMeterWakeHandler(nullptr, false);
     hide();
     if (impl_->toolbarLayer) impl_->toolbarLayer.owner = nullptr;
     if (impl_->errorBannerLayer) impl_->errorBannerLayer.owner = nullptr;
@@ -3105,6 +3165,13 @@ void MacCaptionPanel::show(const AppConfig& cfg, const CaptionViewSnapshot& init
         }
         [NSApp addWindowsItem:impl_->panel title:impl_->panel.title filename:NO];
         impl_->animPacer.updateWindow(impl_->panel);
+        {
+            Impl* raw = impl_.get();
+            auto tok = impl_->aliveToken;
+            setMacCaptionMeterWakeHandler([raw, tok]() {
+                if (tok->load(std::memory_order_acquire)) raw->wakeMeterFromAudio();
+            }, false);
+        }
         impl_->syncMeterTimer();
         impl_->ensureAnimTimer(/*fullRate=*/true);
     }
@@ -3118,12 +3185,12 @@ void MacCaptionPanel::hide() {
         impl_->quietMeterTicks = 0;
         impl_->state.resetForHide();
         impl_->layoutDirty = false;
+        setMacCaptionMeterWakeHandler(nullptr, false);
         impl_->stopAnimTimer();
         impl_->cancelCaretFadeTimer();
         [impl_->meterTimer invalidate];
         impl_->meterTimer = nil;
-        [impl_->lockHoverTimer invalidate];
-        impl_->lockHoverTimer = nil;
+        impl_->stopLockMouseMonitors();
         impl_->hoveredControl = impl_->pressedControl = ui::CaptionControlHit::None;
         impl_->hoverResize = impl_->activeDrag = MacDragKind::None;
         impl_->renderedLines.clear();

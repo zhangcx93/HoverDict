@@ -321,11 +321,11 @@ bool CaptionPieceSnapshot::needsLlmTranslation(CaptionDisplayMode mode,
         source.hasNativeTranslation || translation.status == CaptionTrackStatus::Skipped) {
         return false;
     }
-    const std::string canonTarget = canonicalizeCaptionLanguageTag(targetLang);
+    const bool rawLangMatch = (translation.targetLanguage == targetLang);
     if (sameLanguage() && translation.polarityOrigin == CaptionPolarityOrigin::AsrMetadata) {
-        if (canonicalizeCaptionLanguageTag(translation.targetLanguage) == canonTarget) return false;
+        if (rawLangMatch || captionLanguageTagsMatch(translation.targetLanguage, targetLang)) return false;
     }
-    if (canonicalizeCaptionLanguageTag(translation.targetLanguage) != canonTarget) return true;
+    if (!rawLangMatch && !captionLanguageTagsMatch(translation.targetLanguage, targetLang)) return true;
     if (sameLanguage() && translation.polarityOrigin == CaptionPolarityOrigin::LlmResponse) {
         return translation.basedOnSourceRev < source.rev;
     }

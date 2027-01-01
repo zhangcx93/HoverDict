@@ -920,7 +920,7 @@ private:
         };
         services_.dispatchUiEvent(std::move(ev), cfg_, cbs);
         if (kind == UiEvent::Kind::OfflineReady ||
-            kind == UiEvent::Kind::AiResult ||
+            (kind == UiEvent::Kind::AiResult && !popupVisible_) ||
             kind == UiEvent::Kind::AiDone ||
             kind == UiEvent::Kind::ParagraphStarted ||
             kind == UiEvent::Kind::ParagraphDone) {
@@ -928,7 +928,6 @@ private:
         }
         if (kind == UiEvent::Kind::AiStatus ||
             kind == UiEvent::Kind::TtsState ||
-            kind == UiEvent::Kind::CaptionUpdated ||
             kind == UiEvent::Kind::MainAiResult ||
             kind == UiEvent::Kind::AiDone ||
             kind == UiEvent::Kind::ParagraphDone) {

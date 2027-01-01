@@ -219,7 +219,8 @@ LlmTranslationWatcher::LlmTranslationWatcher(CaptionCenter& center,
     , policy_(policy)
     , isStructuredBackend_(isStructuredBackend)
     , observedEpoch_(center.epoch()) {
-    subId_ = center_.subscribe([this](const CaptionCenterState& st) { onStateChanged(st); });
+    subId_ = center_.subscribe([this](const CaptionCenterState& st) { onStateChanged(st); },
+                               /*includePreviewDeltas=*/false);
 }
 
 LlmTranslationWatcher::~LlmTranslationWatcher() {

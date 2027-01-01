@@ -1,4 +1,5 @@
 #include "audio/audio_capture.h"
+#include "audio/macos/audio_meter_wake_mac.h"
 #include "common/log.h"
 #include "platform/platform.h"
 
@@ -339,6 +340,7 @@ struct AudioCaptureCore : std::enable_shared_from_this<AudioCaptureCore> {
         const float prev = meterLevel.load(std::memory_order_relaxed);
         const float smoothed = smoothPcm16MeterLevel(prev, pcm, count);
         meterLevel.store(smoothed, std::memory_order_release);
+        notifyMacCaptionMeterAudible(smoothed);
 
         AudioCaptureEngine::SamplesCallback cb;
         {

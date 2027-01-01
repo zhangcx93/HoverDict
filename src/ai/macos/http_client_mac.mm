@@ -1,4 +1,5 @@
 #include "ai/http_client.h"
+#include "common/cancel_signal.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
 #include "common/version_info.h"
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -169,15 +171,16 @@ struct StreamTaskContext {
     bool headersReceived = false;
     bool done = false;
     bool detachedByCaller = false;
-    bool inChunkCallback = false;
     bool abortedByClient = false;
     bool transportFailure = false;
     bool isStreamMode = false;
+    bool hasChunkCallback = false;
+    bool cancelSignalled = false;
     int statusCode = 0;
     uint64_t lastActivityMs = 0;
     std::string body;
+    std::deque<std::string> pendingChunks;
     std::string error;
-    HttpStreamChunkFn onChunk;
     const std::atomic<bool>* cancelFlag = nullptr;
 };
 
@@ -243,7 +246,7 @@ didReceiveResponse:(NSURLResponse*)response
     const std::atomic<bool>* cfSnap = nullptr;
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
-        if (ctx->detachedByCaller) {
+        if (ctx->detachedByCaller || ctx->cancelSignalled) {
             [dataTask cancel];
             completionHandler(NSURLSessionResponseCancel);
             return;
@@ -272,41 +275,26 @@ didReceiveResponse:(NSURLResponse*)response
     auto ctx = [self contextForTaskId:dataTask.taskIdentifier];
     if (!ctx) return;
 
-    int sc = 0;
-    bool streamMode = false;
-    hoverdict::HttpStreamChunkFn chunkCb;
+    const char* bytes = static_cast<const char*>(data.bytes);
+    const size_t len = static_cast<size_t>(data.length);
+    bool shouldCancel = false;
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
-        if (ctx->detachedByCaller ||
+        if (ctx->detachedByCaller || ctx->abortedByClient || ctx->cancelSignalled ||
             (ctx->cancelFlag && ctx->cancelFlag->load(std::memory_order_acquire))) {
-            [dataTask cancel];
-            return;
-        }
-        sc = ctx->statusCode;
-        streamMode = ctx->isStreamMode;
-        ctx->lastActivityMs = hoverdict::platform::monotonicMs();
-        if (streamMode && sc >= 200 && sc < 300 && ctx->onChunk) {
-            chunkCb = ctx->onChunk;
-            ctx->inChunkCallback = true;
-        }
-    }
-
-    const char* bytes = static_cast<const char*>(data.bytes);
-    size_t len = static_cast<size_t>(data.length);
-    if (chunkCb) {
-        bool keepGoing = chunkCb(bytes, len);
-        {
-            std::lock_guard<std::mutex> lk(ctx->mu);
-            ctx->inChunkCallback = false;
-            if (!keepGoing) ctx->abortedByClient = true;
-        }
-        if (!keepGoing) [dataTask cancel];
-    } else {
-        std::lock_guard<std::mutex> lk(ctx->mu);
-        if (ctx->body.size() + len <= 32 * 1024 * 1024) {
-            ctx->body.append(bytes, len);
+            shouldCancel = true;
+        } else {
+            ctx->lastActivityMs = hoverdict::platform::monotonicMs();
+            if (ctx->isStreamMode && ctx->hasChunkCallback && ctx->statusCode >= 200 && ctx->statusCode < 300) {
+                // Hand off bytes to the calling worker thread instead of executing user callbacks on the
+                // shared serial NSURLSession delegateQueue (prevents cross-stream head-of-line blocking).
+                if (len > 0) ctx->pendingChunks.emplace_back(bytes, len);
+            } else if (ctx->body.size() + len <= 32 * 1024 * 1024) {
+                ctx->body.append(bytes, len);
+            }
         }
     }
+    if (shouldCancel) [dataTask cancel];
     ctx->cv.notify_all();
 }
 
@@ -560,7 +548,7 @@ HttpResponse executeRequest(const std::string& method,
 
         auto ctx = std::make_shared<StreamTaskContext>();
         ctx->isStreamMode = streamMode;
-        ctx->onChunk = std::move(onChunk);
+        ctx->hasChunkCallback = (onChunk != nullptr);
         ctx->cancelFlag = cancelFlag;
         ctx->lastActivityMs = platform::monotonicMs();
 
@@ -569,6 +557,19 @@ HttpResponse executeRequest(const std::string& method,
             : MacHttpSessionPool::instance().acquire(isLocal);
         NSURLSessionDataTask* task = [handle.session dataTaskWithRequest:req];
         [handle.delegate registerContext:ctx forTaskId:task.taskIdentifier];
+
+        ScopedCancelWatch cancelWatch;
+        if (cancelFlag) {
+            cancelWatch.watch(cancelFlag, [ctx, task]() {
+                {
+                    std::lock_guard<std::mutex> lk(ctx->mu);
+                    ctx->cancelSignalled = true;
+                }
+                ctx->cv.notify_all();
+                [task cancel];
+            });
+        }
+
         [task resume];
 
         const uint64_t now0 = platform::monotonicMs();
@@ -582,12 +583,31 @@ HttpResponse executeRequest(const std::string& method,
         bool transportFailed = false;
         {
             std::unique_lock<std::mutex> lk(ctx->mu);
-            while (!ctx->done) {
-                if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            while (true) {
+                if (ctx->cancelSignalled || (cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
                     ctx->error = "Cancelled";
                     clientCancelled = true;
                     break;
                 }
+                if (streamMode && onChunk && !ctx->pendingChunks.empty()) {
+                    std::deque<std::string> batch;
+                    batch.swap(ctx->pendingChunks);
+                    lk.unlock();
+                    bool keepGoing = true;
+                    for (const std::string& chunk : batch) {
+                        if (!onChunk(chunk.data(), chunk.size())) {
+                            keepGoing = false;
+                            break;
+                        }
+                    }
+                    lk.lock();
+                    if (!keepGoing) {
+                        ctx->abortedByClient = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (ctx->done) break;
                 const uint64_t now = platform::monotonicMs();
                 const uint64_t activeDeadline = (!ctx->headersReceived || !streamMode)
                     ? hdrDeadline
@@ -597,20 +617,17 @@ HttpResponse executeRequest(const std::string& method,
                     break;
                 }
                 const uint64_t remainingMs = activeDeadline - now;
+                // ScopedCancelWatch wakes cv immediately on signalCancel(); 100ms ceiling (matching
+                // Windows http_client_win.cpp) preserves compatibility with raw atomic .store(true) callers.
                 const uint64_t waitMs = cancelFlag
-                    ? std::min<uint64_t>(remainingMs, 35ULL)
+                    ? std::min<uint64_t>(remainingMs, 100ULL)
                     : remainingMs;
                 ctx->cv.wait_for(lk, std::chrono::milliseconds(waitMs));
             }
-            const bool needAbortTask = !ctx->done;
-            // Detach caller-owned callback/cancel pointers and wait for any in-flight chunk callback
-            // to complete BEFORE popping the caller's stack frame.
+            const bool needAbortTask = !ctx->done || ctx->abortedByClient;
             ctx->detachedByCaller = true;
             ctx->cancelFlag = nullptr;
-            while (ctx->inChunkCallback) {
-                ctx->cv.wait(lk);
-            }
-            ctx->onChunk = nullptr;
+            ctx->pendingChunks.clear();
             if (ctx->transportFailure && !clientCancelled) {
                 transportFailed = true;
             }
@@ -623,6 +640,7 @@ HttpResponse executeRequest(const std::string& method,
             lk.unlock();
             if (needAbortTask) [task cancel];
         }
+        cancelWatch.reset();
         [handle.delegate unregisterTaskId:task.taskIdentifier];
         if (isolatedConnection) {
             [handle.session invalidateAndCancel];
@@ -734,12 +752,23 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
         dlQueue.maxConcurrentOperationCount = 1;
         NSURLSession* session = [NSURLSession sessionWithConfiguration:cfg delegate:del delegateQueue:dlQueue];
         NSURLSessionDataTask* task = [session dataTaskWithRequest:req];
+        ScopedCancelWatch dlCancelWatch;
+        if (cancelFlag) {
+            dlCancelWatch.watch(cancelFlag, [ctx, task]() {
+                {
+                    std::lock_guard<std::mutex> lk(ctx->mu);
+                    ctx->cancelledByClient = true;
+                }
+                ctx->cv.notify_all();
+                [task cancel];
+            });
+        }
         [task resume];
 
         {
             std::unique_lock<std::mutex> lk(ctx->mu);
             while (!ctx->done) {
-                if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                if (ctx->cancelledByClient || (cancelFlag && cancelFlag->load(std::memory_order_acquire))) {
                     ctx->cancelledByClient = true;
                     ctx->onProgress = nullptr;
                     ctx->cancelFlag = nullptr;
@@ -751,7 +780,7 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
                     break;
                 }
                 if (cancelFlag) {
-                    ctx->cv.wait_for(lk, std::chrono::milliseconds(35));
+                    ctx->cv.wait_for(lk, std::chrono::milliseconds(100));
                 } else {
                     ctx->cv.wait(lk, [&]() { return ctx->done; });
                 }
@@ -770,6 +799,7 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
             res.statusCode = ctx->statusCode;
             if (!res.cancelled) res.error = ctx->error;
         }
+        dlCancelWatch.reset();
         [session invalidateAndCancel];
     }
 

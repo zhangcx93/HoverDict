@@ -634,6 +634,26 @@ void testCaptionRoutingAndSpeculativeGate() {
         auto promo = cloudW.drainEffects();
         EXPECT_TRUE(promo.size() == 1u && promo[0].kind == CaptionLlmEffectKind::PromoteToFinal);
 
+        // Streaming LLM preview deltas on another turn past Piece 1's pacing deadline must NOT
+        // strand Piece 1's Submit effect in outbox_ or clear nextDueMs()!
+        CaptionCenter deltaCt;
+        LlmTranslationWatcher deltaW(deltaCt, CaptionPacingPolicy::cloudDefault(), true);
+        deltaCt.applyTurnUpdate(makeTurnUpd(1, "First speaker starts", false), 1000);
+        auto de1 = deltaW.drainEffects();
+        EXPECT_EQ(de1.size(), static_cast<size_t>(1));
+        deltaCt.applyTurnUpdate(makeTurnUpd(1, "First speaker starts talking", false), 1200);
+        settleSimple(deltaCt, de1[0].jobId, de1[0].pieceId, "\xE7\xAC\xAC\xE4\xB8\x80", false, false, 1300, de1[0].basedOnSourceRev, "First speaker starts");
+        EXPECT_TRUE(deltaW.drainEffects().empty());
+        EXPECT_EQ(deltaW.nextDueMs(), 1900ULL);
+        deltaCt.applyTurnUpdate(makeTurnUpd(2, "Second turn overlaps", false), 1400);
+        auto de2 = deltaW.drainEffects();
+        EXPECT_EQ(de2.size(), static_cast<size_t>(1));
+        deltaCt.onLlmStreamDelta(CaptionLlmStreamDelta{ deltaCt.epoch(), de2[0].jobId, de2[0].pieceId, "\xE7\xAC\xAC\xE4\xBA\x8C", false, 2000 });
+        EXPECT_EQ(deltaW.nextDueMs(), 1900ULL);
+        EXPECT_TRUE(deltaW.drainEffects().empty());
+        auto deDue = deltaW.tick(2000);
+        EXPECT_TRUE(deDue.size() == 1u && deDue[0].pieceId == de1[0].pieceId);
+
         // Local policy (firstDelay=450ms, cadence=1600ms) + immediate release on `speakerPaused`
         CaptionCenter locCt;
         LlmTranslationWatcher locW(locCt, CaptionPacingPolicy::localDefault(), true);

@@ -447,7 +447,7 @@ public:
     bool empty() const;
 
     const CaptionCenterState& state() const;
-    uint64_t subscribe(StateSubscriber subscriber);
+    uint64_t subscribe(StateSubscriber subscriber, bool includePreviewDeltas = true);
     void unsubscribe(uint64_t subId);
 
     bool findPiece(uint64_t pieceId, CaptionPieceSnapshot& outSnap) const;
@@ -505,6 +505,7 @@ public:
 
 private:
     const CaptionCenterState& notify(uint64_t nowMs = 0);
+    const CaptionCenterState& notifyPreviewDelta(const CaptionPieceObj& updatedPiece, uint64_t nowMs = 0);
     CaptionPieceObj* findPiecePtr(uint64_t pieceId) const;
     int indexOf(uint64_t pieceId) const;
     bool isOpenTailOfTurn(uint64_t pieceId) const;
@@ -556,6 +557,7 @@ private:
 
     struct SubEntry {
         uint64_t id = 0;
+        bool includePreviewDeltas = true;
         StateSubscriber fn;
     };
     uint64_t nextSubId_ = 1;
