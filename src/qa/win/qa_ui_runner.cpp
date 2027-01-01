@@ -501,9 +501,11 @@ void runLeakStressQa(QaAppContext& ctx, qa::Reporter& rep, qa::LiveSamples& samp
         samples.ai.translation = parseHighlightMarkers("\xE7\xBD\x91\xE7\xBB\x9C\xE5\x9C\xA8\xE5\x9F\x8E\xE5\xB8\x82\xE4\xB8\xAD\xE5\xB7\xB2[[\xE6\x97\xA0\xE5\xA4\x84\xE4\xB8\x8D\xE5\x9C\xA8]]\xE3\x80\x82");
     }
 
+    std::string breakdown;
     auto runBatch = [&](int popupN, int mainN, int setN) {
         WordHighlightAnchor anc; anc.enableContentWatch = false;
         WordBackdropStyle bg;
+        auto m0 = qa::captureProcessResources();
         for (int i = 0; i < popupN; ++i) {
             bg.isDarkBackdrop = (i % 2 == 0);
             ctx.wordHighlight.showWord(200 + i, samples.ocr.wordRect, samples.img.dpi, samples.img.monitorRect, bg, {}, anc, 120.0f, true);
@@ -514,6 +516,7 @@ void runLeakStressQa(QaAppContext& ctx, qa::Reporter& rep, qa::LiveSamples& samp
             ctx.popup.hide();
             ctx.wordHighlight.hideImmediate();
         }
+        auto m1 = qa::captureProcessResources();
         ctx.mainWnd.showAndFocus();
         static const char* kWords[] = { "ephemeral", "ubiquitous", "render", "resilient", "HWND" };
         for (int i = 0; i < mainN; ++i) {
@@ -522,12 +525,26 @@ void runLeakStressQa(QaAppContext& ctx, qa::Reporter& rep, qa::LiveSamples& samp
         }
         ctx.mainWnd.setQueryAndTrigger("", false);
         ctx.mainWnd.hide();
+        auto m2 = qa::captureProcessResources();
+        std::string setSteps;
+        size_t prevSetKb = m2.privateKB;
         for (int i = 0; i < setN; ++i) {
             ctx.settings.show(ctx.hInst, ctx.ctrlHwnd, (i % 2) ? darkCfg : lightCfg, &ctx.modelMgr, [](const AppConfig&) {});
             qa::pumpMessages(20);
             ctx.settings.close();
+            auto mi = qa::captureProcessResources();
+            int dk = static_cast<int>(mi.privateKB) - static_cast<int>(prevSetKb);
+            if (std::abs(dk) >= 1024) setSteps += " #" + std::to_string(i) + "=" + std::to_string(dk);
+            prevSetKb = mi.privateKB;
         }
         qa::pumpMessages(80);
+        auto m3 = qa::captureProcessResources();
+        int tailDk = static_cast<int>(m3.privateKB) - static_cast<int>(prevSetKb);
+        if (std::abs(tailDk) >= 1024) setSteps += " tail=" + std::to_string(tailDk);
+        breakdown += " [pop=" + std::to_string(static_cast<int>(m1.privateKB) - static_cast<int>(m0.privateKB)) +
+                     " main=" + std::to_string(static_cast<int>(m2.privateKB) - static_cast<int>(m1.privateKB)) +
+                     " set=" + std::to_string(static_cast<int>(m3.privateKB) - static_cast<int>(m2.privateKB)) +
+                     setSteps + "]";
     };
 
     runBatch(30, 5, 4);   qa::pumpMessages(150); qa::ResourceSnapshot s0 = qa::captureProcessResources();
@@ -546,7 +563,7 @@ void runLeakStressQa(QaAppContext& ctx, qa::Reporter& rep, qa::LiveSamples& samp
               "dGDI=" + std::to_string(dGdi) + " dUSER=" + std::to_string(dUser) + " dHandles=" + std::to_string(dHnd) +
               " dMem100=" + std::to_string(dMem1) + "KB dMemNext200=" + std::to_string(dMem2) + "KB dMemTot=" + std::to_string(dMemTot) + "KB" +
               " (GDI=" + std::to_string(s2.gdiObjects) + " USER=" + std::to_string(s2.userObjects) +
-              " H=" + std::to_string(s2.handles) + " MemMB=" + std::to_string(s2.privateKB / 1024) + ")");
+              " H=" + std::to_string(s2.handles) + " MemMB=" + std::to_string(s2.privateKB / 1024) + ")" + breakdown);
 }
 
 } // namespace

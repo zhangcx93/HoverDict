@@ -24,6 +24,14 @@ constexpr float kPinBtnSize = 22.0f, kPinGap = 6.0f;
 
 } // namespace
 
+void PopupWindow::invalidateOnlineMemos() {
+    senseMatchMemo_.invalidate();
+    aiHeaderMemo_.invalidate();
+    aiProviderMemo_.invalidate();
+    aiContextMemo_.invalidate();
+    aiErrorMemo_.invalidate();
+}
+
 void PopupWindow::releaseCachedLayoutsAndSurface() {
     senseBlock_.clear();
     sentenceBlock_.clear();
@@ -31,6 +39,8 @@ void PopupWindow::releaseCachedLayoutsAndSurface() {
     layAiHeader_.Reset(); layAiProvider_.Reset(); layContextMeaning_.Reset(); layAiError_.Reset();
     layParaTitle_.Reset(); layParaProvider_.Reset(); layParaCopy_.Reset(); layParaCopied_.Reset();
     layParaBody_.Reset(); layParaStatus_.Reset();
+    invalidateOnlineMemos();
+    hasPresentedFrame_ = false;
     surf_.releaseBackBuffer();
 }
 
@@ -213,88 +223,111 @@ void PopupWindow::buildOfflineLayouts() {
         onlineStartY_ = emptyHintY_ + 2.0f;
     }
     totalContentH_ = offlineContentH_;
+    ++offlineLayoutVer_;
+    senseMatchMemo_.reconcile(
+        SenseMatchKey{ offlineLayoutVer_, hasAi_ && ai_.ok, (hasAi_ && ai_.ok) ? ai_.contextMeaning : std::string{}, targetLang_ },
+        [](uint8_t&) {});
 }
 
 void PopupWindow::syncOfflineSenseMatches(bool snapImmediate) {
     if (!hasOfflineContent_ || senseBlock_.empty()) return;
-    ui::DictCardModel model = ui::buildDictCardModel(
-        dict_, targetLang_, uiLang_, expandedBlocks_, ui::DictCollapsePolicy::CompactPopup);
-    if (hasAi_ && ai_.ok) {
-        ui::applyAiSenseMatchesToCardModel(model, dict_, ai_, targetLang_);
+    const bool curHasAi = hasAi_ && ai_.ok;
+    const SenseMatchKey key{ offlineLayoutVer_, curHasAi, curHasAi ? ai_.contextMeaning : std::string{}, targetLang_ };
+    if (!senseMatchMemo_.reconcile(key, [&](uint8_t&) {
+            ui::DictCardModel model = ui::buildDictCardModel(
+                dict_, targetLang_, uiLang_, expandedBlocks_, ui::DictCollapsePolicy::CompactPopup);
+            if (curHasAi) ui::applyAiSenseMatchesToCardModel(model, dict_, ai_, targetLang_);
+            senseBlock_.applySenseMatches(model, snapImmediate);
+        }) && snapImmediate) {
+        senseBlock_.snapReelScrollToTarget();
     }
-    senseBlock_.applySenseMatches(model, snapImmediate);
 }
 
 void PopupWindow::buildOnlineLayouts() {
-    layAiHeader_.Reset(); layAiProvider_.Reset(); layContextMeaning_.Reset();
-    sentenceBlock_.clear();
-    lastSentenceAlignmentCount_ = 0;
-    sentenceSpeakerBtn_ = {};
-    sentenceBoxY_ = 0.0f;
-    if (!hasAi_ || !ai_.ok) { totalContentH_ = offlineContentH_; return; }
+    auto reconcileLay = [&](ui::MemoCell<TextMemoKey, float>& memo, ComPtr<IDWriteTextLayout>& lay,
+                            bool present, const TextMemoKey& key, IDWriteTextFormat* fmt,
+                            float maxW, float maxH, float minH, const std::function<std::wstring()>& makeText) {
+        if (!present) { if (lay || memo.valid()) { lay.Reset(); memo.invalidate(); } return; }
+        memo.reconcile(key, [&](float& h) {
+            lay.Reset();
+            const std::wstring w = makeText();
+            surf_.dwrite()->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), fmt, maxW, maxH, &lay);
+            DWRITE_TEXT_METRICS m{};
+            if (lay) lay->GetMetrics(&m);
+            h = std::max(minH, m.height);
+        });
+    };
 
-    IDWriteFactory* dw = surf_.dwrite();
+    if (!hasAi_ || !ai_.ok) {
+        reconcileLay(aiHeaderMemo_, layAiHeader_, false, {}, nullptr, 0, 0, 0, {});
+        reconcileLay(aiProviderMemo_, layAiProvider_, false, {}, nullptr, 0, 0, 0, {});
+        reconcileLay(aiContextMemo_, layContextMeaning_, false, {}, nullptr, 0, 0, 0, {});
+        sentenceBlock_.clear(); lastSentenceAlignmentCount_ = 0; sentenceSpeakerBtn_ = {}; sentenceBoxY_ = 0.0f;
+        totalContentH_ = offlineContentH_;
+        return;
+    }
+
     const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
     float y = onlineStartY_ + 12.0f;
     const bool hasSentenceBlock = !ai_.sentence.text.empty() || !ai_.translation.text.empty();
     const bool hasTranslation = !ai_.translation.text.empty() || (ai_.isPartial && !ai_.sentence.text.empty());
 
     aiHeaderY_ = y;
-    std::wstring hdr = trW(uiLang_, hasTranslation ? StrId::PopupAiHeader : StrId::PopupAiContextHeader);
-    dw->CreateTextLayout(hdr.c_str(), static_cast<UINT32>(hdr.size()), dictFmt_.section.Get(), 210.0f, 20.0f, &layAiHeader_);
-    DWRITE_TEXT_METRICS hdrM{};
-    if (layAiHeader_) layAiHeader_->GetMetrics(&hdrM);
+    reconcileLay(aiHeaderMemo_, layAiHeader_, true, TextMemoKey{ "", ui::quantizeDipKey(210.0f), uiLang_, hasTranslation },
+                 dictFmt_.section.Get(), 210.0f, 20.0f, 18.0f,
+                 [&]() { return trW(uiLang_, hasTranslation ? StrId::PopupAiHeader : StrId::PopupAiContextHeader); });
     aiHeaderMidY_ = aiHeaderY_ + ui::getOpticalMidOffset(layAiHeader_.Get(), kFontSection, 0.35f);
-
-    if (!ai_.providerLabel.empty()) {
-        std::wstring prov = utf8ToWide(ai_.providerLabel);
-        dw->CreateTextLayout(prov.c_str(), static_cast<UINT32>(prov.size()), dictFmt_.meta.Get(), 180.0f, 20.0f, &layAiProvider_);
-    }
-    y += std::max(18.0f, hdrM.height) + 8.0f;
+    reconcileLay(aiProviderMemo_, layAiProvider_, !ai_.providerLabel.empty(),
+                 TextMemoKey{ ai_.providerLabel, ui::quantizeDipKey(180.0f), uiLang_, false },
+                 dictFmt_.meta.Get(), 180.0f, 20.0f, 0.0f, [&]() { return utf8ToWide(ai_.providerLabel); });
+    y += aiHeaderMemo_.value() + 8.0f;
 
     float ctxBottomY = y;
+    reconcileLay(aiContextMemo_, layContextMeaning_, !ai_.contextMeaning.empty(),
+                 TextMemoKey{ ai_.contextMeaning, ui::quantizeDipKey(contentW), uiLang_, false },
+                 dictFmt_.def.Get(), contentW, 240.0f, kLineDef, [&]() { return utf8ToWide(ai_.contextMeaning); });
     if (!ai_.contextMeaning.empty()) {
         contextMeaningY_ = y;
-        std::wstring cm = utf8ToWide(ai_.contextMeaning);
-        dw->CreateTextLayout(cm.c_str(), static_cast<UINT32>(cm.size()), dictFmt_.def.Get(), contentW, 240.0f, &layContextMeaning_);
-        DWRITE_TEXT_METRICS m{};
-        if (layContextMeaning_) layContextMeaning_->GetMetrics(&m);
-        ctxBottomY = y + std::max(kLineDef, m.height);
+        ctxBottomY = y + aiContextMemo_.value();
         y = ctxBottomY + (hasSentenceBlock ? 12.0f : 0.0f);
     }
-    if (!hasSentenceBlock) { totalContentH_ = ctxBottomY + kPadBottom; return; }
+    if (!hasSentenceBlock) {
+        sentenceBlock_.clear(); lastSentenceAlignmentCount_ = 0; sentenceSpeakerBtn_ = {}; sentenceBoxY_ = 0.0f;
+        totalContentH_ = ctxBottomY + kPadBottom;
+        return;
+    }
 
     sentenceBoxY_ = y;
-    sentenceBlock_.build(dw, ai_.sentence, ai_.translation, dictFmt_.sentEn.Get(), dictFmt_.sentZh.Get(),
+    sentenceBlock_.build(surf_.dwrite(), ai_.sentence, ai_.translation, dictFmt_.sentEn.Get(), dictFmt_.sentZh.Get(),
                          kFontSentEn, kLineSentEn, kLineSentZh, contentW, 22.0f, 9.0f, 6.0f, ai_.alignments);
     lastSentenceAlignmentCount_ = sentenceBlock_.alignRanges.size();
-    if (!sentenceBlock_.speakerRelRect.empty()) {
-        const auto& r = sentenceBlock_.speakerRelRect;
-        sentenceSpeakerBtn_ = { kPadX + r.left, sentenceBoxY_ + r.top, kPadX + r.right, sentenceBoxY_ + r.bottom };
-    }
+    sentenceSpeakerBtn_ = sentenceBlock_.speakerRelRect.empty() ? RectF{}
+        : RectF{ kPadX + sentenceBlock_.speakerRelRect.left, sentenceBoxY_ + sentenceBlock_.speakerRelRect.top,
+                 kPadX + sentenceBlock_.speakerRelRect.right, sentenceBoxY_ + sentenceBlock_.speakerRelRect.bottom };
     totalContentH_ = sentenceBoxY_ + sentenceBlock_.boxH + kPadBottom;
 }
 
 void PopupWindow::buildAiErrorLayout() {
-    layAiError_.Reset();
-    aiErrorY_ = 0.0f;
     const bool showLoading = hasOfflineContent_ && !hasAi_ && aiPending_;
     const bool showError = hasOfflineContent_ && !hasAi_ && !aiPending_ && !aiErrorText_.empty();
     if (!showLoading && !showError) {
+        layAiError_.Reset(); aiErrorMemo_.invalidate(); aiErrorY_ = 0.0f;
         totalContentH_ = offlineContentH_;
         return;
     }
-    IDWriteFactory* dw = surf_.dwrite();
     const float contentW = placement_.cardWidthDip - kPadX * 2.0f;
     aiErrorY_ = onlineStartY_ + 10.0f;
-    std::wstring msg = showLoading
-        ? trW(uiLang_, StrId::PopupAiLoading)
-        : trFmtW(uiLang_, StrId::PopupAiErrorFmt, utf8ToWide(aiErrorText_));
-    dw->CreateTextLayout(msg.c_str(), static_cast<UINT32>(msg.size()), dictFmt_.meta.Get(),
-                         std::max(120.0f, contentW - 16.0f), 64.0f, &layAiError_);
-    DWRITE_TEXT_METRICS m{};
-    if (layAiError_) layAiError_->GetMetrics(&m);
-    totalContentH_ = aiErrorY_ + std::max(16.0f, m.height) + kPadBottom;
+    aiErrorMemo_.reconcile(TextMemoKey{ showLoading ? std::string{} : aiErrorText_, ui::quantizeDipKey(contentW), uiLang_, showLoading }, [&](float& h) {
+        layAiError_.Reset();
+        std::wstring msg = showLoading ? trW(uiLang_, StrId::PopupAiLoading)
+                                       : trFmtW(uiLang_, StrId::PopupAiErrorFmt, utf8ToWide(aiErrorText_));
+        surf_.dwrite()->CreateTextLayout(msg.c_str(), static_cast<UINT32>(msg.size()), dictFmt_.meta.Get(),
+                                         std::max(120.0f, contentW - 16.0f), 64.0f, &layAiError_);
+        DWRITE_TEXT_METRICS m{};
+        if (layAiError_) layAiError_->GetMetrics(&m);
+        h = std::max(16.0f, m.height);
+    });
+    totalContentH_ = aiErrorY_ + aiErrorMemo_.value() + kPadBottom;
 }
 
 void PopupWindow::buildParagraphLayouts() {
@@ -742,10 +775,13 @@ void PopupWindow::renderFrame(bool isRetry) {
 
     BYTE alphaByte = static_cast<BYTE>(std::round(255.0f * std::max(0.05f, fadeAlpha_)));
     if (!surf_.endDrawToLayeredWindow(hwnd_, { placement_.surfaceLeftPx, placement_.surfaceTopPx }, alphaByte)) {
+        hasPresentedFrame_ = false;
         if (!isRetry) {
             logWarn("PopupWindow: D2DERR_RECREATE_TARGET — recreating surface");
             renderFrame(true);
         }
+    } else {
+        hasPresentedFrame_ = true;
     }
 }
 

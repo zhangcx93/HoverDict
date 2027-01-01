@@ -138,6 +138,7 @@ void OnboardingWindow::syncRuntimeState(const AppConfig& liveCfg) {
 }
 
 void OnboardingWindow::close() {
+    cloudTestSlot_.cancel();
     if (dictDlg_) {
         dictDlg_->close();
         asyncTasks_.adoptFrom(dictDlg_->taskGroup());
@@ -255,6 +256,7 @@ void OnboardingWindow::positionNativeEdits() {
 void OnboardingWindow::applyOfficialCloudKeyFromEdit() {
     if (!edCloudKey_) return;
     const std::string key = trimAscii(ui::getEditTextUtf8(edCloudKey_));
+    cloudTestSlot_.cancel();
     cloudTestStatus_.clear();
     cloudTestStatusKind_ = 0;
     setCloudApiKeyForMode(workingCfg_.ai, cloudOfficialMode_, key);
@@ -313,37 +315,30 @@ void OnboardingWindow::triggerOfficialCloudTest() {
     const std::string md = spec.primaryModel;
     const std::string trMd = spec.fastPipeline ? std::string(spec.translateModel) : std::string{};
     const std::string decMd = spec.fastPipeline ? std::string(spec.decisionModel) : std::string{};
-    const uint64_t reqGen = ++cloudTestGen_;
-
-    asyncTasks_.spawn([mb, reqGen, ep, md, key, trMd, decMd]() {
+    auto lease = cloudTestSlot_.restart(mb->cancelFlag());
+    asyncTasks_.spawn([mb, lease, ep, md, key, trMd, decMd]() {
         std::string msgStr;
-        bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag(), 15000);
-        if (ok && !trMd.empty() && trMd != md && !mb->isCancelled()) {
+        bool ok = AiClient::testConnection(ep, md, key, msgStr, lease.flag(), 15000);
+        if (ok && !trMd.empty() && trMd != md && !lease.isCancelled()) {
             std::string trMsg;
-            if (!AiClient::testConnection(ep, trMd, key, trMsg, mb->cancelFlag(), 15000)) {
-                ok = false;
-                msgStr = "Primary OK, translator " + trMsg;
-            } else {
-                msgStr += " \xC2\xB7 Translate OK";
-            }
+            if (!AiClient::testConnection(ep, trMd, key, trMsg, lease.flag(), 15000)) {
+                ok = false; msgStr = "Primary OK, translator " + trMsg;
+            } else msgStr += " \xC2\xB7 Translate OK";
         }
         const bool distinctDec = !decMd.empty() &&
             (isGeminiDecisionsTarget(ep, decMd) || isBailianDecisionsTarget(ep, decMd) ||
              (decMd != md && decMd != trMd));
-        if (ok && distinctDec && !mb->isCancelled()) {
+        if (ok && distinctDec && !lease.isCancelled()) {
             std::string decMsg;
-            if (!testDecisionConnection(ep, decMd, key, decMsg, mb->cancelFlag(), 10000)) {
-                ok = false;
-                msgStr = "Primary OK, decision " + decMsg;
-            } else {
-                msgStr += " \xC2\xB7 Decision OK";
-            }
+            if (!testDecisionConnection(ep, decMd, key, decMsg, lease.flag(), 10000)) {
+                ok = false; msgStr = "Primary OK, decision " + decMsg;
+            } else msgStr += " \xC2\xB7 Decision OK";
         }
-        if (mb->isCancelled()) return;
+        if (lease.isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::CloudTest;
         m.ok = ok;
-        m.reqGen = reqGen;
+        m.reqGen = lease.gen;
         m.text = std::move(msgStr);
         mb->post(std::move(m));
     });
@@ -397,7 +392,7 @@ void OnboardingWindow::drainAsyncMailbox() {
                 refreshInstalledAssetsAsync();
             }
         } else if (m.type == AsyncMsg::Type::CloudTest) {
-            if (m.reqGen == cloudTestGen_) {
+            if (cloudTestSlot_.isCurrent(m.reqGen)) {
                 cloudTestStatus_ = utf8ToWide(m.text);
                 cloudTestStatusKind_ = m.ok ? 2 : 3;
             }
@@ -582,6 +577,7 @@ void OnboardingWindow::handleClick(const HitRegion& hit) {
                 : (hit.kind == HitKind::CloudModeBailian ? CloudApiMode::BailianOfficial
                                                          : CloudApiMode::OpenAiOfficial);
             if (nextMode != cloudOfficialMode_) {
+                cloudTestSlot_.cancel();
                 if (edCloudKey_) {
                     setCloudApiKeyForMode(workingCfg_.ai, cloudOfficialMode_, trimAscii(ui::getEditTextUtf8(edCloudKey_)));
                 }

@@ -31,7 +31,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
         layoutDirty_ = false;
         pendingResizeLayout_ = false;
         rebuildChromeAndTextLayouts(/*viewportOnly=*/fastResizing, /*snapScrollImmediate=*/wasResize);
-        if (state_.isScrollMoving() && !animTimerRunning_) {
+        if (state_.isScrollMoving() && !frameDriver_.isAnimating()) {
             startAnimTimer();
         }
     }
@@ -350,13 +350,14 @@ void CaptionWindow::renderFrame(bool isRetry) {
         telemetry_.blocks.clear();
         if (!errorBannerContent_.visible) {
             ensureStatusTextLayout(vp.width());
-            if (statusLayout_.layout) {
-                const float sy = std::max(vp.top, vp.bottom - 4.0f - statusLayout_.heightDip);
+            const auto& stLay = statusLayout_.value();
+            if (stLay.layout) {
+                const float sy = std::max(vp.top, vp.bottom - 4.0f - stLay.heightDip);
                 if (transMix > 0.05f) {
                     ID2D1Brush* stSh = brushA(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.90f * transMix));
                     static constexpr float kOffsets[4][2] = { {-1.1f, 0.0f}, {1.1f, 0.0f}, {0.0f, -1.1f}, {0.0f, 1.5f} };
                     for (const auto& o : kOffsets) {
-                        rt->DrawTextLayout(D2D1::Point2F(vp.left + o[0], sy + o[1]), statusLayout_.layout.Get(), stSh);
+                        rt->DrawTextLayout(D2D1::Point2F(vp.left + o[0], sy + o[1]), stLay.layout.Get(), stSh);
                     }
                 }
                 const D2D1_COLOR_F cardStCol = state_.displayedSnapshot.isErrorStatus
@@ -365,7 +366,7 @@ void CaptionWindow::renderFrame(bool isRetry) {
                 const D2D1_COLOR_F transStCol = state_.displayedSnapshot.isErrorStatus
                     ? D2D1::ColorF(1.0f, 0.86f, 0.38f, 1.0f)
                     : D2D1::ColorF(transStyle_.textColor.r, transStyle_.textColor.g, transStyle_.textColor.b, 1.0f);
-                rt->DrawTextLayout(D2D1::Point2F(vp.left, sy), statusLayout_.layout.Get(),
+                rt->DrawTextLayout(D2D1::Point2F(vp.left, sy), stLay.layout.Get(),
                                    brushA(lerpColorF(cardStCol, transStCol, transMix)));
             }
         }
@@ -911,11 +912,12 @@ void CaptionWindow::renderFrame(bool isRetry) {
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(er.left + 10.5f, textMidY), 2.8f, 2.8f), brushA(eDot));
 
         ensureErrorTextLayout(chrome_.errorTextDip.width());
-        if (errorTextLayout_.layout) {
+        const auto& errLay = errorTextLayout_.value();
+        if (errLay.layout) {
             const auto& tr = chrome_.errorTextDip;
-            const float ty = (tr.top - 0.5f) + ((tr.height() + 0.5f) - errorTextLayout_.heightDip) * 0.5f;
+            const float ty = (tr.top - 0.5f) + ((tr.height() + 0.5f) - errLay.heightDip) * 0.5f;
             rt->PushAxisAlignedClip(D2D1::RectF(tr.left, tr.top, tr.right, tr.bottom), D2D1_ANTIALIAS_MODE_ALIASED);
-            rt->DrawTextLayout(D2D1::Point2F(tr.left, ty), errorTextLayout_.layout.Get(), brushA(eFg));
+            rt->DrawTextLayout(D2D1::Point2F(tr.left, ty), errLay.layout.Get(), brushA(eFg));
             rt->PopAxisAlignedClip();
         }
 

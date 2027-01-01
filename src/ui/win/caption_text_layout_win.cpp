@@ -25,41 +25,28 @@ uint32_t utf8ByteToUtf16Index(const std::vector<size_t>& u16ToU8, size_t u8Byte)
 }
 
 template <typename SlotT>
-void buildUnwrappedStaticLayout(IDWriteFactory* dw,
-                                IDWriteTextFormat* tf,
-                                const std::string& utf8,
-                                float maxW,
-                                int fontPt,
-                                UiLang lang,
-                                float& outWidthDip,
-                                float minWidthFloor,
-                                SlotT& outSlot) {
-    outSlot.utf8 = utf8;
-    outSlot.maxWidthDip = maxW;
-    outSlot.fontPt = fontPt;
-    outSlot.uiLang = lang;
-    outSlot.layout.Reset();
-    outSlot.widthDip = 0.0f;
-    outSlot.heightDip = 0.0f;
-    if (!dw || !tf || utf8.empty()) {
-        outWidthDip = minWidthFloor;
-        return;
-    }
+void buildStaticTextLayout(IDWriteFactory* dw, IDWriteTextFormat* tf, const std::string& utf8,
+                           float maxW, float maxH, bool noWrap, bool ellipsis, bool ceilW, SlotT& outSlot) {
+    outSlot = SlotT{};
+    if (!dw || !tf || utf8.empty()) return;
     const std::wstring w = utf8ToWide(utf8);
-    if (w.empty()) {
-        outWidthDip = minWidthFloor;
-        return;
-    }
-    if (SUCCEEDED(dw->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()),
-                                       tf, std::max(32.0f, maxW), 48.0f, &outSlot.layout)) &&
+    if (w.empty()) return;
+    if (SUCCEEDED(dw->CreateTextLayout(w.c_str(), static_cast<UINT32>(w.size()), tf, maxW, maxH, &outSlot.layout)) &&
         outSlot.layout) {
-        outSlot.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (noWrap) outSlot.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (ellipsis) ui::applyEllipsisTrimming(dw, tf, outSlot.layout.Get());
         DWRITE_TEXT_METRICS tm{};
         if (SUCCEEDED(outSlot.layout->GetMetrics(&tm))) {
-            outSlot.widthDip = std::ceil(tm.widthIncludingTrailingWhitespace);
+            outSlot.widthDip = ceilW ? std::ceil(tm.widthIncludingTrailingWhitespace) : tm.widthIncludingTrailingWhitespace;
             outSlot.heightDip = tm.height;
         }
     }
+}
+
+template <typename SlotT>
+void buildUnwrappedStaticLayout(IDWriteFactory* dw, IDWriteTextFormat* tf, const std::string& utf8,
+                                float maxW, int, UiLang, float& outWidthDip, float minWidthFloor, SlotT& outSlot) {
+    buildStaticTextLayout(dw, tf, utf8, std::max(32.0f, maxW), 48.0f, true, false, true, outSlot);
     outWidthDip = std::max(minWidthFloor, outSlot.widthDip);
 }
 
@@ -71,8 +58,8 @@ void CaptionWindow::resetTextAndRenderCaches() {
     lineLayoutCache_.clear();
     lineBitmapCache_.clear();
     for (auto& slot : toolbarLabelLayouts_) slot = CachedStaticTextLayout{};
-    statusLayout_ = CachedStaticTextLayout{};
-    errorTextLayout_ = CachedStaticTextLayout{};
+    statusLayout_.invalidate();
+    errorTextLayout_.invalidate();
     toolbarMeasureValid_ = false;
     scratchBrushA_.Reset();
     scratchBrushB_.Reset();
@@ -340,78 +327,20 @@ void CaptionWindow::rebuildCaptionTextFormats() {
 
 void CaptionWindow::ensureStatusTextLayout(float maxWidthDip) {
     const std::string& st = state_.displayedSnapshot.statusText;
-    if (st.empty()) {
-        statusLayout_ = CachedStaticTextLayout{};
-        return;
-    }
+    if (st.empty()) { statusLayout_.invalidate(); return; }
     const float clampedW = std::max(80.0f, maxWidthDip);
-    if (statusLayout_.layout &&
-        statusLayout_.utf8 == st &&
-        std::fabs(statusLayout_.maxWidthDip - clampedW) < 0.5f &&
-        statusLayout_.fontPt == builtFontSizePt_ &&
-        statusLayout_.uiLang == builtUiLang_) {
-        return;
-    }
-    statusLayout_.utf8 = st;
-    statusLayout_.maxWidthDip = clampedW;
-    statusLayout_.fontPt = builtFontSizePt_;
-    statusLayout_.uiLang = builtUiLang_;
-    statusLayout_.layout.Reset();
-    statusLayout_.widthDip = 0.0f;
-    statusLayout_.heightDip = 0.0f;
-
-    IDWriteFactory* dw = surf_.dwrite();
-    if (!dw || !fmtStatus_) return;
-    const std::wstring ws = utf8ToWide(st);
-    if (ws.empty()) return;
-    if (SUCCEEDED(dw->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()),
-                                       fmtStatus_.Get(), clampedW, 400.0f, &statusLayout_.layout)) &&
-        statusLayout_.layout) {
-        DWRITE_TEXT_METRICS tm{};
-        if (SUCCEEDED(statusLayout_.layout->GetMetrics(&tm))) {
-            statusLayout_.widthDip = tm.widthIncludingTrailingWhitespace;
-            statusLayout_.heightDip = tm.height;
-        }
-    }
+    statusLayout_.reconcile({ st, ui::quantizeDipKey(clampedW), builtFontSizePt_, builtUiLang_ }, [&](CachedStaticTextLayout& v) {
+        buildStaticTextLayout(surf_.dwrite(), fmtStatus_.Get(), st, clampedW, 400.0f, false, false, false, v);
+    });
 }
 
 void CaptionWindow::ensureErrorTextLayout(float maxWidthDip) {
     const std::string& txt = errorBannerContent_.text;
-    if (!errorBannerContent_.visible || txt.empty()) {
-        errorTextLayout_ = CachedStaticTextLayout{};
-        return;
-    }
+    if (!errorBannerContent_.visible || txt.empty()) { errorTextLayout_.invalidate(); return; }
     const float clampedW = std::max(24.0f, maxWidthDip);
-    if (errorTextLayout_.layout &&
-        errorTextLayout_.utf8 == txt &&
-        std::fabs(errorTextLayout_.maxWidthDip - clampedW) < 0.5f &&
-        errorTextLayout_.fontPt == builtFontSizePt_ &&
-        errorTextLayout_.uiLang == builtUiLang_) {
-        return;
-    }
-    errorTextLayout_.utf8 = txt;
-    errorTextLayout_.maxWidthDip = clampedW;
-    errorTextLayout_.fontPt = builtFontSizePt_;
-    errorTextLayout_.uiLang = builtUiLang_;
-    errorTextLayout_.layout.Reset();
-    errorTextLayout_.widthDip = 0.0f;
-    errorTextLayout_.heightDip = 0.0f;
-
-    IDWriteFactory* dw = surf_.dwrite();
-    if (!dw || !fmtToolbar_) return;
-    const std::wstring ws = utf8ToWide(txt);
-    if (ws.empty()) return;
-    if (SUCCEEDED(dw->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()),
-                                       fmtToolbar_.Get(), clampedW, 24.0f, &errorTextLayout_.layout)) &&
-        errorTextLayout_.layout) {
-        errorTextLayout_.layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        ui::applyEllipsisTrimming(dw, fmtToolbar_.Get(), errorTextLayout_.layout.Get());
-        DWRITE_TEXT_METRICS tm{};
-        if (SUCCEEDED(errorTextLayout_.layout->GetMetrics(&tm))) {
-            errorTextLayout_.widthDip = tm.widthIncludingTrailingWhitespace;
-            errorTextLayout_.heightDip = tm.height;
-        }
-    }
+    errorTextLayout_.reconcile({ txt, ui::quantizeDipKey(clampedW), builtFontSizePt_, builtUiLang_ }, [&](CachedStaticTextLayout& v) {
+        buildStaticTextLayout(surf_.dwrite(), fmtToolbar_.Get(), txt, clampedW, 24.0f, true, true, false, v);
+    });
 }
 
 void CaptionWindow::rebuildChromeAndTextLayouts(bool viewportOnly, bool snapScrollImmediate) {
@@ -777,8 +706,8 @@ void CaptionWindow::applyConfig(const AppConfig& cfg) {
         lineLayoutCache_.clear();
         lineBitmapCache_.clear();
         for (auto& slot : activeLineSurfs_) slot.reset();
-        statusLayout_ = CachedStaticTextLayout{};
-        errorTextLayout_ = CachedStaticTextLayout{};
+        statusLayout_.invalidate();
+        errorTextLayout_.invalidate();
         toolbarMeasureValid_ = false;
         rebuildCaptionTextFormats();
         if (visible_) {
@@ -852,9 +781,7 @@ void CaptionWindow::applyDisplayOrDpiChange(UINT explicitDpi, const RECT* sugges
     if (visible_ && !minimized_) {
         SetWindowPos(hwnd_, nullptr, winLeftPx_, winTopPx_, winWPx_, winHPx_,
                      SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
-        if (vsyncReady_) {
-            vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
-        }
+        frameDriver_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
         rebuildChromeAndTextLayouts(/*viewportOnly=*/isActivelyResizing(),
                                     /*snapScrollImmediate=*/state_.pinnedToLive);
         renderFrame();

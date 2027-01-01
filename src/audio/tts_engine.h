@@ -4,6 +4,7 @@
 #include "audio/tts_lang.h"
 #include "audio/tts_local.h"
 #include "audio/tts_voices.h"
+#include "common/cancel_signal.h"
 #include "common/types.h"
 #include <atomic>
 #include <condition_variable>
@@ -54,6 +55,10 @@ public:
     void unloadLocalRuntimeAsync();
     void unloadLocalRuntimeBlocking();
     bool isLocalRuntimeRunning() const;
+    uint64_t nextLocalIdleUnloadDeadlineMs(uint64_t nowMs = 0,
+                                           uint64_t idleTimeoutMs = LocalTtsRuntime::kDefaultIdleUnloadMs) const {
+        return localRuntime_ ? localRuntime_->nextIdleUnloadDeadlineMs(nowMs, idleTimeoutMs) : 0;
+    }
     // Queues `text` (with optional contextual/LLM `langHint`, e.g. "ja", "ko", "fr", "de", "zh-CN")
     // for async synthesis/playback and returns its monotonic generation ID (0 if empty or not running).
     uint64_t speakAsync(const std::string& text, const std::string& langHint = {});
@@ -88,7 +93,7 @@ private:
     bool unloadLocalRequested_ = false;
     uint64_t idleUnloadCheckNowMs_ = 0;
     uint64_t idleUnloadTimeoutMs_ = LocalTtsRuntime::kDefaultIdleUnloadMs;
-    std::shared_ptr<std::atomic<bool>> activeCancel_;
+    LatestCancelSlot activeCancel_;
     std::thread worker_;
 #endif
 };

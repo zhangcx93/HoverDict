@@ -170,8 +170,11 @@ void BilingualSentenceBlock::clear() {
     enWide.clear(); zhWide.clear();
     enHl.clear(); zhHl.clear();
     alignRanges.clear();
+    srcMemo_.invalidate();
+    trMemo_.invalidate();
+    alignMemo_.invalidate();
     srcIsCjk = trIsCjk = false;
-    enRelY = zhRelY = boxH = 0.0f;
+    enRelY = zhRelY = enH_ = zhH_ = enOptMid_ = boxH = 0.0f;
     speakerRelRect = {};
 }
 
@@ -181,64 +184,79 @@ bool BilingualSentenceBlock::build(IDWriteFactory* dwrite, const HighlightedText
                                    float fontSentEn, float lineSentEn, float lineSentZh,
                                    float boxW, float spkSize, float spkRightInset, float spkGap,
                                    const std::vector<WordAlignment>& alignments) {
-    clear();
-    if (!dwrite || (sentence.text.empty() && translation.text.empty())) return false;
+    if (!dwrite || (sentence.text.empty() && translation.text.empty())) {
+        clear();
+        return false;
+    }
 
     const float innerW = boxW - kSentenceBoxPadX * 2.0f;
     float innerY = kSentenceBoxPadY;
     const bool hasEn = !sentence.text.empty(), hasZh = !translation.text.empty();
 
+    auto reconcileSide = [&](bool present, const HighlightedText& src, float maxW, float fallbackH,
+                             MemoCell<SideKey>& memo, ComPtr<IDWriteTextLayout>& lay, std::wstring& wide,
+                             std::vector<HighlightRange16>& hl, bool& isCjk, float& outH, float* outOptMid) {
+        if (!present) {
+            if (lay || memo.valid()) {
+                lay.Reset(); wide.clear(); hl.clear(); memo.invalidate();
+                isCjk = false; outH = 0.0f; if (outOptMid) *outOptMid = 0.0f;
+            }
+            return;
+        }
+        memo.reconcile(SideKey{ src.text, src.highlights, quantizeDipKey(maxW), fmtSentEn, fmtSentZh }, [&](uint8_t&) {
+            lay.Reset();
+            isCjk = isCjkDominantUtf8(src.text);
+            wide = utf8ToWide(src.text);
+            dwrite->CreateTextLayout(wide.c_str(), static_cast<UINT32>(wide.size()),
+                                     isCjk ? fmtSentZh : fmtSentEn, maxW, 600.0f, &lay);
+            hl = buildCleanHighlightRanges16(src.text, src.highlights);
+            outH = fallbackH > 0.0f ? (isCjk ? lineSentZh : fallbackH) : 0.0f;
+            if (lay) {
+                for (const auto& r : hl) lay->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, { r.start, r.length });
+                DWRITE_TEXT_METRICS m{};
+                lay->GetMetrics(&m);
+                outH = m.height;
+            }
+            if (outOptMid) *outOptMid = getOpticalMidOffset(lay.Get(), fontSentEn, 0.35f);
+        });
+    };
+
+    const float spkRight = boxW - spkRightInset, spkLeft = spkRight - spkSize;
+    reconcileSide(hasEn, sentence, std::max(120.0f, (spkLeft - spkGap) - kSentenceBoxPadX), lineSentEn,
+                  srcMemo_, enLay, enWide, enHl, srcIsCjk, enH_, &enOptMid_);
     if (hasEn) {
         enRelY = innerY;
-        const float spkRight = boxW - spkRightInset;
-        const float spkLeft = spkRight - spkSize;
-        const float enMaxW = std::max(120.0f, (spkLeft - spkGap) - kSentenceBoxPadX);
-        srcIsCjk = isCjkDominantUtf8(sentence.text);
-        enWide = utf8ToWide(sentence.text);
-        dwrite->CreateTextLayout(enWide.c_str(), static_cast<UINT32>(enWide.size()),
-                                 srcIsCjk ? fmtSentZh : fmtSentEn, enMaxW, 600.0f, &enLay);
-        enHl = buildCleanHighlightRanges16(sentence.text, sentence.highlights);
-        float enH = srcIsCjk ? lineSentZh : lineSentEn;
-        if (enLay) {
-            for (const auto& r : enHl) enLay->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, { r.start, r.length });
-            DWRITE_TEXT_METRICS m{};
-            enLay->GetMetrics(&m);
-            enH = m.height;
-        }
-        float enMidY = enRelY + getOpticalMidOffset(enLay.Get(), fontSentEn, 0.35f);
+        const float enMidY = enRelY + enOptMid_;
         speakerRelRect = { spkLeft, enMidY - spkSize * 0.5f, spkRight, enMidY + spkSize * 0.5f };
-        innerY = std::max(enRelY + enH, speakerRelRect.bottom);
-        if (hasZh) innerY += 10.0f;
+        innerY = std::max(enRelY + enH_, speakerRelRect.bottom) + (hasZh ? 10.0f : 0.0f);
+    } else {
+        enRelY = 0.0f; speakerRelRect = {};
     }
 
-    if (hasZh) {
-        zhRelY = innerY;
-        trIsCjk = isCjkDominantUtf8(translation.text);
-        zhWide = utf8ToWide(translation.text);
-        dwrite->CreateTextLayout(zhWide.c_str(), static_cast<UINT32>(zhWide.size()),
-                                 trIsCjk ? fmtSentZh : fmtSentEn, innerW, 600.0f, &zhLay);
-        zhHl = buildCleanHighlightRanges16(translation.text, translation.highlights);
-        if (zhLay) {
-            for (const auto& r : zhHl) zhLay->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, { r.start, r.length });
-            DWRITE_TEXT_METRICS m{};
-            zhLay->GetMetrics(&m);
-            innerY += m.height;
-        }
-    }
+    reconcileSide(hasZh, translation, innerW, 0.0f, trMemo_, zhLay, zhWide, zhHl, trIsCjk, zhH_, nullptr);
+    zhRelY = hasZh ? innerY : 0.0f;
+    if (hasZh) innerY += zhH_;
 
     if (hasEn && hasZh && !alignments.empty()) {
-        alignRanges.reserve(alignments.size());
-        for (const auto& a : alignments) {
-            AlignmentRange16 ar;
-            ar.srcRanges = buildCleanHighlightRanges16(sentence.text, a.sourceSpans);
-            ar.trRanges = buildCleanHighlightRanges16(translation.text, a.translationSpans);
-            if (ar.srcRanges.empty() || ar.trRanges.empty()) continue;
-            ar.srcSpeakText = extractCleanSpeakText(sentence.text, a.sourceSpans, srcIsCjk);
-            ar.trSpeakText = extractCleanSpeakText(translation.text, a.translationSpans, trIsCjk);
-            if (!ar.srcSpeakText.empty() || !ar.trSpeakText.empty()) {
-                alignRanges.push_back(std::move(ar));
+        const AlignKey alignKey{ srcMemo_.version(), trMemo_.version(), alignments };
+        alignMemo_.reconcile(alignKey, [&](uint8_t&) {
+            alignRanges.clear();
+            alignRanges.reserve(alignments.size());
+            for (const auto& a : alignments) {
+                AlignmentRange16 ar;
+                ar.srcRanges = buildCleanHighlightRanges16(sentence.text, a.sourceSpans);
+                ar.trRanges = buildCleanHighlightRanges16(translation.text, a.translationSpans);
+                if (ar.srcRanges.empty() || ar.trRanges.empty()) continue;
+                ar.srcSpeakText = extractCleanSpeakText(sentence.text, a.sourceSpans, srcIsCjk);
+                ar.trSpeakText = extractCleanSpeakText(translation.text, a.translationSpans, trIsCjk);
+                if (!ar.srcSpeakText.empty() || !ar.trSpeakText.empty()) {
+                    alignRanges.push_back(std::move(ar));
+                }
             }
-        }
+        });
+    } else if (!alignRanges.empty() || alignMemo_.valid()) {
+        alignRanges.clear();
+        alignMemo_.invalidate();
     }
 
     boxH = innerY + kSentenceBoxPadY;

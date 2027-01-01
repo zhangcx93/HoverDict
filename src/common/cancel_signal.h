@@ -111,4 +111,83 @@ private:
     std::shared_ptr<detail::CancelWatchNode> node_;
 };
 
+// Thread-safe latest-wins cancellation slot (AbortController + switchMap equivalent).
+// Starting a new operation, cancelling, or destroying the slot atomically cancels any
+// superseded task via `signalCancel()` outside its lock and advances the generation token.
+class LatestCancelSlot {
+public:
+    struct Lease {
+        uint64_t gen = 0;
+        std::shared_ptr<std::atomic<bool>> cancel;
+        const std::atomic<bool>* flag() const { return cancel.get(); }
+        bool isCancelled() const { return !cancel || cancel->load(std::memory_order_acquire); }
+    };
+
+    LatestCancelSlot() = default;
+    ~LatestCancelSlot() { cancel(); }
+
+    LatestCancelSlot(const LatestCancelSlot&) = delete;
+    LatestCancelSlot& operator=(const LatestCancelSlot&) = delete;
+
+    Lease restart(const std::atomic<bool>* parentFlag = nullptr) {
+        auto next = std::make_shared<std::atomic<bool>>(false);
+        std::shared_ptr<ScopedCancelWatch> nextWatch;
+        if (parentFlag) {
+            nextWatch = std::make_shared<ScopedCancelWatch>(parentFlag, [next]() {
+                if (!next->load(std::memory_order_acquire)) signalCancel(*next);
+            });
+        }
+        std::shared_ptr<std::atomic<bool>> prev;
+        std::shared_ptr<ScopedCancelWatch> prevWatch;
+        uint64_t nextGen = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            prev = std::move(active_);
+            prevWatch = std::move(parentWatch_);
+            active_ = next;
+            parentWatch_ = std::move(nextWatch);
+            nextGen = ++gen_;
+        }
+        prevWatch.reset();
+        if (prev) signalCancel(*prev);
+        return Lease{ nextGen, std::move(next) };
+    }
+
+    uint64_t cancel() {
+        std::shared_ptr<std::atomic<bool>> prev;
+        std::shared_ptr<ScopedCancelWatch> prevWatch;
+        uint64_t nextGen = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            prev = std::move(active_);
+            prevWatch = std::move(parentWatch_);
+            nextGen = ++gen_;
+        }
+        prevWatch.reset();
+        if (prev) signalCancel(*prev);
+        return nextGen;
+    }
+
+    std::shared_ptr<std::atomic<bool>> currentFlag() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return active_;
+    }
+
+    uint64_t currentGen() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return gen_;
+    }
+
+    bool isCurrent(uint64_t gen) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return gen != 0 && gen == gen_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    uint64_t gen_ = 0;
+    std::shared_ptr<std::atomic<bool>> active_;
+    std::shared_ptr<ScopedCancelWatch> parentWatch_;
+};
+
 } // namespace hoverdict

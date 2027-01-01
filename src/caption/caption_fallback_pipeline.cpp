@@ -162,15 +162,7 @@ bool CaptionFallbackPipeline::coalesceQueuedAudioChunk(SpeechAudioChunk& tail,
     return true;
 }
 
-CaptionFallbackPipeline::CaptionFallbackPipeline() {
-    decodeCancel_ = std::make_shared<std::atomic<bool>>(false);
-}
-
-void CaptionFallbackPipeline::rotateQueueEpochLocked() {
-    ++queueEpoch_;
-    if (decodeCancel_) signalCancel(*decodeCancel_);
-    decodeCancel_ = std::make_shared<std::atomic<bool>>(false);
-}
+CaptionFallbackPipeline::CaptionFallbackPipeline() = default;
 
 bool CaptionFallbackPipeline::isChunkEpochCurrent(uint64_t gen, uint64_t epoch) const {
     std::lock_guard<std::mutex> lk(queueMu_);
@@ -311,11 +303,13 @@ void CaptionFallbackPipeline::flushVadToQueue() {
 
 void CaptionFallbackPipeline::resetQueueSession(uint64_t newGen, bool keepSessionActive) {
     resetVad();
+    if (keepSessionActive) decodeCancel_.restart();
+    else decodeCancel_.cancel();
     {
         std::lock_guard<std::mutex> lk(queueMu_);
         sessionActive_ = keepSessionActive;
         activeQueueGen_ = newGen;
-        rotateQueueEpochLocked();
+        ++queueEpoch_;
         chunkQueue_.clear();
         latestAllocatedSegId_ = omniAccumSegId_ = 0;
         omniAccumPcm_.clear();
@@ -337,13 +331,17 @@ void CaptionFallbackPipeline::shutdownBlocking() {
 
 void CaptionFallbackPipeline::shutdownWorkers() {
     {
-        std::unique_lock<std::mutex> lk(queueMu_);
+        std::lock_guard<std::mutex> lk(queueMu_);
         workerExit_ = true;
         sessionActive_ = false;
-        rotateQueueEpochLocked();
+        ++queueEpoch_;
         chunkQueue_.clear();
         omniAccumSegId_ = 0;
         omniAccumPcm_.clear();
+    }
+    decodeCancel_.cancel();
+    {
+        std::unique_lock<std::mutex> lk(queueMu_);
         queueCv_.notify_all();
         idleCv_.wait(lk, [&]() { return !slotLive_[0] && !slotLive_[1]; });
     }
@@ -402,7 +400,7 @@ void CaptionFallbackPipeline::workerLoop(size_t workerIdx) {
                     chunk = std::move(q.chunk);
                     chunkGen = q.gen;
                     chunkEpoch = q.epoch;
-                    chunkDecodeCancel = decodeCancel_;
+                    chunkDecodeCancel = decodeCancel_.currentFlag();
                     hadPeerOwningLatest = peerOwnsLatestTurnLocked(workerIdx);
                     workerPreparingTurn_[workerIdx] = true;
                     ++busyWorkers_;

@@ -258,6 +258,8 @@ void testNonBlockingUiSourceInvariants() {
         { "D2D1_RENDER_TARGET_TYPE_HARDWARE", nullptr,            "UI DC render targets must never create hardware D3D/DXGI devices on UI thread" },
         { "D3D11CreateDevice",                nullptr,            "D3D11 device creation is forbidden in src/ui/win/ (stalls UI/DWM during Vulkan load)" },
         { "CreateDCRenderTarget(",            "design_system.cpp","Route all UI DCRenderTarget creation through ui::createUiDCRenderTarget" },
+        { "SetTimer(",                        nullptr,            "Direct SetTimer is forbidden in src/ui/win/; use platform::win32::WindowFrameDriver" },
+        { "VsyncFramePacer",                  nullptr,            "Direct VsyncFramePacer is forbidden in src/ui/win/; use platform::win32::WindowFrameDriver" },
         { "WaitForSingleObject(",             nullptr,            "Synchronous WaitForSingleObject is forbidden in src/ui/win/" },
         { "Sleep(",                           nullptr,            "Synchronous Sleep is forbidden in src/ui/win/" },
         { "stopManagedLlama(",                nullptr,            "Managed llama-server shutdown must run off the UI thread" },
@@ -280,28 +282,59 @@ void testNonBlockingUiSourceInvariants() {
     };
     checkRules(uiWinFiles, winUiRules, sizeof(winUiRules) / sizeof(winUiRules[0]), "Win32 UI non-blocking");
 
-    for (const auto& path : uiWinFiles) {
+    // Zero short-timeout WaitForSingleObject(<50ms) polling loops in Win32 audio/HTTP backends
+    std::vector<std::filesystem::path> winIoFiles;
+    collectSourceFilesRecursive(srcRoot / "audio" / "win", winIoFiles);
+    collectSourceFilesRecursive(srcRoot / "ai" / "win", winIoFiles);
+    for (const auto& path : winIoFiles) {
         const std::string code = stripCppComments(readFileUtf8(path));
         const std::string baseName = pathToUtf8(path.filename());
-        for (size_t pos = 0; (pos = code.find("SetTimer(", pos)) != std::string::npos; ) {
-            pos += 9;
+        for (size_t pos = 0; (pos = code.find("WaitForSingleObject(", pos)) != std::string::npos; ) {
+            pos += 20;
             int depth = 1, commaIdx = 0;
-            std::string thirdArg;
+            std::string secondArg;
             for (size_t i = pos; i < code.size() && depth > 0; ++i) {
                 const char c = code[i];
                 if (c == '(') ++depth;
                 else if (c == ')') --depth;
                 else if (c == ',' && depth == 1) ++commaIdx;
-                else if (depth == 1 && commaIdx == 2) thirdArg.push_back(c);
+                else if (depth == 1 && commaIdx == 1) secondArg.push_back(c);
             }
-            const std::string trimmed = trimAscii(thirdArg);
+            const std::string trimmed = trimAscii(secondArg);
             if (!trimmed.empty() && std::isdigit(static_cast<unsigned char>(trimmed[0]))) {
                 const long msVal = std::strtol(trimmed.c_str(), nullptr, 10);
                 if (msVal > 0 && msVal < 50) {
-                    std::cerr << "[FAIL] Win32 UI native-Hz invariant violated in " << baseName
-                              << ": hardcoded SetTimer interval " << msVal << "ms (<50ms animation cap)\n";
+                    std::cerr << "[FAIL] Event-driven kernel-wait invariant violated in " << baseName
+                              << ": polling WaitForSingleObject timeout " << msVal << "ms (<50ms)\n";
                     ++gFailures;
                 }
+            }
+        }
+    }
+
+    // Zero raw `cancel*->store(true` bypasses outside `cancel_signal.h` in async/UI/network layers
+    const char* cancelCheckedDirs[] = { "ai", "audio", "caption", "app", "common", "ui" };
+    std::vector<std::filesystem::path> cancelCheckedFiles;
+    for (const char* d : cancelCheckedDirs) collectSourceFilesRecursive(srcRoot / d, cancelCheckedFiles, false, false, true);
+    for (const auto& path : cancelCheckedFiles) {
+        const std::string baseName = pathToUtf8(path.filename());
+        if (asciiCaseInsensitiveEquals(baseName, "cancel_signal.h")) continue;
+        const std::string code = stripCppCommentsAndLiterals(readFileUtf8(path));
+        for (size_t pos = 0; (pos = code.find("->store(", pos)) != std::string::npos; pos += 8) {
+            size_t argPos = pos + 8;
+            while (argPos < code.size() && (code[argPos] == ' ' || code[argPos] == '\t')) ++argPos;
+            if (code.compare(argPos, 4, "true") != 0 ||
+                (argPos + 4 < code.size() && isIdentChar(code[argPos + 4]))) continue;
+            size_t idEnd = pos;
+            while (idEnd > 0 && (code[idEnd - 1] == ' ' || code[idEnd - 1] == '\t')) --idEnd;
+            size_t idStart = idEnd;
+            while (idStart > 0 && isIdentChar(code[idStart - 1])) --idStart;
+            const std::string identLow = toLowerAscii(code.substr(idStart, idEnd - idStart));
+            if (identLow.find("cancel") != std::string::npos) {
+                std::cerr << "[FAIL] Structured cancellation invariant violated in " << baseName
+                          << ": raw '" << code.substr(idStart, idEnd - idStart)
+                          << "->store(true...)' bypasses signalCancel()\n";
+                ++gFailures;
             }
         }
     }

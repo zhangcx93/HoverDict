@@ -47,14 +47,12 @@ void LookupOrchestrator::stop() {
 }
 
 void LookupOrchestrator::cancelActive() {
-    std::shared_ptr<std::atomic<bool>> flag;
+    activeCancel_.cancel();
     std::shared_ptr<AiGate> gate;
     {
         std::lock_guard<std::mutex> lock(cancelMu_);
-        flag = activeCancel_;
         gate = activeAiGate_;
     }
-    if (flag) signalCancel(*flag);
     if (gate) gate->cancel();
 }
 
@@ -88,23 +86,19 @@ void LookupOrchestrator::resetPrefetchState(bool armed) {
 uint64_t LookupOrchestrator::submitJob(bool isParagraphRegion, int cursorX, int cursorY,
                                        const RectI& regionRect, bool deferCloudAi) {
     uint64_t reqId = ++currentReqId_;
-    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    auto cancelFlag = activeCancel_.restart().cancel;
     const AiProvider prov = deps_.cfg->ai.effectiveProvider();
     // Gate all LLM/VLM inference behind the hold threshold during speculative key-press prefetch so
     // short modifier taps (< holdMs, e.g. Ctrl+Shift IME switch) still prefetch capture+OCR+dict+JPEG
     // for 0ms popup latency without burning GPU/CPU/API calls before hold confirmation.
     const bool useAiGate = !isParagraphRegion && deferCloudAi && (prov != AiProvider::Off);
     auto aiGate = useAiGate ? std::make_shared<AiGate>() : nullptr;
-    std::shared_ptr<std::atomic<bool>> prevCancel;
     std::shared_ptr<AiGate> prevGate;
     {
         std::lock_guard<std::mutex> lock(cancelMu_);
-        prevCancel = std::move(activeCancel_);
         prevGate = std::move(activeAiGate_);
-        activeCancel_ = cancelFlag;
         activeAiGate_ = aiGate;
     }
-    if (prevCancel) signalCancel(*prevCancel);
     if (prevGate) prevGate->cancel();
     bool hasDirectHit = false;
     OcrHit directHit;

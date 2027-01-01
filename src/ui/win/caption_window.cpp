@@ -49,19 +49,16 @@ bool CaptionWindow::ensureWindowCreated() {
     if (!hwnd_) return false;
     appIcons_.applyTo(hwnd_);
     updateWindowTitle();
-    vsyncReady_ = vsyncPacer_.start(hwnd_, WM_APP_CAPTION_VSYNC);
+    frameDriver_.attach(hwnd_, WM_APP_CAPTION_VSYNC, kDeadlineTimerId, kAnimTimerId, true);
     return true;
 }
 
 void CaptionWindow::destroy() {
     setWin32CaptionMeterWakeTarget(nullptr, 0, false);
     uninstallForegroundTopmostHook();
-    stopAnimTimer();
-    cancelCaretFadeTimer();
-    cancelToolbarHoldTimer();
-    if (hwnd_) KillTimer(hwnd_, kLockHoverTimerId);
-    vsyncPacer_.shutdown();
-    vsyncReady_ = false;
+    lockPointerWatch_.setActive(nullptr, false);
+    lockHoverDirty_ = false;
+    frameDriver_.reset();
     resetTextAndRenderCaches();
     surf_.releaseTargetOnly();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
@@ -137,7 +134,7 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
 
     state_.resetForShow(initialSnap, cfg.captionTransparent, platform::monotonicMs(), 2400ULL, cfg.captionAlwaysOnTop);
     lastResizeRenderCostMs_ = 0.0f;
-    showTime_ = lastTick_ = std::chrono::steady_clock::now();
+    showTime_ = std::chrono::steady_clock::now();
 
     rebuildChromeAndTextLayouts(/*viewportOnly=*/false, /*snapScrollImmediate=*/true);
     renderFrame();
@@ -162,7 +159,7 @@ void CaptionWindow::show(const AppConfig& cfg, const CaptionViewSnapshot& initia
                  (wantTopmost ? SWP_NOACTIVATE : 0u) | SWP_SHOWWINDOW);
     visible_ = true;
     syncLayeredClickThroughStyle(state_.locked && !state_.unlockPillHovered);
-    if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
+    frameDriver_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
 
     syncTopmostPolicy(/*raiseNormalToTop=*/!wantTopmost);
     if (!wantTopmost) SetForegroundWindow(hwnd_);
@@ -188,12 +185,13 @@ void CaptionWindow::hide() {
     lastResizeRenderCostMs_ = 0.0f;
 
     uninstallForegroundTopmostHook();
+    lockPointerWatch_.setActive(nullptr, false);
+    lockHoverDirty_ = false;
     stopAnimTimer();
     cancelCaretFadeTimer();
-    cancelToolbarHoldTimer();
+    frameDriver_.disarmDeadline(kDeadlineToolbarHold);
     syncLayeredClickThroughStyle(false);
     syncNoActivateStyle(false);
-    KillTimer(hwnd_, kLockHoverTimerId);
     if (GetCapture() == hwnd_) ReleaseCapture();
     ShowWindow(hwnd_, SW_HIDE);
     resetTextAndRenderCaches();
@@ -239,11 +237,12 @@ void CaptionWindow::handleMinimizedStateChanged(bool nowMinimized) {
         if (hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
 
         uninstallForegroundTopmostHook();
+        lockPointerWatch_.setActive(nullptr, false);
+        lockHoverDirty_ = false;
         stopAnimTimer();
         cancelCaretFadeTimer();
-        cancelToolbarHoldTimer();
+        frameDriver_.disarmDeadline(kDeadlineToolbarHold);
         setWin32CaptionMeterWakeTarget(nullptr, 0, false);
-        if (hwnd_) KillTimer(hwnd_, kLockHoverTimerId);
         lineBitmapCache_.clear();
         for (auto& slot : activeLineSurfs_) slot.reset();
         scratchMaskRt_.Reset(); scratchMaskBr_.Reset();
@@ -278,7 +277,7 @@ void CaptionWindow::handleMinimizedStateChanged(bool nowMinimized) {
     SetWindowPos(hwnd_, wantTopmost ? HWND_TOPMOST : HWND_TOP, winLeftPx_, winTopPx_, winWPx_, winHPx_,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     syncLayeredClickThroughStyle(state_.locked && !state_.unlockPillHovered);
-    if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
+    frameDriver_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
 
     syncTopmostPolicy(/*raiseNormalToTop=*/!wantTopmost);
 
@@ -309,7 +308,7 @@ void CaptionWindow::applySnapshot(const CaptionViewSnapshot& snap) {
     if (state_.textAnim.needsContinuousVSync(liveUnpaused, isFocusDimEnabled()) ||
         state_.isScrollMoving() || layoutDirty_) {
         startAnimTimer();
-        if (layoutDirty_ && !animTimerRunning_) requestVsyncRepaint();
+        if (layoutDirty_ && !frameDriver_.isAnimating()) requestVsyncRepaint();
     } else {
         armCaretFadeTimerIfNeeded();
     }
@@ -394,8 +393,16 @@ void CaptionWindow::syncNoActivateStyle(bool noActivate) {
 void CaptionWindow::syncLockHoverMonitorTimer() {
     if (!hwnd_) return;
     const bool need = visible_ && !minimized_ && state_.transparentMode && state_.locked;
-    if (need) SetTimer(hwnd_, kLockHoverTimerId, 75, nullptr);
-    else      KillTimer(hwnd_, kLockHoverTimerId);
+    const bool wasActive = lockPointerWatch_.isActive();
+    if (lockPointerWatch_.setActive(hwnd_, need, [this]() {
+            if (!visible_ || minimized_ || !state_.transparentMode || !state_.locked) return;
+            lockHoverDirty_ = true;
+            frameDriver_.requestFrame();
+        })) {
+        if (!wasActive) tickLockUnlockHover();
+    } else {
+        lockHoverDirty_ = false;
+    }
 }
 
 void CaptionWindow::tickLockUnlockHover() {
@@ -618,25 +625,14 @@ void CaptionWindow::handleWheel(int wheelDelta, bool ctrlDown) {
 }
 
 void CaptionWindow::startAnimTimer() {
-    if (!visible_ || minimized_ || !hwnd_ || animTimerRunning_) return;
-    animTimerRunning_ = true;
+    if (!visible_ || minimized_ || !hwnd_ || frameDriver_.isAnimating()) return;
+    frameDriver_.requestAnimation();
     syncMeterWakeTimer();
-    lastTick_ = std::chrono::steady_clock::now();
-    if (vsyncReady_) {
-        vsyncPacer_.setActive(true);
-    } else {
-        const POINT center{ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 };
-        const uint32_t hz = std::max<uint32_t>(30u, platform::win32::queryMonitorRefreshHzAtPoint(center));
-        const UINT fallbackMs = std::max<UINT>(1u, static_cast<UINT>(1000u / hz));
-        SetTimer(hwnd_, kAnimTimerId, fallbackMs, nullptr);
-    }
 }
 
 void CaptionWindow::stopAnimTimer() {
-    if (!animTimerRunning_) return;
-    animTimerRunning_ = false;
-    if (vsyncReady_) vsyncPacer_.setActive(false);
-    if (hwnd_) KillTimer(hwnd_, kAnimTimerId);
+    if (!frameDriver_.isAnimating()) return;
+    frameDriver_.cancelAnimation();
     syncMeterWakeTimer();
 }
 
@@ -649,54 +645,45 @@ void CaptionWindow::syncMeterWakeTarget() {
         setWin32CaptionMeterWakeTarget(nullptr, 0, false);
         return;
     }
-    setWin32CaptionMeterWakeTarget(hwnd_, WM_APP_CAPTION_METER_WAKE, /*sleepingOnMeter=*/!animTimerRunning_);
-    if (!animTimerRunning_ && cbs_.queryLiveMeter && cbs_.queryLiveMeter() > 0.005f) {
+    const bool animating = frameDriver_.isAnimating();
+    setWin32CaptionMeterWakeTarget(hwnd_, WM_APP_CAPTION_METER_WAKE, /*sleepingOnMeter=*/!animating);
+    if (!animating && cbs_.queryLiveMeter && cbs_.queryLiveMeter() > 0.005f) {
         setWin32CaptionMeterSleeping(false);
         startAnimTimer();
     }
 }
 
 void CaptionWindow::armToolbarHoldTimerIfNeeded() {
-    if (!visible_ || minimized_ || !hwnd_ || state_.toolbarHoldUntilMs == 0 || animTimerRunning_) {
-        cancelToolbarHoldTimer();
+    if (!visible_ || minimized_ || !hwnd_ || state_.toolbarHoldUntilMs == 0 || frameDriver_.isAnimating()) {
+        frameDriver_.disarmDeadline(kDeadlineToolbarHold);
         return;
     }
     const uint64_t nowMs = platform::monotonicMs();
     if (nowMs >= state_.toolbarHoldUntilMs) {
-        cancelToolbarHoldTimer();
+        frameDriver_.disarmDeadline(kDeadlineToolbarHold);
         state_.toolbarHoldUntilMs = 0;
         if (!state_.mouseInside) startAnimTimer();
         return;
     }
-    const UINT waitMs = static_cast<UINT>(
-        std::clamp<uint64_t>(state_.toolbarHoldUntilMs - nowMs, 50ULL, 10000ULL));
-    SetTimer(hwnd_, kToolbarHoldTimerId, waitMs, nullptr);
-    toolbarHoldTimerArmed_ = true;
-}
-
-void CaptionWindow::cancelToolbarHoldTimer() {
-    if (toolbarHoldTimerArmed_ && hwnd_) KillTimer(hwnd_, kToolbarHoldTimerId);
-    toolbarHoldTimerArmed_ = false;
+    frameDriver_.armDeadlineAt(kDeadlineToolbarHold, state_.toolbarHoldUntilMs);
 }
 
 void CaptionWindow::requestVsyncRepaint() {
     if (!visible_ || minimized_ || !hwnd_) return;
     singleFramePending_ = true;
-    if (vsyncReady_) vsyncPacer_.requestSingleFrame();
+    if (frameDriver_.isVsyncReady()) frameDriver_.requestFrame();
     else renderFrame();
 }
 
 void CaptionWindow::armCaretFadeTimerIfNeeded() {
-    if (!visible_ || minimized_ || !hwnd_ || caretFadeTimerArmed_) return;
+    if (!visible_ || minimized_ || !hwnd_ || frameDriver_.isDeadlineArmed(kDeadlineCaretFade)) return;
     if (state_.textAnim.hasPendingCursorHold(state_.isSessionLiveUnpaused())) {
-        SetTimer(hwnd_, kCaretFadeTimerId, 1600, nullptr);
-        caretFadeTimerArmed_ = true;
+        frameDriver_.armDeadlineAfter(kDeadlineCaretFade, 1600ULL);
     }
 }
 
 void CaptionWindow::cancelCaretFadeTimer() {
-    if (caretFadeTimerArmed_ && hwnd_) KillTimer(hwnd_, kCaretFadeTimerId);
-    caretFadeTimerArmed_ = false;
+    frameDriver_.disarmDeadline(kDeadlineCaretFade);
 }
 
 bool CaptionWindow::computeActiveDragRect(POINT ptScreen, RectI& outRect) const {
@@ -732,11 +719,8 @@ void CaptionWindow::emitGeometryChanged() {
                            static_cast<int>(std::lround(static_cast<float>(winHPx_) / sc)));
 }
 
-void CaptionWindow::tickAnimation() {
-    if (!visible_ || minimized_) { stopAnimTimer(); return; }
-    const auto now = std::chrono::steady_clock::now();
-    const float dt = std::clamp(std::chrono::duration<float>(now - lastTick_).count(), 0.0005f, 0.05f);
-    lastTick_ = now;
+bool CaptionWindow::tickAnimation(const ui::FrameTime& ft) {
+    if (!visible_ || minimized_) return false;
 
     bool keepRunning = false;
     bool visualDirty = singleFramePending_;
@@ -757,7 +741,7 @@ void CaptionWindow::tickAnimation() {
     }
 
     if (state_.fadeAlpha < 1.0f) {
-        state_.fadeAlpha = std::min(1.0f, easeOutCubic(std::chrono::duration<float, std::milli>(now - showTime_).count() / 95.0f));
+        state_.fadeAlpha = std::min(1.0f, easeOutCubic(ft.elapsedMsSince(showTime_) / 95.0f));
         visualDirty = true;
         if (state_.fadeAlpha < 1.0f) keepRunning = true;
     }
@@ -771,7 +755,7 @@ void CaptionWindow::tickAnimation() {
         ? (cbs_.queryLiveMeter ? cbs_.queryLiveMeter() : state_.displayedSnapshot.meterLevel)
         : 0.0f;
     bool chromeMoving = false;
-    if (state_.stepChromeAndMeter(dt, nowMs, sampleMeter, rawMeter, chromeMoving, visualDirty)) keepRunning = true;
+    if (state_.stepChromeAndMeter(ft.dt, nowMs, sampleMeter, rawMeter, chromeMoving, visualDirty)) keepRunning = true;
     if (sampleMeter && cbs_.queryLiveMeter && state_.isMeterVisible() && state_.isSessionLiveUnpaused() &&
         (rawMeter > 0.005f || state_.liveMeterSmoothed > 0.004f)) {
         keepRunning = true;
@@ -780,7 +764,7 @@ void CaptionWindow::tickAnimation() {
     const bool liveUnpaused = state_.isSessionLiveUnpaused();
     const bool focusDim = !state_.transparentMode && !chrome_.tallFeedMode;
     if (!state_.hoverFrozen) {
-        if (state_.textAnim.tick(dt, liveUnpaused, &visualDirty, focusDim)) layoutDirty_ = visualDirty = true;
+        if (state_.textAnim.tick(ft.dt, liveUnpaused, &visualDirty, focusDim)) layoutDirty_ = visualDirty = true;
     }
 
     if (layoutDirty_ || pendingResizeLayout_) {
@@ -791,19 +775,16 @@ void CaptionWindow::tickAnimation() {
     }
 
     if (!state_.hoverFrozen) {
-        if (state_.stepScroll(dt)) visualDirty = true;
+        if (state_.stepScroll(ft.dt)) visualDirty = true;
         if (state_.isScrollMoving() || state_.textAnim.needsContinuousVSync(liveUnpaused, focusDim)) {
             keepRunning = true;
         }
     }
 
     if (visualDirty) renderFrame();
-    if (keepRunning) {
-        cancelCaretFadeTimer();
-    } else {
-        stopAnimTimer();
-        armCaretFadeTimerIfNeeded();
-    }
+    if (keepRunning) cancelCaretFadeTimer();
+    else armCaretFadeTimerIfNeeded();
+    return keepRunning;
 }
 
 void CaptionWindow::finishAnimationsNow() {
@@ -838,47 +819,56 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
                 if ((wp->flags & SWP_NOMOVE) == 0) {
                     if (activeDrag_ == DragKind::None && wp->x > -20000 && wp->y > -20000) { winLeftPx_ = wp->x; winTopPx_ = wp->y; }
-                    if (vsyncReady_) vsyncPacer_.updateTargetMonitor(hwnd_);
+                    frameDriver_.updateTargetMonitor();
                 }
             }
             return res;
         }
+        case WM_INPUT:
+            if (visible_ && !minimized_ && state_.transparentMode && state_.locked && !lockHoverDirty_) {
+                lockHoverDirty_ = true;
+                frameDriver_.requestFrame();
+            }
+            break; // DefWindowProcW cleans up RIM_INPUT when foreground
         case WM_APP_CAPTION_METER_WAKE:
-            if (visible_ && !minimized_ && state_.isMeterVisible() && !animTimerRunning_) startAnimTimer();
+            if (visible_ && !minimized_ && state_.isMeterVisible() && !frameDriver_.isAnimating()) startAnimTimer();
             else syncMeterWakeTarget();
             return 0;
-        case WM_APP_CAPTION_VSYNC: {
-            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
-            if (visible_ && !minimized_) {
-                if (animTimerRunning_) tickAnimation();
-                else if (singleFramePending_) renderFrame();
-            }
-            return 0;
-        }
-
-        case WM_TIMER:
-            if (wParam == kAnimTimerId)       { tickAnimation(); return 0; }
-            if (wParam == kLockHoverTimerId)  { tickLockUnlockHover(); return 0; }
-            if (wParam == kToolbarHoldTimerId) {
-                cancelToolbarHoldTimer();
-                const uint64_t nowMs = platform::monotonicMs();
-                if (state_.toolbarHoldUntilMs != 0 && nowMs >= state_.toolbarHoldUntilMs) {
-                    state_.toolbarHoldUntilMs = 0;
-                    if (visible_ && !minimized_ && !state_.mouseInside) startAnimTimer();
-                } else {
-                    armToolbarHoldTimerIfNeeded();
-                }
+        case WM_APP_CAPTION_VSYNC:
+        case WM_TIMER: {
+            const bool wasAnim = frameDriver_.isAnimating();
+            auto onFrame = [this](const ui::FrameTime& ft) -> bool {
+                if (!visible_ || minimized_) return false;
+                if (lockHoverDirty_) { lockHoverDirty_ = false; tickLockUnlockHover(); }
+                if (frameDriver_.isAnimating()) return tickAnimation(ft);
+                if (singleFramePending_) renderFrame();
+                return false;
+            };
+            if (msg == WM_APP_CAPTION_VSYNC) {
+                frameDriver_.handleVsync(onFrame);
+                if (wasAnim != frameDriver_.isAnimating()) syncMeterWakeTarget();
                 return 0;
             }
-            if (wParam == kCaretFadeTimerId) {
-                cancelCaretFadeTimer();
-                state_.textAnim.expireCursorHolds();
-                if (visible_ && state_.textAnim.needsContinuousVSync(state_.isSessionLiveUnpaused(), isFocusDimEnabled())) {
-                    startAnimTimer();
-                }
+            if (frameDriver_.handleTimer(wParam, onFrame, [this](size_t slot) {
+                    if (slot == kDeadlineToolbarHold) {
+                        if (state_.toolbarHoldUntilMs != 0 && platform::monotonicMs() >= state_.toolbarHoldUntilMs) {
+                            state_.toolbarHoldUntilMs = 0;
+                            if (visible_ && !minimized_ && !state_.mouseInside) startAnimTimer();
+                        } else {
+                            armToolbarHoldTimerIfNeeded();
+                        }
+                    } else if (slot == kDeadlineCaretFade) {
+                        state_.textAnim.expireCursorHolds();
+                        if (visible_ && state_.textAnim.needsContinuousVSync(state_.isSessionLiveUnpaused(), isFocusDimEnabled())) {
+                            startAnimTimer();
+                        }
+                    }
+                })) {
+                if (wasAnim != frameDriver_.isAnimating()) syncMeterWakeTarget();
                 return 0;
             }
             break;
+        }
 
         case WM_PRINT:
         case WM_PRINTCLIENT:
@@ -915,7 +905,7 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (activeDrag_ != DragKind::None) {
                 dragLastScreenPt_ = { winLeftPx_ + GET_X_LPARAM(lParam), winTopPx_ + GET_Y_LPARAM(lParam) };
                 dragPosDirty_ = true;
-                if (!vsyncReady_ || !animTimerRunning_) {
+                if (!frameDriver_.isVsyncReady() || !frameDriver_.isAnimating()) {
                     bool sizeChanged = false, posChanged = false;
                     if (applyActiveDragAtCursor(sizeChanged, posChanged)) {
                         if (!sizeChanged) {
@@ -1030,7 +1020,7 @@ LRESULT CaptionWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     renderFrame();
                     paintedSync = true;
                 }
-                if (vsyncReady_) vsyncPacer_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
+                frameDriver_.updateTargetMonitorAt({ winLeftPx_ + winWPx_ / 2, winTopPx_ + winHPx_ / 2 });
                 if (changed) emitGeometryChanged();
                 if (!paintedSync) requestVsyncRepaint();
                 return 0;

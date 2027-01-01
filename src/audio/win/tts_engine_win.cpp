@@ -103,7 +103,9 @@ public:
                 close(true);
                 return;
             }
-            if (doneEvent_) WaitForSingleObject(doneEvent_, 25);
+            // Pure event-driven wait: `doneEvent_` is kernel-signaled by both WinMM CALLBACK_EVENT
+            // on buffer completion and `ScopedCancelWatch` on `signalCancel()`.
+            if (doneEvent_) WaitForSingleObject(doneEvent_, INFINITE);
             else Sleep(15);
         }
         close(false);
@@ -165,19 +167,24 @@ private:
         if (hwo_) {
             if (resetFirst) waveOutReset(hwo_);
             const uint64_t waitEnd = GetTickCount64() + 150ULL;
+            auto waitRemaining = [&]() {
+                const uint64_t now = GetTickCount64();
+                if (now >= waitEnd) return;
+                const DWORD rem = static_cast<DWORD>(waitEnd - now);
+                if (doneEvent_) WaitForSingleObject(doneEvent_, rem);
+                else Sleep(std::min<DWORD>(rem, 15u));
+            };
             for (auto& b : active_) {
                 MMRESULT ur = waveOutUnprepareHeader(hwo_, &b->hdr, sizeof(WAVEHDR));
                 while (ur == WAVERR_STILLPLAYING && GetTickCount64() < waitEnd) {
-                    if (doneEvent_) WaitForSingleObject(doneEvent_, 10);
-                    else Sleep(5);
+                    waitRemaining();
                     ur = waveOutUnprepareHeader(hwo_, &b->hdr, sizeof(WAVEHDR));
                 }
             }
             active_.clear();
             MMRESULT cr = waveOutClose(hwo_);
             while (cr == WAVERR_STILLPLAYING && GetTickCount64() < waitEnd) {
-                if (doneEvent_) WaitForSingleObject(doneEvent_, 10);
-                else Sleep(5);
+                waitRemaining();
                 cr = waveOutClose(hwo_);
             }
             hwo_ = nullptr;
@@ -244,7 +251,6 @@ void TtsEngine::start(StateCallback onStateChanged) {
 
 void TtsEngine::stop() {
     std::thread toJoin;
-    std::shared_ptr<std::atomic<bool>> cancelToSignal;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (localRuntime_) localRuntime_->requestAbort();
@@ -259,11 +265,9 @@ void TtsEngine::stop() {
         idleUnloadCheckNowMs_ = 0;
         ++pendingGen_;
         processedGen_ = pendingGen_;
-        cancelToSignal = activeCancel_;
-        if (cancelToSignal) cancelToSignal->store(true, std::memory_order_release);
         toJoin = std::move(worker_);
     }
-    if (cancelToSignal) signalCancel(*cancelToSignal);
+    activeCancel_.cancel();
     cv_.notify_all();
     if (toJoin.joinable()) toJoin.join();
     if (localRuntime_) localRuntime_->stopImmediate();
@@ -373,7 +377,7 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
     if (text.empty()) return 0;
     uint64_t gen = 0;
     std::thread retired;
-    std::shared_ptr<std::atomic<bool>> cancelToSignal;
+    activeCancel_.restart();
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!running_) return 0;
@@ -383,16 +387,12 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
         pendingPreviewReq_ = {};
         pendingPreviewCb_ = nullptr;
         gen = ++pendingGen_;
-        cancelToSignal = activeCancel_;
-        if (cancelToSignal) cancelToSignal->store(true, std::memory_order_release);
-        activeCancel_ = std::make_shared<std::atomic<bool>>(false);
         if (!workerActive_) {
             retired = std::move(worker_);
             worker_ = std::thread([this]() { workerLoop(); });
             workerActive_ = true;
         }
     }
-    if (cancelToSignal) signalCancel(*cancelToSignal);
     // Never call PlaySoundW/waveOut on the UI thread; worker wakes immediately and cancels any active sound
     cv_.notify_one();
     if (retired.joinable()) retired.join();
@@ -403,7 +403,7 @@ uint64_t TtsEngine::previewAsync(const TtsPreviewRequest& req, PreviewCallback o
     if (trimAscii(req.text).empty()) return 0;
     uint64_t gen = 0;
     std::thread retired;
-    std::shared_ptr<std::atomic<bool>> cancelToSignal;
+    activeCancel_.restart();
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!running_) return 0;
@@ -413,23 +413,18 @@ uint64_t TtsEngine::previewAsync(const TtsPreviewRequest& req, PreviewCallback o
         pendingPreviewReq_ = req;
         pendingPreviewCb_ = std::move(onPreviewState);
         gen = ++pendingGen_;
-        cancelToSignal = activeCancel_;
-        if (cancelToSignal) cancelToSignal->store(true, std::memory_order_release);
-        activeCancel_ = std::make_shared<std::atomic<bool>>(false);
         if (!workerActive_) {
             retired = std::move(worker_);
             worker_ = std::thread([this]() { workerLoop(); });
             workerActive_ = true;
         }
     }
-    if (cancelToSignal) signalCancel(*cancelToSignal);
     cv_.notify_one();
     if (retired.joinable()) retired.join();
     return gen;
 }
 
 void TtsEngine::cancelPlayback() {
-    std::shared_ptr<std::atomic<bool>> cancelToSignal;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!running_) return;
@@ -443,10 +438,8 @@ void TtsEngine::cancelPlayback() {
             processedGen_ = pendingGen_;
             return;
         }
-        cancelToSignal = activeCancel_;
-        if (cancelToSignal) cancelToSignal->store(true, std::memory_order_release);
     }
-    if (cancelToSignal) signalCancel(*cancelToSignal);
+    activeCancel_.cancel();
     cv_.notify_one();
 }
 
@@ -594,7 +587,7 @@ void TtsEngine::workerLoop() {
                 sysPitch = isPreview ? std::clamp(previewReq.systemPitch, 0.5, 2.0) : systemPitch_;
                 cloudSnap = isPreview ? previewReq.cloudCfg : cloudCfg_;
                 localSnap = isPreview ? previewReq.localCfg : localCfg_;
-                cancelSnap = activeCancel_;
+                cancelSnap = activeCancel_.currentFlag();
             }
         }
 

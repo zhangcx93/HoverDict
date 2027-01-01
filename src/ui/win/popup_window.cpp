@@ -16,6 +16,7 @@ namespace {
 
 constexpr wchar_t kPopupClassName[] = L"HoverDict_PopupCardWnd";
 constexpr UINT_PTR kAnimTimerId = 1001;
+constexpr UINT_PTR kDeadlineTimerId = 1002;
 constexpr UINT WM_APP_POPUP_VSYNC = WM_APP + 42;
 
 constexpr ui::DictFontSizes kPopupFontSizes{
@@ -71,14 +72,12 @@ bool PopupWindow::create(HINSTANCE hInst) {
         kPopupClassName, L"HoverDictPopup", WS_POPUP | WS_CLIPSIBLINGS,
         0, 0, 1, 1, nullptr, nullptr, hInst, this);
     if (!hwnd_) return false;
-    vsyncReady_ = vsyncPacer_.start(hwnd_, WM_APP_POPUP_VSYNC);
+    frameDriver_.attach(hwnd_, WM_APP_POPUP_VSYNC, kDeadlineTimerId, kAnimTimerId, true);
     return true;
 }
 
 void PopupWindow::destroy() {
-    stopAnimTimer();
-    vsyncPacer_.shutdown();
-    vsyncReady_ = false;
+    frameDriver_.reset();
     releaseCachedLayoutsAndSurface();
     surf_.release();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
@@ -152,6 +151,9 @@ void PopupWindow::beginPresent(uint64_t requestId, const AppConfig& cfg, bool pa
     replacingEmptyHint_ = false;
     aiRevealProgress_ = 1.0f;
     lastSentenceAlignmentCount_ = 0;
+    frameDriver_.disarmAllDeadlines();
+    hasPresentedFrame_ = false;
+    invalidateOnlineMemos();
     speaker_.reset();
     dark_ = ui::resolveDarkTheme(cfg.theme);
     HIGHCONTRASTW hc{ sizeof(hc) };
@@ -170,12 +172,13 @@ void PopupWindow::commitPresent(float initialContentH, bool forceZeroScroll) {
     hoverWordSpeaker_ = hoverSentenceSpeaker_ = hoverHeadword_ = hoverLemma_ = copiedToastActive_ = false;
     hasCursorClientPt_ = false;
     sentenceHover_ = {};
-    showTime_ = lastTick_ = std::chrono::steady_clock::now();
+    showTime_ = std::chrono::steady_clock::now();
 
     if (!surf_.ensureRenderTarget() || !surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx, true)) {
         return;
     }
-    vsyncPacer_.updateTargetMonitorAt({ placement_.cardLeftPx, placement_.cardTopPx });
+    frameDriver_.updateTargetMonitorAt({ placement_.cardLeftPx, placement_.cardTopPx });
+    hasPresentedFrame_ = false;
 
     // Upload the fresh layered bitmap and geometry via UpdateLayeredWindow BEFORE revealing
     // the HWND so DWM never flashes stale pixels from a previous lookup.
@@ -184,7 +187,7 @@ void PopupWindow::commitPresent(float initialContentH, bool forceZeroScroll) {
     SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     notifyStateChanged(true);
-    startAnimTimer();
+    frameDriver_.requestAnimation();
 }
 
 void PopupWindow::presentPopup(uint64_t requestId, const DictEntry& entry, const OcrHit& ocrHit,
@@ -324,7 +327,7 @@ void PopupWindow::appendParagraphStreamChunk(uint64_t requestId, const std::stri
         updateParagraphHeightTarget();
         renderFrame();
     }
-    startAnimTimer();
+    frameDriver_.requestAnimation();
 }
 
 void PopupWindow::finishParagraphStream(uint64_t requestId, bool ok,
@@ -345,7 +348,7 @@ void PopupWindow::finishParagraphStream(uint64_t requestId, bool ok,
 
     buildParagraphLayouts();
     updateParagraphHeightTarget();
-    startAnimTimer();
+    frameDriver_.requestAnimation();
     renderFrame();
 }
 
@@ -450,8 +453,8 @@ void PopupWindow::applyAiResult(uint64_t requestId, const AiExplainResult& ai, c
             heightAnimStart_ = std::chrono::steady_clock::now();
         }
     }
-    startAnimTimer();
-    if (upgradingFromPartial && ai.isPartial && vsyncReady_) {
+    frameDriver_.requestAnimation();
+    if (upgradingFromPartial && ai.isPartial && frameDriver_.isVsyncReady()) {
         requestVsyncRepaint();
     } else {
         renderFrame();
@@ -477,14 +480,13 @@ void PopupWindow::reconcileHeightToContent(bool rebuildAll) {
         animTargetH_ = desiredH;
         animatingHeight_ = true;
         heightAnimStart_ = std::chrono::steady_clock::now();
-        startAnimTimer();
+        frameDriver_.requestAnimation();
     }
 }
 
 void PopupWindow::triggerCopiedToast() {
     copiedToastActive_ = true;
-    copiedToastStart_ = std::chrono::steady_clock::now();
-    startAnimTimer();
+    frameDriver_.armDeadlineAfter(kDeadlineCopiedToast, 900ULL);
     renderFrame();
 }
 
@@ -532,7 +534,7 @@ void PopupWindow::updateAiAlignments(uint64_t requestId, const std::vector<WordA
     backfillTranslationHighlightFromAlignments(ai_.sentence, ai_.translation, ai_.alignments, &ai_.contextMeaning);
     sentenceHover_ = {};
     syncOfflineSenseMatches(/*snapImmediate=*/false);
-    if (senseBlock_.isReelAnimating(scrollConvergenceEpsDip())) startAnimTimer();
+    if (senseBlock_.isReelAnimating(scrollConvergenceEpsDip())) frameDriver_.requestAnimation();
     buildOnlineLayouts();
     if (hwnd_) {
         POINT pt{};
@@ -564,7 +566,7 @@ void PopupWindow::updateAnchorWordRect(uint64_t requestId, const RectI& wordRect
                 scrollY_ = std::min(scrollY_, maxScrollY_);
                 targetScrollY_ = std::min(targetScrollY_, maxScrollY_);
                 if (surf_.ensureBackBuffer(placement_.surfaceWidthPx, placement_.surfaceHeightPx, true)) {
-                    vsyncPacer_.updateTargetMonitorAt({ placement_.cardLeftPx, placement_.cardTopPx });
+                    frameDriver_.updateTargetMonitorAt({ placement_.cardLeftPx, placement_.cardTopPx });
                     renderFrame();
                 }
             }
@@ -594,7 +596,7 @@ void PopupWindow::setSpeaking(uint64_t gen, bool speaking) {
     const bool wasSentenceActive = speaker_.isSentenceActive();
     if (!speaker_.onTtsState(gen, speaking) || !visible_) return;
     if (wasSentenceActive != speaker_.isSentenceActive()) notifyStateChanged(false);
-    if (speaker_.speaking) startAnimTimer();
+    if (speaker_.speaking) frameDriver_.requestAnimation();
     renderFrame();
 }
 
@@ -649,7 +651,8 @@ void PopupWindow::hide() {
     hasCursorClientPt_ = false;
     sentenceHover_ = {};
     speaker_.reset();
-    stopAnimTimer();
+    frameDriver_.disarmAllDeadlines();
+    frameDriver_.cancelAnimation();
     if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
     releaseCachedLayoutsAndSurface();
     notifyStateChanged();
@@ -708,7 +711,7 @@ void PopupWindow::handleWheelDelta(int wheelDelta) {
     // tracking & inertia, so track tightly; discrete notched wheel detents glide smoothly across VBlanks.
     scrollSmoothRate_ = (std::abs(wheelDelta) < (WHEEL_DELTA / 2)) ? 55.0f : 22.0f;
     targetScrollY_ = std::clamp(targetScrollY_ - stepDip, 0.0f, maxScrollY_);
-    startAnimTimer();
+    frameDriver_.requestAnimation();
 }
 
 std::string PopupWindow::displayedPhonetic() const {
@@ -732,7 +735,7 @@ void PopupWindow::finishAnimationsNow() {
     senseBlock_.snapReelScrollToTarget();
     scrollY_ = targetScrollY_;
     scrollCueAlpha_ = (maxScrollY_ > 1.0f && scrollY_ < maxScrollY_ - 4.0f) ? 1.0f : 0.0f;
-    stopAnimTimer();
+    frameDriver_.cancelAnimation();
     renderFrame();
 }
 
@@ -781,38 +784,12 @@ std::string PopupWindow::clickSentenceWordForQa(size_t alignIdx, ui::SentenceSid
     return hit.speakText;
 }
 
-void PopupWindow::startAnimTimer() {
-    if (!animTimerRunning_ && hwnd_) {
-        lastTick_ = std::chrono::steady_clock::now();
-        if (vsyncReady_) {
-            vsyncPacer_.setActive(true);
-        } else {
-            const UINT fbMs = static_cast<UINT>(std::max(1, 1000 / std::max(30, vsyncPacer_.refreshHz())));
-            SetTimer(hwnd_, kAnimTimerId, fbMs, nullptr);
-        }
-        animTimerRunning_ = true;
-    }
-}
-
-void PopupWindow::stopAnimTimer() {
-    if (animTimerRunning_ && hwnd_) {
-        if (vsyncReady_) {
-            vsyncPacer_.setActive(false);
-        } else {
-            KillTimer(hwnd_, kAnimTimerId);
-        }
-        animTimerRunning_ = false;
-    }
-}
-
 void PopupWindow::requestVsyncRepaint() {
     if (!visible_ || !hwnd_) return;
-    if (animTimerRunning_) return;
-    if (vsyncReady_) {
-        vsyncPacer_.requestSingleFrame();
-    } else {
-        renderFrame();
-    }
+    hasPresentedFrame_ = false;
+    if (frameDriver_.isAnimating()) return;
+    if (frameDriver_.isVsyncReady()) frameDriver_.requestFrame();
+    else renderFrame();
 }
 
 void PopupWindow::updateHoverStateAtClientPt(int clientX, int clientY, bool scheduleRepaint) {
@@ -854,75 +831,72 @@ void PopupWindow::updateHoverStateAtClientPt(int clientX, int clientY, bool sche
     }
 }
 
-void PopupWindow::tickAnimation() {
-    auto now = std::chrono::steady_clock::now();
-    float dt = std::max(0.0005f, std::min(0.05f, std::chrono::duration<float>(now - lastTick_).count()));
-    lastTick_ = now;
-    bool keepRunning = false;
+bool PopupWindow::tickAnimation(const ui::FrameTime& ft) {
+    bool keepRunning = false, visualDirty = false;
+    const bool fadeChanged = (fadeAlpha_ < 1.0f);
 
-    if (fadeAlpha_ < 1.0f) {
-        fadeAlpha_ = std::min(1.0f, easeOutCubic(std::chrono::duration<float, std::milli>(now - showTime_).count() / 95.0f));
+    if (fadeChanged) {
+        fadeAlpha_ = std::min(1.0f, easeOutCubic(ft.elapsedMsSince(showTime_) / 95.0f));
         if (fadeAlpha_ < 1.0f) keepRunning = true;
     }
     if (paragraphMode_ && paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()) {
-        advanceParagraphReveal(dt);
+        advanceParagraphReveal(ft.dt);
+        visualDirty = true;
         if (paraDisplayedUtf8_.size() < paraReceivedUtf8_.size()) keepRunning = true;
     }
     if (streamingHeightLerp_) {
-        if (std::fabs(animTargetH_ - currentCardH_) > 0.35f) {
-            currentCardH_ += (animTargetH_ - currentCardH_) * (1.0f - std::exp(-16.0f * dt));
-            keepRunning = true;
-        } else {
-            currentCardH_ = animTargetH_;
-            streamingHeightLerp_ = false;
-        }
+        visualDirty = true;
+        streamingHeightLerp_ = ui::stepSmoothValue(currentCardH_, animTargetH_, ft.dt, 16.0f, 0.35f);
+        if (streamingHeightLerp_) keepRunning = true;
         notifyStateChanged();
     } else if (animatingHeight_) {
-        float t = std::min(1.0f, std::chrono::duration<float, std::milli>(now - heightAnimStart_).count() / kExpandDurationMs);
+        visualDirty = true;
+        float t = std::min(1.0f, ft.elapsedMsSince(heightAnimStart_) / kExpandDurationMs);
         currentCardH_ = (t >= 1.0f) ? animTargetH_ : (animStartH_ + (animTargetH_ - animStartH_) * easeOutCubic(t));
         if (t >= 1.0f) animatingHeight_ = false;
         else keepRunning = true;
         notifyStateChanged();
     }
     if (hasAi_ && aiRevealProgress_ < 1.0f) {
-        aiRevealProgress_ = std::min(1.0f, std::chrono::duration<float, std::milli>(now - aiRevealStart_).count() / kAiRevealDurationMs);
+        visualDirty = true;
+        aiRevealProgress_ = std::min(1.0f, ft.elapsedMsSince(aiRevealStart_) / kAiRevealDurationMs);
         if (aiRevealProgress_ < 1.0f) keepRunning = true;
     }
     const float scrollEps = scrollConvergenceEpsDip();
-    if (senseBlock_.advanceReelScroll(dt, scrollEps)) {
-        keepRunning = true;
-    }
-    if (std::fabs(targetScrollY_ - scrollY_) > scrollEps) {
-        scrollY_ += (targetScrollY_ - scrollY_) * (1.0f - std::exp(-scrollSmoothRate_ * dt));
-        if (std::fabs(targetScrollY_ - scrollY_) > scrollEps) {
-            keepRunning = true;
-        } else {
-            scrollY_ = targetScrollY_;
-            if (trackingMouseLeave_ && hasCursorClientPt_) {
-                updateHoverStateAtClientPt(lastCursorClientPt_.x, lastCursorClientPt_.y, false);
-            }
-        }
-    } else {
-        scrollY_ = targetScrollY_;
+    if (senseBlock_.advanceReelScroll(ft.dt, scrollEps)) { visualDirty = true; keepRunning = true; }
+    const float prevScrollY = scrollY_;
+    if (ui::stepSmoothValue(scrollY_, targetScrollY_, ft.dt, scrollSmoothRate_, scrollEps)) {
+        visualDirty = true; keepRunning = true;
+    } else if (scrollY_ != prevScrollY) {
+        visualDirty = true;
+        if (trackingMouseLeave_ && hasCursorClientPt_) updateHoverStateAtClientPt(lastCursorClientPt_.x, lastCursorClientPt_.y, false);
     }
 
     float desiredCue = (maxScrollY_ > 1.0f && scrollY_ < maxScrollY_ - 4.0f) ? 1.0f : 0.0f;
     if (std::fabs(desiredCue - scrollCueAlpha_) > 0.02f) {
-        scrollCueAlpha_ += (desiredCue - scrollCueAlpha_) * std::min(1.0f, dt * 10.0f);
+        visualDirty = true;
+        scrollCueAlpha_ += (desiredCue - scrollCueAlpha_) * std::min(1.0f, ft.dt * 10.0f);
         keepRunning = true;
     } else {
         scrollCueAlpha_ = desiredCue;
     }
 
-    if (aiPending_) { shimmerPhase_ = std::fmod(shimmerPhase_ + dt * 1.35f, 1.0f); keepRunning = true; }
-    if (speaker_.speaking) { speakPulse_ = std::fmod(speakPulse_ + dt * 2.5f, 1.0f); keepRunning = true; }
-    if (copiedToastActive_) {
-        if (std::chrono::duration<float, std::milli>(now - copiedToastStart_).count() > 900.0f) copiedToastActive_ = false;
-        else keepRunning = true;
+    if (aiPending_) {
+        visualDirty = true;
+        shimmerPhase_ = std::fmod(shimmerPhase_ + ft.dt * 1.35f, 1.0f);
+        keepRunning = true;
+    }
+    if (speaker_.speaking) {
+        visualDirty = true;
+        speakPulse_ = std::fmod(speakPulse_ + ft.dt * 2.5f, 1.0f);
+        keepRunning = true;
     }
 
-    renderFrame();
-    if (!keepRunning) stopAnimTimer();
+    const BYTE alphaByte = static_cast<BYTE>(std::round(255.0f * std::max(0.05f, fadeAlpha_)));
+    if (!fadeChanged || visualDirty || !hasPresentedFrame_ || !surf_.presentLayeredAlphaOnly(hwnd_, alphaByte)) {
+        renderFrame();
+    }
+    return keepRunning;
 }
 
 LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -930,10 +904,7 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_WINDOWPOSCHANGED: {
             const LRESULT res = DefWindowProcW(hwnd_, msg, wParam, lParam);
-            if (visible_ && vsyncReady_ && lParam) {
-                const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
-                if ((wp->flags & SWP_NOMOVE) == 0) vsyncPacer_.updateTargetMonitor(hwnd_);
-            }
+            if (visible_) frameDriver_.handleWindowPosChanged(lParam);
             return res;
         }
         case WM_SETTINGCHANGE:
@@ -944,16 +915,18 @@ LRESULT PopupWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (visible_) requestVsyncRepaint();
             }
             break;
-        case WM_APP_POPUP_VSYNC: {
-            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
-            if (visible_) {
-                if (animTimerRunning_) tickAnimation();
-                else renderFrame();
-            }
+        case WM_APP_POPUP_VSYNC:
+            frameDriver_.handleVsync([this](const ui::FrameTime& ft) { return visible_ && tickAnimation(ft); });
             return 0;
-        }
         case WM_TIMER:
-            if (wParam == kAnimTimerId) { tickAnimation(); return 0; }
+            if (frameDriver_.handleTimer(
+                    wParam,
+                    [this](const ui::FrameTime& ft) { return visible_ && tickAnimation(ft); },
+                    [this](size_t slot) {
+                        if (slot == kDeadlineCopiedToast && copiedToastActive_) { copiedToastActive_ = false; if (visible_) renderFrame(); }
+                    })) {
+                return 0;
+            }
             break;
         case WM_MOUSEWHEEL:
             handleWheelDelta(GET_WHEEL_DELTA_WPARAM(wParam));

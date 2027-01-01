@@ -223,6 +223,7 @@ struct WsDuplexState {
     std::atomic<DWORD> recvError{ 0 };
     std::atomic<DWORD> sendError{ 0 };
     std::atomic<bool> handleClosed{ false };
+    std::atomic<bool> duplexClosed{ false };
 
     // Buffers and pooled session reference live inside WsDuplexState until HANDLE_CLOSING.
     std::vector<uint8_t> recvBuf;
@@ -239,6 +240,18 @@ struct WsDuplexState {
         if (sendEvent) CloseHandle(sendEvent);
         if (closedEvent) CloseHandle(closedEvent);
         sessionHold.reset();
+    }
+
+    // Single terminal FSM transition: atomically marks the duplex channel closed and wakes
+    // both RX and TX waiters so an RX failure or peer close can never strand a blocked sendFrame().
+    void markClosed(bool fromHandleClosing = false) {
+        if (fromHandleClosing) {
+            handleClosed.store(true, std::memory_order_release);
+        }
+        duplexClosed.store(true, std::memory_order_release);
+        if (recvEvent) SetEvent(recvEvent);
+        if (sendEvent) SetEvent(sendEvent);
+        if (fromHandleClosing && closedEvent) SetEvent(closedEvent);
     }
 };
 
@@ -301,12 +314,7 @@ void CALLBACK wsDuplexCallback(HINTERNET, DWORD_PTR dwContext, DWORD dwStatus,
     if (dwStatus == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
         auto st = std::move(ref->state);
         delete ref;
-        if (st) {
-            st->handleClosed.store(true, std::memory_order_release);
-            if (st->recvEvent) SetEvent(st->recvEvent);
-            if (st->sendEvent) SetEvent(st->sendEvent);
-            if (st->closedEvent) SetEvent(st->closedEvent);
-        }
+        if (st) st->markClosed(/*fromHandleClosing=*/true);
         return;
     }
     WsDuplexState* st = ref->state.get();
@@ -341,12 +349,11 @@ void CALLBACK wsDuplexCallback(HINTERNET, DWORD_PTR dwContext, DWORD dwStatus,
                 if (st->sendEvent) SetEvent(st->sendEvent);
             } else if (api == API_READ_DATA || api == API_RECEIVE_RESPONSE) {
                 st->recvError.store(err, std::memory_order_release);
-                if (st->recvEvent) SetEvent(st->recvEvent);
+                st->markClosed();
             } else {
                 st->recvError.store(err, std::memory_order_release);
                 st->sendError.store(err, std::memory_order_release);
-                if (st->recvEvent) SetEvent(st->recvEvent);
-                if (st->sendEvent) SetEvent(st->sendEvent);
+                st->markClosed();
             }
             break;
         }
@@ -373,9 +380,7 @@ bool waitHandshakeStep(HandshakeAsyncState& st, DWORD expected, uint64_t deadlin
             return false;
         }
         const uint64_t remMs = deadline - now;
-        const uint64_t waitMs = cancelFlag
-            ? std::min<uint64_t>(remMs, 100ULL)
-            : std::min<uint64_t>(remMs, 0x7FFFFFFFULL);
+        const uint64_t waitMs = std::min<uint64_t>(remMs, 0x7FFFFFFFULL);
         HANDLE handles[2] = { st.stepEvent, st.cancelEvent };
         const DWORD handleCount = cancelFlag ? 2u : 1u;
         const DWORD waitRc = WaitForMultipleObjects(handleCount, handles, FALSE, static_cast<DWORD>(waitMs));
@@ -697,8 +702,14 @@ struct WebSocketClient::Impl {
         }
 
         const uint64_t deadline = GetTickCount64() + 10000ULL;
+        auto isChannelClosed = [&]() {
+            return !open.load(std::memory_order_acquire) ||
+                   closing.load(std::memory_order_acquire) ||
+                   st->duplexClosed.load(std::memory_order_acquire) ||
+                   st->handleClosed.load(std::memory_order_acquire);
+        };
         while (true) {
-            if (closing.load(std::memory_order_acquire) || st->handleClosed.load(std::memory_order_acquire)) {
+            if (isChannelClosed()) {
                 outError = "WebSocket closed";
                 return false;
             }
@@ -709,7 +720,7 @@ struct WebSocketClient::Impl {
             }
             const DWORD slice = static_cast<DWORD>(std::min<uint64_t>(deadline - now, 0x7FFFFFFFULL));
             if (WaitForSingleObject(st->sendEvent, slice) == WAIT_OBJECT_0) {
-                if (closing.load(std::memory_order_acquire) || st->handleClosed.load(std::memory_order_acquire)) {
+                if (isChannelClosed()) {
                     outError = "WebSocket closed";
                     return false;
                 }
@@ -748,6 +759,7 @@ struct WebSocketClient::Impl {
             if (rc != ERROR_SUCCESS) {
                 if (!closing.load(std::memory_order_acquire)) {
                     open.store(false, std::memory_order_release);
+                    st->markClosed();
                     notifyError("WebSocket receive failed (" + describeWinHttpWsError(rc) + ")");
                 }
                 break;
@@ -763,6 +775,7 @@ struct WebSocketClient::Impl {
             const DWORD err = st->recvError.load(std::memory_order_acquire);
             if (err != 0) {
                 open.store(false, std::memory_order_release);
+                st->markClosed();
                 notifyError("WebSocket receive error (" + describeWinHttpWsError(err) + ")");
                 break;
             }
@@ -781,6 +794,7 @@ struct WebSocketClient::Impl {
                     }
                 }
                 open.store(false, std::memory_order_release);
+                st->markClosed();
                 std::string reason(reasonBuf, std::min<DWORD>(reasonLen, static_cast<DWORD>(sizeof(reasonBuf) - 1)));
                 notifyClosed(closeCode, reason);
                 break;
@@ -821,6 +835,7 @@ struct WebSocketClient::Impl {
             }
         }
         open.store(false, std::memory_order_release);
+        st->markClosed();
     }
 
     void notifyText(const std::string& msg) {
@@ -862,6 +877,10 @@ struct WebSocketClient::Impl {
     void close(bool waitForRecvThread) {
         closing.store(true, std::memory_order_release);
         open.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> clk(cbMu);
+            cbs = {};
+        }
 
         HINTERNET wsToClose = nullptr;
         HINTERNET connToClose = nullptr;
@@ -875,20 +894,14 @@ struct WebSocketClient::Impl {
             st = wsState;
         }
 
-        if (st) {
-            if (st->recvEvent) SetEvent(st->recvEvent);
-            if (st->sendEvent) SetEvent(st->sendEvent);
-        }
+        if (st) st->markClosed();
         if (wsToClose) {
             WinHttpCloseHandle(wsToClose);
             if (st && st->closedEvent) {
                 WaitForSingleObject(st->closedEvent, 1500);
             }
         }
-        if (st) {
-            if (st->recvEvent) SetEvent(st->recvEvent);
-            if (st->sendEvent) SetEvent(st->sendEvent);
-        }
+        if (st) st->markClosed();
 
         if (waitForRecvThread && recvThread.joinable()) {
             if (recvThread.get_id() != std::this_thread::get_id()) {

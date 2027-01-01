@@ -5,6 +5,7 @@
 #include "caption/caption_types.h"
 #include "caption/speech_runtime.h"
 #include "caption/vad_chunker.h"
+#include "common/cancel_signal.h"
 #include "common/types.h"
 
 #include <atomic>
@@ -189,6 +190,7 @@ public:
 
     void requestStopAndUnload(uint64_t newGen);
     bool unloadIfIdle(uint64_t idleTimeoutMs = 0);
+    uint64_t nextIdleUnloadDeadlineMs(uint64_t nowMs = 0, uint64_t idleTimeoutMs = 0) const;
     void shutdownBlocking();
     void shutdownWorker();
     void reapRetiredThreads();
@@ -202,7 +204,6 @@ public:
     uint64_t activeCallbackEpoch() const;
 
 private:
-    void rotateWindowEpochLocked();
     void ensureWorkerStartedLocked();
     void workerLoop();
     Callbacks copyCallbacks() const;
@@ -225,7 +226,7 @@ private:
     AppConfig cfgSnap_;
     InstalledModel speechModel_;
     std::shared_ptr<std::atomic<bool>> cancelFlag_;
-    std::shared_ptr<std::atomic<bool>> decodeCancel_;
+    LatestCancelSlot decodeCancel_;
     std::string testEndpointOverride_;
     std::string testModelOverride_;
     std::string externalEndpoint_;

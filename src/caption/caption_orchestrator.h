@@ -12,6 +12,7 @@
 #include "caption/local_speech_stream.h"
 #include "caption/realtime_caption_session.h"
 #include "capture/screen_capture.h"
+#include "common/cancel_signal.h"
 #include "common/types.h"
 
 #include <atomic>
@@ -58,6 +59,9 @@ public:
     void retryAfterError(const AppConfig& cfg);
     void dismissError();
     bool unloadIdleSpeechRuntime(uint64_t idleTimeoutMs = 0);
+    uint64_t nextSpeechIdleUnloadDeadlineMs(uint64_t nowMs = 0, uint64_t idleTimeoutMs = 0) const {
+        return localSpeechStream_.nextIdleUnloadDeadlineMs(nowMs, idleTimeoutMs);
+    }
     bool isSpeechRuntimeRunning() const { return localSpeechStream_.isSpeechRuntimeRunning(); }
 
     bool isActive() const { return active_.load(std::memory_order_acquire); }
@@ -96,7 +100,6 @@ private:
     void notifyUpdated();
     void notifyCtrlIfSpecPending();
     bool canAcceptTranslationCallback(uint64_t sessGen) const;
-    void rotateClearCancelLocked();
     void flushDueSpeculativeTranslations();
 
     void syncCenterRouteLocked(CaptionDisplayMode mode, bool allowTranslate, uint64_t nowMs = 0);
@@ -157,8 +160,8 @@ private:
     std::atomic<uint8_t> displayMode_{ static_cast<uint8_t>(CaptionDisplayMode::Bilingual) };
     std::atomic<uint64_t> sessionGen_{ 0 };
     std::atomic<uint64_t> clearEpoch_{ 1 };
-    std::shared_ptr<std::atomic<bool>> sessionCancel_;
-    std::shared_ptr<std::atomic<bool>> clearCancel_;
+    LatestCancelSlot sessionCancel_;
+    LatestCancelSlot clearCancel_;
 
     // Thread-owning sub-engines (destroyed first in reverse declaration order).
     CaptionTranslationPool translationPool_;

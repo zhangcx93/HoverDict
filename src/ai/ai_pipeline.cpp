@@ -2,6 +2,7 @@
 #include "ai/ai_client.h"
 #include "ai/ai_internal.h"
 #include "audio/tts_lang.h"
+#include "common/cancel_signal.h"
 #include "common/i18n.h"
 #include "common/log.h"
 #include "common/toon.h"
@@ -67,7 +68,7 @@ public:
     ~ScopedWorker() { stopAndJoin(); }
 
     void cancel() {
-        if (cancel_) cancel_->store(true, std::memory_order_release);
+        if (cancel_) signalCancel(*cancel_);
     }
 
     void stopAndJoin() {

@@ -371,6 +371,12 @@ bool D2DSurface::endDrawToLayeredWindow(HWND hwnd, POINT ptDst, BYTE constAlpha)
     return SUCCEEDED(hr);
 }
 
+bool D2DSurface::presentLayeredAlphaOnly(HWND hwnd, BYTE constAlpha) const {
+    if (!hwnd || !dib_.valid()) return false;
+    BLENDFUNCTION bf{ AC_SRC_OVER, 0, constAlpha, AC_SRC_ALPHA };
+    return UpdateLayeredWindow(hwnd, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &bf, ULW_ALPHA) != FALSE;
+}
+
 const UiBrushes& D2DSurface::brushes(const UiPalette& pal, bool dark) {
     if (rt_ && (cachedBrushesRt_ != rt_.Get() || cachedBrushesDark_ != dark || !cachedBrushes_.canvas)) {
         cachedBrushes_.init(rt_.Get(), pal);

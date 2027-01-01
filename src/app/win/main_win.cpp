@@ -17,6 +17,7 @@
 #include "platform/platform.h"
 #include "platform/process.h"
 #include "platform/win/net_proxy_win.h"
+#include "platform/win/window_driver_win.h"
 #include "qa/win/qa_runner.h"
 #include "ui/theme_tokens.h"
 #include "ui/win/caption_window.h"
@@ -96,6 +97,7 @@ public:
         ctrlHwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kControllerClass, L"HoverDictCtrl", WS_POPUP,
                                     0, 0, 0, 0, nullptr, nullptr, hInst_, this);
         if (!ctrlHwnd_) return false;
+        idleDriver_.attach(ctrlHwnd_, 0, kTimerIdleUnload, 0, /*enableVsync=*/false);
         if (wc.hIcon)   SendMessageW(ctrlHwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
         if (wc.hIconSm) SendMessageW(ctrlHwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
         WTSRegisterSessionNotification(ctrlHwnd_, NOTIFY_FOR_THIS_SESSION);
@@ -171,6 +173,7 @@ public:
         });
         wordHighlight_.setHiddenCallback([this]() {
             flushPendingHistoryUiIfReady();
+            syncIdleUnloadTimer();
         });
 
         services_.setHistoryEnabled(cfg_.historyEnabled);
@@ -440,20 +443,18 @@ private:
         syncIdleUnloadTimer();
     }
 
-    void syncIdleUnloadTimer() {
+    void syncIdleUnloadTimer(bool afterUnloadCheck = false) {
         if (isQaMode_ || shuttingDown_.load(std::memory_order_acquire)) return;
-        HWND h = ctrlHwnd_.load(std::memory_order_acquire);
-        if (!h) return;
-        UINT wantMs = 0;
-        if (capture_.hasActiveDuplicator()) {
-            wantMs = 10000;
-        } else if (services_.hasLoadedLocalRuntimes() || tts_.isLocalRuntimeRunning()) {
-            wantMs = 60000;
-        }
-        if (wantMs == activeIdleTimerIntervalMs_) return;
-        activeIdleTimerIntervalMs_ = wantMs;
-        if (wantMs == 0) KillTimer(h, kTimerIdleUnload);
-        else SetTimer(h, kTimerIdleUnload, wantMs, nullptr);
+        const uint64_t nowMs = platform::monotonicMs();
+        uint64_t earliest = 0;
+        auto merge = [&](uint64_t dl) { if (dl != 0 && (earliest == 0 || dl < earliest)) earliest = dl; };
+        merge(services_.nextIdleUnloadDeadlineMs(cfg_, nowMs));
+        merge(tts_.nextLocalIdleUnloadDeadlineMs(nowMs));
+        merge(capture_.nextIdleReleaseDeadlineMs(8000ULL, wordHighlight_.isVisible()));
+        if (earliest == 0) { idleDriver_.disarmDeadline(0); return; }
+        uint64_t targetMs = earliest + 250ULL;
+        if (afterUnloadCheck) targetMs = std::max(targetMs, nowMs + 1000ULL);
+        idleDriver_.armDeadlineAt(0, targetMs);
     }
 
     void startManagedAiOrProbe(bool isAutoRecovery = false) {
@@ -547,8 +548,7 @@ private:
         tray_.destroy();
 
         if (HWND h = ctrlHwnd_.exchange(nullptr, std::memory_order_acq_rel)) {
-            activeIdleTimerIntervalMs_ = 0;
-            KillTimer(h, kTimerIdleUnload);
+            idleDriver_.reset();
             WTSUnRegisterSessionNotification(h);
             DestroyWindow(h);
         }
@@ -836,16 +836,15 @@ private:
                 return TRUE;
 
             case WM_TIMER:
-                if (wParam == kTimerIdleUnload && !shuttingDown_.load(std::memory_order_acquire)) {
+                idleDriver_.handleDeadlineTimer(wParam, [this](size_t) {
+                    if (shuttingDown_.load(std::memory_order_acquire)) return;
                     services_.checkIdleManagedLlamaUnload(cfg_, [this](const std::string& text, bool ready) {
                         mainWnd_.setAiServerStatus(text, ready);
                     });
                     tts_.checkLocalIdleUnload(platform::monotonicMs());
-                    if (!wordHighlight_.isVisible()) {
-                        capture_.releaseIdleDuplicator(8000ULL);
-                    }
-                    syncIdleUnloadTimer();
-                }
+                    if (!wordHighlight_.isVisible()) capture_.releaseIdleDuplicator(8000ULL);
+                    syncIdleUnloadTimer(/*afterUnloadCheck=*/true);
+                });
                 return 0;
 
             case WM_WTSSESSION_CHANGE:
@@ -960,7 +959,7 @@ private:
     AppConfig cfg_;
     HistoryUiSyncGate historyUiGate_;
     double initElapsedMs_ = 0.0;
-    UINT activeIdleTimerIntervalMs_ = 0;
+    platform::win32::WindowFrameDriver idleDriver_;
     bool isQaMode_ = false;
     bool isQaSmoke_ = false;
     std::string qaFilter_;

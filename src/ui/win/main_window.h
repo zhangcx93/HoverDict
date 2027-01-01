@@ -4,6 +4,7 @@
 #include "common/types.h"
 #include "platform/display.h"
 #include "platform/win/win32_window_utils.h"
+#include "platform/win/window_driver_win.h"
 #include "ui/win/d2d_surface.h"
 #include "ui/win/d2d_widgets.h"
 #include "ui/win/dict_card_primitives.h"
@@ -82,8 +83,11 @@ private:
     static constexpr float kRailH = 40.0f;
     static constexpr float kStatusBarH = 28.0f;
     static constexpr float kPadX = ui::kSpace2XL;
-    static constexpr UINT_PTR kTimerCopiedToast = 7101;
-    static constexpr UINT_PTR kTimerPillDeleteReveal = 7102;
+    static constexpr UINT_PTR kDeadlineTimerId = 7101;
+    enum DeadlineSlot : size_t {
+        kDeadlineCopiedToast = 0,
+        kDeadlinePillDeleteReveal = 1,
+    };
     static constexpr UINT kPillDeleteRevealDelayMs = 260;
     static constexpr UINT WM_APP_MAIN_VSYNC = WM_APP + 46;
 
@@ -171,9 +175,7 @@ private:
                            const ui::SentenceWordHover& sentHov) const;
     void invalidateDipRect(const RectF& rDip);
     void refreshHoverAtCursor(bool forceRepaint = false);
-    void startAnimPacer();
-    void stopAnimPacer();
-    void tickAnimation();
+    bool tickAnimation(const ui::FrameTime& ft);
 
     // Implemented in main_window_rail.cpp
     void handleRailMouseDown(float x, float y);
@@ -236,7 +238,6 @@ private:
     bool hasTouchpad_ = false;
     SpeakerController speaker_;
     bool copiedToast_ = false;
-    uint64_t copiedToastEndTick_ = 0;
 
     // Displayed detail state
     bool hasDisplay_ = false;
@@ -264,10 +265,7 @@ private:
     float targetHistoryScrollX_ = 0.0f;
     float historyMaxScrollX_ = 0.0f;
     float speakPulse_ = 0.0f;
-    platform::win32::VsyncFramePacer vsyncPacer_;
-    bool vsyncReady_ = false;
-    bool animRunning_ = false;
-    std::chrono::steady_clock::time_point lastAnimTick_{};
+    platform::win32::WindowFrameDriver frameDriver_;
     bool railPointerDown_ = false;
     bool railDragging_ = false;
     uint64_t railDownPillId_ = 0;

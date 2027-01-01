@@ -2,6 +2,7 @@
 #include "capture/win/screen_context_win.h"
 #include "capture/win/wgc_capture_win.h"
 #include "common/log.h"
+#include "platform/platform.h"
 #include "platform/win/win32_window_utils.h"
 
 #include <algorithm>
@@ -165,9 +166,22 @@ void ScreenCapture::releaseIdleDuplicator(uint64_t idleMs) {
     }
 }
 
-bool ScreenCapture::hasActiveDuplicator() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return duplication_ != nullptr;
+uint64_t ScreenCapture::nextIdleReleaseDeadlineMs(uint64_t idleMs, bool deferDuplicatorRelease) const {
+    if (deferDuplicatorRelease) return 0;
+    const uint64_t monoNow = platform::monotonicMs();
+    std::unique_lock<std::mutex> lock(mu_, std::try_to_lock);
+    if (!lock.owns_lock()) return std::max<uint64_t>(1ULL, monoNow + idleMs);
+    const uint64_t tickNow = GetTickCount64();
+    uint64_t earliest = 0;
+    auto merge = [&](uint64_t lastTick, uint64_t waitMs) {
+        const uint64_t rem = (lastTick > 0 && tickNow < lastTick + waitMs) ? (lastTick + waitMs - tickNow) : 0;
+        const uint64_t dl = std::max<uint64_t>(1ULL, monoNow + rem);
+        if (earliest == 0 || dl < earliest) earliest = dl;
+    };
+    if (duplication_) merge(lastDuplicatorUseTick_, idleMs);
+    if (bitBltDib_.valid()) merge(lastBitBltUseTick_, idleMs);
+    if (device_) merge(lastDeviceUseTick_, 120000ULL);
+    return earliest;
 }
 
 void ScreenCapture::releaseDuplicator(bool resetDevice) {

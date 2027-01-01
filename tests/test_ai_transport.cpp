@@ -5,6 +5,7 @@
 #include "ai/ai_internal.h"
 #include "ai/http_client.h"
 #include "ai/local_runtime.h"
+#include "common/cancel_signal.h"
 #include "common/json_lite.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
@@ -336,7 +337,7 @@ void testAiTransportHedgeCancelAndPhases() {
         double cancelLatencyMs = 9999.0;
         std::thread canceller([&]() {
             if (srv.waitForRequests(1, 3000)) {
-                cancel.store(true, std::memory_order_release);
+                signalCancel(cancel);
             }
         });
         const auto t0 = std::chrono::steady_clock::now();

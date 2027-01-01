@@ -87,13 +87,25 @@ ResolvedAccelLaunch resolveAccelLaunch(const ManagedLlamaConfig& cfg,
                                        const HardwareAccelInventory& inv);
 std::string inferExternalServerLabel(const std::string& endpoint);
 bool ollamaModelNameMatches(const std::string& installedName, const std::string& configuredName);
-bool shouldUnloadManagedLlamaForIdle(bool hasRunningProcess,
-                                     bool inStandby,
-                                     bool startupInProgress,
-                                     int activeRequests,
-                                     uint64_t lastActivityMs,
-                                     uint64_t nowMs,
-                                     uint64_t idleTimeoutMs);
+uint64_t nextManagedLlamaIdleDeadlineMs(bool hasRunningProcess,
+                                        bool inStandby,
+                                        bool startupInProgress,
+                                        int activeRequests,
+                                        uint64_t lastActivityMs,
+                                        uint64_t nowMs,
+                                        uint64_t idleTimeoutMs);
+inline bool shouldUnloadManagedLlamaForIdle(bool hasRunningProcess,
+                                            bool inStandby,
+                                            bool startupInProgress,
+                                            int activeRequests,
+                                            uint64_t lastActivityMs,
+                                            uint64_t nowMs,
+                                            uint64_t idleTimeoutMs) {
+    if (!hasRunningProcess || lastActivityMs == 0 || nowMs < lastActivityMs) return false;
+    const uint64_t dl = nextManagedLlamaIdleDeadlineMs(
+        hasRunningProcess, inStandby, startupInProgress, activeRequests, lastActivityMs, nowMs, idleTimeoutMs);
+    return dl != 0 && dl <= nowMs;
+}
 
 struct ManagedLlamaLaunchParams {
     std::string modelPath;
@@ -223,6 +235,8 @@ public:
     bool isInStandby() const { return inStandby_.load(std::memory_order_acquire); }
     bool isRunningOrStarting() const;
     bool shouldUnloadForIdle(uint64_t nowMs, uint64_t idleTimeoutMs = kDefaultIdleUnloadMs) const;
+    uint64_t nextIdleUnloadDeadlineMs(uint64_t nowMs = 0,
+                                      uint64_t idleTimeoutMs = kDefaultIdleUnloadMs) const;
 
     uint32_t primaryProcessId() const;
     uint32_t translateProcessId() const;

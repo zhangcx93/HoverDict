@@ -5,6 +5,7 @@
 #include "caption/caption_translator.h"
 #include "caption/caption_stream_align.h"
 #include "caption/realtime_caption_session.h"
+#include "common/cancel_signal.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "platform/platform.h"
@@ -163,19 +164,11 @@ std::string filterLocalAsrDetectedLang(const std::string& langHeader, const std:
 
 } // namespace
 
-LocalSpeechStream::LocalSpeechStream() {
-    decodeCancel_ = std::make_shared<std::atomic<bool>>(false);
-}
+LocalSpeechStream::LocalSpeechStream() = default;
 
 LocalSpeechStream::~LocalSpeechStream() {
     shutdownBlocking();
     shutdownWorker();
-}
-
-void LocalSpeechStream::rotateWindowEpochLocked() {
-    windowEpoch_.fetch_add(1, std::memory_order_acq_rel);
-    if (decodeCancel_) decodeCancel_->store(true, std::memory_order_release);
-    decodeCancel_ = std::make_shared<std::atomic<bool>>(false);
 }
 
 uint64_t LocalSpeechStream::activeCallbackEpoch() const {
@@ -240,6 +233,7 @@ void LocalSpeechStream::configureSession(uint64_t gen,
     if (useExternal && speechRuntime_.isRunning()) {
         speechRuntime_.requestAbort();
     }
+    bool restartDecode = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (workerExit_) return;
@@ -257,13 +251,20 @@ void LocalSpeechStream::configureSession(uint64_t gen,
         sessionReady_ = true;
         unloadRequested_ = false;
         lastActivityMs_ = platform::monotonicMs();
-        if (newGen) { paused_ = false; rotateWindowEpochLocked(); window_.reset(); speechLeveler_.reset(); }
+        if (newGen) {
+            paused_ = false;
+            windowEpoch_.fetch_add(1, std::memory_order_acq_rel);
+            restartDecode = true;
+            window_.reset();
+            speechLeveler_.reset();
+        }
         if (!useExternal && (requestWarmup || modelChanged) && testEndpointOverride_.empty()) {
             warmupPending_ = true;
             warmupReqGen_ = gen;
         }
         ensureWorkerStartedLocked();
     }
+    if (restartDecode) decodeCancel_.restart();
     cv_.notify_one();
 }
 
@@ -286,13 +287,17 @@ bool LocalSpeechStream::pushPcm16(const int16_t* samples, size_t count, bool acc
 }
 
 void LocalSpeechStream::setPaused(bool paused) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (paused_ == paused) return;
-    paused_ = paused;
-    if (paused) rotateWindowEpochLocked();
-    else lastActivityMs_ = platform::monotonicMs();
-    window_.reset();
-    speechLeveler_.reset();
+    bool didPause = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (paused_ == paused) return;
+        paused_ = paused;
+        if (paused) { windowEpoch_.fetch_add(1, std::memory_order_acq_rel); didPause = true; }
+        else lastActivityMs_ = platform::monotonicMs();
+        window_.reset();
+        speechLeveler_.reset();
+    }
+    if (didPause) decodeCancel_.restart();
 }
 
 void LocalSpeechStream::flushActiveSpeech() {
@@ -307,8 +312,9 @@ void LocalSpeechStream::flushActiveSpeech() {
 }
 
 void LocalSpeechStream::resetWindow() {
+    decodeCancel_.restart();
     std::lock_guard<std::mutex> lk(mu_);
-    rotateWindowEpochLocked();
+    windowEpoch_.fetch_add(1, std::memory_order_acq_rel);
     window_.reset();
     speechLeveler_.reset();
 }
@@ -319,7 +325,7 @@ void LocalSpeechStream::requestStopAndUnload(uint64_t newGen) {
         std::lock_guard<std::mutex> lk(mu_);
         activeGen_ = newGen;
         unloadReqGen_ = newGen;
-        rotateWindowEpochLocked();
+        windowEpoch_.fetch_add(1, std::memory_order_acq_rel);
         sessionReady_ = false;
         paused_ = false;
         warmupPending_ = false;
@@ -329,6 +335,7 @@ void LocalSpeechStream::requestStopAndUnload(uint64_t newGen) {
             ensureWorkerStartedLocked();
         }
     }
+    decodeCancel_.cancel();
     cv_.notify_all();
 }
 
@@ -353,13 +360,32 @@ bool LocalSpeechStream::unloadIfIdle(uint64_t idleTimeoutMs) {
     return true;
 }
 
+uint64_t LocalSpeechStream::nextIdleUnloadDeadlineMs(uint64_t nowMs, uint64_t idleTimeoutMs) const {
+    if (!speechRuntime_.isRunning()) return 0;
+    const uint64_t now = nowMs > 0 ? nowMs : platform::monotonicMs();
+    std::lock_guard<std::mutex> lk(mu_);
+    if (workerExit_ || unloadRequested_) return 0;
+    if (workerBusy_ || warmupPending_ || decoding_.load(std::memory_order_acquire) ||
+        window_.isInUtterance() || window_.hasPendingWork()) {
+        return std::max<uint64_t>(1ULL, now + std::max<uint64_t>(1000ULL, idleTimeoutMs));
+    }
+    if (idleTimeoutMs == 0 || !sessionReady_ || paused_) {
+        return std::max<uint64_t>(1ULL, now);
+    }
+    return std::max<uint64_t>(1ULL, (lastActivityMs_ > 0) ? (lastActivityMs_ + idleTimeoutMs) : (now + idleTimeoutMs));
+}
+
 void LocalSpeechStream::shutdownBlocking() {
     speechRuntime_.requestAbort();
     {
-        std::unique_lock<std::mutex> lk(mu_);
-        rotateWindowEpochLocked();
+        std::lock_guard<std::mutex> lk(mu_);
+        windowEpoch_.fetch_add(1, std::memory_order_acq_rel);
         sessionReady_ = paused_ = warmupPending_ = unloadRequested_ = false;
         window_.reset();
+    }
+    decodeCancel_.cancel();
+    {
+        std::unique_lock<std::mutex> lk(mu_);
         cv_.notify_all();
         idleCv_.wait(lk, [&]() { return !workerRunning_ && !workerBusy_ && !warmupPending_ && !unloadRequested_; });
     }
@@ -370,11 +396,15 @@ void LocalSpeechStream::shutdownBlocking() {
 void LocalSpeechStream::shutdownWorker() {
     speechRuntime_.requestAbort();
     {
-        std::unique_lock<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> lk(mu_);
         workerExit_ = true;
-        rotateWindowEpochLocked();
+        windowEpoch_.fetch_add(1, std::memory_order_acq_rel);
         sessionReady_ = warmupPending_ = unloadRequested_ = false;
         window_.reset();
+    }
+    decodeCancel_.cancel();
+    {
+        std::unique_lock<std::mutex> lk(mu_);
         cv_.notify_all();
         idleCv_.wait(lk, [&]() { return !workerRunning_; });
     }
@@ -446,7 +476,7 @@ void LocalSpeechStream::workerLoop() {
             } else if (sessionReady_ && window_.tryPopNextTask(task)) {
                 gen = activeGen_; taskEpoch = windowEpoch_.load(std::memory_order_acquire);
                 cfg = cfgSnap_; speechModel = speechModel_;
-                cancel = cancelFlag_; taskDecodeCancel = decodeCancel_;
+                cancel = cancelFlag_; taskDecodeCancel = decodeCancel_.currentFlag();
                 testEp = testEndpointOverride_; testMd = testModelOverride_;
                 extEp = externalEndpoint_; extMd = externalModel_; extKey = externalApiKey_;
                 hasTask = true;
@@ -679,7 +709,7 @@ void LocalSpeechStream::workerLoop() {
         bool nativeSilence = false;
         auto onStreamDelta = [&](const std::string& delta) {
             if (cancel && cancel->load(std::memory_order_relaxed) && taskDecodeCancel) {
-                taskDecodeCancel->store(true, std::memory_order_release);
+                signalCancel(*taskDecodeCancel);
                 return;
             }
             acc += delta;

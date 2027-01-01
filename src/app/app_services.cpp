@@ -445,18 +445,12 @@ void AppServices::enqueueBgDictLoad(const std::vector<std::string>& paths,
 }
 
 void AppServices::cancelMainAi() {
-    std::lock_guard<std::mutex> lk(mainCancelMu_);
-    if (mainCancel_) mainCancel_->store(true, std::memory_order_release);
+    mainCancelSlot_.cancel();
 }
 
 void AppServices::enqueueMainAiQuery(uint64_t reqId, const std::string& query, const AppConfig& cfg) {
-    auto cf = std::make_shared<std::atomic<bool>>(false);
-    {
-        std::lock_guard<std::mutex> lk(mainCancelMu_);
-        if (mainCancel_) mainCancel_->store(true, std::memory_order_release);
-        mainCancel_ = cf;
-    }
-    mainAiWorker_.submit(MainAiJob{ reqId, query, cfg, std::move(cf) });
+    auto lease = mainCancelSlot_.restart();
+    mainAiWorker_.submit(MainAiJob{ reqId, query, cfg, std::move(lease.cancel) });
 }
 
 void AppServices::enqueueRuntimeTask(BoundedTaskWorker::Task fn) {
@@ -580,6 +574,21 @@ bool AppServices::checkIdleManagedLlamaUnload(const AppConfig& cfg,
         localRuntime_.stopManagedLlamaForStandby(gen);
     });
     return true;
+}
+
+uint64_t AppServices::nextIdleUnloadDeadlineMs(const AppConfig& cfg,
+                                               uint64_t nowMs,
+                                               uint64_t idleTimeoutMs) const {
+    const uint64_t now = nowMs > 0 ? nowMs : platform::monotonicMs();
+    uint64_t earliest = 0;
+    auto merge = [&](uint64_t dl) {
+        if (dl != 0 && (earliest == 0 || dl < earliest)) earliest = dl;
+    };
+    merge(caption_.nextSpeechIdleUnloadDeadlineMs(now, idleTimeoutMs));
+    if (cfg.ai.effectiveProvider() == AiProvider::BuiltinLocal) {
+        merge(localRuntime_.nextIdleUnloadDeadlineMs(now, idleTimeoutMs));
+    }
+    return earliest;
 }
 
 bool AppServices::prepareLocalAiForRequest(const AppConfig& cfg,

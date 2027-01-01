@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/model_manager.h"
+#include "common/cancel_signal.h"
 #include "common/i18n.h"
 #include "common/types.h"
 #include "dict/dict_downloader.h"
@@ -41,8 +42,8 @@ public:
         if (hasPending) PostMessageW(h, wakeMsg_, 0, 0);
     }
     void cancel() {
-        cancelled_.store(true, std::memory_order_release);
         hwnd_.store(nullptr, std::memory_order_release);
+        signalCancel(cancelled_);
     }
     bool isCancelled() const { return cancelled_.load(std::memory_order_acquire); }
     std::atomic<bool>* cancelFlag() { return &cancelled_; }

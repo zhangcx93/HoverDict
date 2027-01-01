@@ -364,7 +364,6 @@ void MainWindow::renderToDC(HDC targetDc, const RECT* clipPx) {
     const float bodyTop = currentBodyTopY();
     const float bodyBottom = std::max(bodyTop + 40.0f, H - kStatusBarH);
     const float contentW = std::max(280.0f, W - kPadX * 2.0f);
-    if (copiedToast_ && GetTickCount64() > copiedToastEndTick_) copiedToast_ = false;
 
     const float sc = std::max(1.0f, dpiScale_);
     const bool usePartialClip = hadFullBackBuffer && clipPx != nullptr &&

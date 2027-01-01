@@ -22,6 +22,7 @@
 #include "platform/mapped_file.h"
 #include "platform/platform.h"
 #include "platform/process.h"
+#include "ui/reactive_kit.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -909,5 +910,45 @@ void testVersionUpdaterAndRuntimeStaging() {
         preWatch.reset();
         signalCancel(flag);
         EXPECT_EQ(preFired, 1);
+    }
+    // LatestCancelSlot switchMap + parent cascade, and reactive UI kit (MemoCell / DeadlineTable / ReactiveFrameController)
+    {
+        std::atomic<bool> ownerCancel{ false };
+        LatestCancelSlot slot;
+        int lease1Woke = 0;
+        auto l1 = slot.restart(&ownerCancel);
+        ScopedCancelWatch w1(l1.flag(), [&]() { ++lease1Woke; });
+        EXPECT_TRUE(slot.isCurrent(l1.gen) && !l1.isCancelled());
+        auto l2 = slot.restart(&ownerCancel);
+        EXPECT_TRUE(l1.isCancelled() && lease1Woke == 1 && !slot.isCurrent(l1.gen));
+        EXPECT_TRUE(slot.isCurrent(l2.gen) && slot.currentFlag() == l2.cancel && !l2.isCancelled());
+        signalCancel(ownerCancel);
+        EXPECT_TRUE(l2.isCancelled());
+
+        ui::MemoCell<int, int> up;
+        ui::MemoCell<uint64_t, int> down;
+        int upBuilds = 0, downBuilds = 0;
+        EXPECT_TRUE(up.reconcile(10, [&](int& v) { ++upBuilds; v = 20; }));
+        EXPECT_FALSE(up.reconcile(10, [&](int& v) { ++upBuilds; v = 20; }));
+        EXPECT_TRUE(down.reconcile(up.version(), [&](int& v) { ++downBuilds; v = up.value() + 1; }));
+        EXPECT_FALSE(down.reconcile(up.version(), [&](int& v) { ++downBuilds; v = up.value() + 1; }));
+        EXPECT_TRUE(up.reconcile(20, [&](int& v) { ++upBuilds; v = 40; }));
+        EXPECT_TRUE(down.reconcile(up.version(), [&](int& v) { ++downBuilds; v = up.value() + 1; }));
+        EXPECT_TRUE(upBuilds == 2 && downBuilds == 2 && down.value() == 41);
+
+        ui::ReactiveFrameController<4> fc;
+        using Act = ui::ReactiveFrameController<4>::VSyncAction;
+        EXPECT_TRUE(fc.requestFrame() == Act::RequestSingleFrame && fc.requestFrame() == Act::None);
+        EXPECT_TRUE(fc.beginTick() && fc.finishTick(false) == Act::None && !fc.beginTick());
+        EXPECT_TRUE(fc.requestFrame() == Act::RequestSingleFrame && fc.beginTick() && fc.finishTick(true) == Act::StartContinuous);
+        EXPECT_TRUE(fc.isAnimating() && fc.requestFrame() == Act::None && fc.beginTick() && fc.finishTick(true) == Act::None);
+        EXPECT_TRUE(fc.beginTick() && fc.finishTick(false) == Act::StopContinuous && !fc.isAnimating());
+        EXPECT_TRUE(fc.requestAnimation() == Act::StartContinuous && fc.cancelAnimation() == Act::StopContinuous && fc.cancelAnimation() == Act::None);
+        fc.deadlines().arm(0, 500); fc.deadlines().arm(1, 200);
+        EXPECT_EQ(fc.deadlines().nextDeadlineMs(), static_cast<uint64_t>(200));
+        std::vector<size_t> firedSlots;
+        EXPECT_TRUE(fc.deadlines().fireDue(250, [&](size_t s) { firedSlots.push_back(s); if (s == 1) fc.deadlines().arm(1, 600); }));
+        EXPECT_EQ(firedSlots, (std::vector<size_t>{ 1u }));
+        EXPECT_EQ(fc.deadlines().nextDeadlineMs(), static_cast<uint64_t>(500));
     }
 }

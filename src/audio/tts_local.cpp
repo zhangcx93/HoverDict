@@ -802,13 +802,17 @@ void LocalTtsRuntime::stopImmediate() {
 bool LocalTtsRuntime::shouldUnloadForIdle(uint64_t nowMs, uint64_t idleTimeoutMs) const {
     const uint64_t lastMs = lastActivityMs_.load(std::memory_order_acquire);
     return shouldUnloadManagedLlamaForIdle(
-        lastMs != 0,
-        /*inStandby=*/false,
-        starting_.load(std::memory_order_acquire),
-        activeRequests_.load(std::memory_order_acquire),
-        lastMs,
-        nowMs,
-        idleTimeoutMs);
+        lastMs != 0, false, starting_.load(std::memory_order_acquire),
+        activeRequests_.load(std::memory_order_acquire), lastMs, nowMs, idleTimeoutMs);
+}
+
+uint64_t LocalTtsRuntime::nextIdleUnloadDeadlineMs(uint64_t nowMs, uint64_t idleTimeoutMs) const {
+    const bool starting = starting_.load(std::memory_order_acquire);
+    const bool running = isRunning();
+    return nextManagedLlamaIdleDeadlineMs(
+        running, false, starting, activeRequests_.load(std::memory_order_acquire),
+        lastActivityMs_.load(std::memory_order_acquire),
+        nowMs > 0 ? nowMs : platform::monotonicMs(), idleTimeoutMs);
 }
 
 bool LocalTtsRuntime::unloadIfIdle(uint64_t nowMs, uint64_t idleTimeoutMs) {

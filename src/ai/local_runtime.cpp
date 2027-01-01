@@ -11,16 +11,16 @@
 
 namespace hoverdict {
 
-bool shouldUnloadManagedLlamaForIdle(bool hasRunningProcess,
-                                     bool inStandby,
-                                     bool startupInProgress,
-                                     int activeRequests,
-                                     uint64_t lastActivityMs,
-                                     uint64_t nowMs,
-                                     uint64_t idleTimeoutMs) {
-    if (!hasRunningProcess || inStandby || startupInProgress || activeRequests > 0) return false;
-    if (idleTimeoutMs == 0 || lastActivityMs == 0 || nowMs < lastActivityMs) return false;
-    return (nowMs - lastActivityMs) >= idleTimeoutMs;
+uint64_t nextManagedLlamaIdleDeadlineMs(bool hasRunningProcess,
+                                        bool inStandby,
+                                        bool startupInProgress,
+                                        int activeRequests,
+                                        uint64_t lastActivityMs,
+                                        uint64_t nowMs,
+                                        uint64_t idleTimeoutMs) {
+    if (inStandby || idleTimeoutMs == 0 || (!hasRunningProcess && !startupInProgress)) return 0;
+    const uint64_t base = (startupInProgress || activeRequests > 0 || lastActivityMs == 0) ? nowMs : lastActivityMs;
+    return std::max<uint64_t>(1ULL, base + idleTimeoutMs);
 }
 
 LocalRuntimeManager::~LocalRuntimeManager() { stopManagedLlama(); }
@@ -632,17 +632,22 @@ bool LocalRuntimeManager::isRunningOrStarting() const {
 }
 
 bool LocalRuntimeManager::shouldUnloadForIdle(uint64_t nowMs, uint64_t idleTimeoutMs) const {
+    const uint64_t dl = nextIdleUnloadDeadlineMs(nowMs, idleTimeoutMs);
+    return dl != 0 && dl <= nowMs && !startupInProgress_.load(std::memory_order_acquire) &&
+           activeRequests_.load(std::memory_order_acquire) <= 0;
+}
+
+uint64_t LocalRuntimeManager::nextIdleUnloadDeadlineMs(uint64_t nowMs, uint64_t idleTimeoutMs) const {
     reapFinishedStartupThread();
+    const uint64_t now = nowMs > 0 ? nowMs : platform::monotonicMs();
     std::lock_guard<std::mutex> lock(mu_);
-    const bool hasRunning = primaryProc_.isAlive() || translateProc_.isAlive();
-    return shouldUnloadManagedLlamaForIdle(
-        hasRunning,
+    return nextManagedLlamaIdleDeadlineMs(
+        primaryProc_.isAlive() || translateProc_.isAlive(),
         inStandby_.load(std::memory_order_acquire),
         startupInProgress_.load(std::memory_order_acquire),
         activeRequests_.load(std::memory_order_acquire),
         lastActivityMs_.load(std::memory_order_acquire),
-        nowMs,
-        idleTimeoutMs);
+        now, idleTimeoutMs);
 }
 
 uint32_t LocalRuntimeManager::primaryProcessId() const {

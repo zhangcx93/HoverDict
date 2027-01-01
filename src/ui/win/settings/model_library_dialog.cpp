@@ -236,15 +236,15 @@ void ModelLibraryDialog::startMarketLookup() {
     if (!mb) return;
     std::string hfBase = hfMirrorUrl_, hfTok = hfToken_;
     UiLang langSnap = uiLang_;
-    const uint64_t reqGen = ++marketReqGen_;
-    asyncTasks_.spawn([mb, repoOrQuery, hfBase, hfTok, langSnap, reqGen]() {
+    auto lease = marketReqSlot_.restart(mb->cancelFlag());
+    asyncTasks_.spawn([mb, lease, repoOrQuery, hfBase, hfTok, langSnap]() {
         std::vector<MarketSearchHit> hits;
         std::string err;
-        bool ok = ModelManager::searchMarketRepos(repoOrQuery, hfBase, hfTok, hits, err, mb->cancelFlag());
-        if (mb->isCancelled()) return;
+        bool ok = ModelManager::searchMarketRepos(repoOrQuery, hfBase, hfTok, hits, err, lease.flag());
+        if (lease.isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::MarketSearch;
-        m.reqGen = reqGen;
+        m.reqGen = lease.gen;
         m.ok = ok;
         m.text = ok ? wideToUtf8(trFmtW(langSnap, StrId::SetMarketFoundReposFmt, std::to_wstring(hits.size()))) : err;
         m.searchHits = std::move(hits);
@@ -264,13 +264,13 @@ void ModelLibraryDialog::startMarketInspect(const std::string& repoId, const std
     if (!mb) return;
     std::string hfBase = hfMirrorUrl_, hfTok = hfToken_;
     UiLang langSnap = uiLang_;
-    const uint64_t reqGen = ++marketReqGen_;
-    asyncTasks_.spawn([mb, repoId, quantHint, hfBase, hfTok, langSnap, reqGen]() {
-        MarketRepoInspect insp = ModelManager::inspectMarketRepo(repoId, quantHint, hfBase, hfTok, mb->cancelFlag());
-        if (mb->isCancelled()) return;
+    auto lease = marketReqSlot_.restart(mb->cancelFlag());
+    asyncTasks_.spawn([mb, lease, repoId, quantHint, hfBase, hfTok, langSnap]() {
+        MarketRepoInspect insp = ModelManager::inspectMarketRepo(repoId, quantHint, hfBase, hfTok, lease.flag());
+        if (lease.isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::MarketInspect;
-        m.reqGen = reqGen;
+        m.reqGen = lease.gen;
         m.ok = insp.ok;
         m.text = insp.ok ? wideToUtf8(trFmtW(langSnap, StrId::SetMarketFoundQuantsFmt, std::to_wstring(insp.modelFiles.size()))) : insp.error;
         m.inspect = std::move(insp);
@@ -412,7 +412,7 @@ void ModelLibraryDialog::onAsyncWake() {
                 break;
 
             case AsyncMsg::Type::MarketSearch:
-                if (m.reqGen != 0 && m.reqGen != marketReqGen_) break;
+                if (m.reqGen != 0 && !marketReqSlot_.isCurrent(m.reqGen)) break;
                 marketBusy_ = false;
                 marketSearchHits_ = std::move(m.searchHits);
                 marketStatus_ = utf8ToWide(m.text);
@@ -421,7 +421,7 @@ void ModelLibraryDialog::onAsyncWake() {
                 break;
 
             case AsyncMsg::Type::MarketInspect:
-                if (m.reqGen != 0 && m.reqGen != marketReqGen_) break;
+                if (m.reqGen != 0 && !marketReqSlot_.isCurrent(m.reqGen)) break;
                 marketBusy_ = false;
                 marketInspect_ = std::move(m.inspect);
                 selectedQuantIdx_ = std::max(0, marketInspect_.defaultModelIdx);

@@ -443,6 +443,11 @@ void testLocalEndpointProbeAndIdlePredicates() {
         EXPECT_EQ(idleMgr.activeRequestCount(), 1);
     }
     EXPECT_EQ(idleMgr.activeRequestCount(), 0);
+    EXPECT_EQ(nextManagedLlamaIdleDeadlineMs(false, false, false, 0, 1000, 2000, 60000), static_cast<uint64_t>(0));
+    EXPECT_EQ(nextManagedLlamaIdleDeadlineMs(true, true, false, 0, 1000, 2000, 60000), static_cast<uint64_t>(0));
+    EXPECT_EQ(nextManagedLlamaIdleDeadlineMs(true, false, false, 1, 1000, 5000, 60000), static_cast<uint64_t>(65000));
+    EXPECT_EQ(nextManagedLlamaIdleDeadlineMs(false, false, true, 0, 1000, 5000, 60000), static_cast<uint64_t>(65000));
+    EXPECT_EQ(nextManagedLlamaIdleDeadlineMs(true, false, false, 0, 1000, 5000, 60000), static_cast<uint64_t>(61000));
 
     ManagedLlamaConfig dummyMl;
     dummyMl.autoStart = true; dummyMl.serverExe = "nonexistent/llama-server"; dummyMl.modelPath = "nonexistent/model.gguf";

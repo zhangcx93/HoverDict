@@ -6,6 +6,7 @@
 #include "app/lookup_history.h"
 #include "app/lookup_orchestrator.h"
 #include "caption/caption_orchestrator.h"
+#include "common/cancel_signal.h"
 #include "common/latest_worker.h"
 #include "common/types.h"
 #include "common/updater.h"
@@ -172,9 +173,9 @@ public:
     bool checkIdleManagedLlamaUnload(const AppConfig& cfg,
                                      const std::function<void(const std::string&, bool)>& onStatus,
                                      uint64_t idleTimeoutMs = LocalRuntimeManager::kDefaultIdleUnloadMs);
-    bool hasLoadedLocalRuntimes() const {
-        return localRuntime_.isRunningOrStarting() || caption_.isSpeechRuntimeRunning();
-    }
+    uint64_t nextIdleUnloadDeadlineMs(const AppConfig& cfg,
+                                      uint64_t nowMs = 0,
+                                      uint64_t idleTimeoutMs = LocalRuntimeManager::kDefaultIdleUnloadMs) const;
     bool prepareLocalAiForRequest(const AppConfig& cfg,
                                   const std::atomic<bool>* cancelFlag,
                                   std::shared_ptr<void>& outGuard,
@@ -249,8 +250,7 @@ private:
     LatestSlotWorker<MainAiJob> mainAiWorker_;
     LatestSlotWorker<HistorySaveJob> historySaveWorker_;
     LatestSlotWorker<ConfigSaveJob> configSaveWorker_;
-    std::mutex mainCancelMu_;
-    std::shared_ptr<std::atomic<bool>> mainCancel_;
+    LatestCancelSlot mainCancelSlot_;
     BoundedTaskWorker bgWorker_{ 32 };
     LatestSlotWorker<BoundedTaskWorker::Task> runtimeWorker_;
 };

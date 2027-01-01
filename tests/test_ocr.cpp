@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "test_ocr_fixtures.h"
 
+#include "common/cancel_signal.h"
 #include "common/fs_utils.h"
 #include "common/utf8.h"
 #include "dict/phonetic_utils.h"
@@ -575,7 +576,7 @@ void testSelectableTextPickerCrossPlatformInvariants() {
     EXPECT_TRUE(hWrap.found && hWrap.lineWords.size() == 4 && queries <= 8);
 
     queries = 0;
-    cancelFlag.store(true, std::memory_order_release);
+    signalCancel(cancelFlag);
     OcrHit hCancel = resolveSelectableTextHit(cps, targetIdx, (rects[targetIdx].left + rects[targetIdx].right) / 2,
         (rects[targetIdx].top + rects[targetIdx].bottom) / 2, 96, [](const std::string&) { return false; }, opts, queryFn);
     EXPECT_TRUE(!hCancel.found && queries == 0);

@@ -120,24 +120,20 @@ void SettingsWindow::triggerExternalAutoDetect() {
     auto mb = mailbox_;
     if (!mb) return;
     UiLang langSnap = uiLang_;
-    const uint64_t reqGen = ++asyncReqGen_;
-    asyncTasks_.spawn([mb, langSnap, curEp, curKey, reqGen]() {
+    auto lease = aiTestSlot_.restart(mb->cancelFlag());
+    asyncTasks_.spawn([mb, lease, langSnap, curEp, curKey]() {
         DetectedLocalRuntime det;
         std::string lowCur = toLowerAscii(curEp);
         bool isDefaultLoopback = lowCur.empty() ||
             lowCur.find("127.0.0.1:11434") != std::string::npos ||
             lowCur.find("127.0.0.1:1234") != std::string::npos ||
             lowCur.find("127.0.0.1:8080") != std::string::npos;
-        if (!isDefaultLoopback) {
-            det = LocalRuntimeManager::probeEndpointModels(curEp, curKey, mb->cancelFlag());
-        }
-        if (!det.found && !mb->isCancelled()) {
-            det = LocalRuntimeManager::probeExternalServers(mb->cancelFlag());
-        }
-        if (mb->isCancelled()) return;
+        if (!isDefaultLoopback) det = LocalRuntimeManager::probeEndpointModels(curEp, curKey, lease.flag());
+        if (!det.found && !lease.isCancelled()) det = LocalRuntimeManager::probeExternalServers(lease.flag());
+        if (lease.isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::AutoDetectExternal;
-        m.reqGen = reqGen;
+        m.reqGen = lease.gen;
         m.ok = det.found;
         m.connTarget = (!det.found || det.suggestedVlmModel.empty()) ? 3 : 2;
         if (det.found) {
@@ -199,68 +195,49 @@ void SettingsWindow::triggerProviderTestConnection() {
     std::string cloudTrMd = testCloudFast ? trimAscii(preview.ai.cloudTranslateModel) : std::string{};
     std::string cloudDecMd = testCloudFast ? trimAscii(preview.ai.cloudDecisionModel) : std::string{};
     int testTimeoutMs = std::max(preview.ai.timeoutMs, target == 2 ? 15000 : 30000);
-    const uint64_t reqGen = ++asyncReqGen_;
-    asyncTasks_.spawn([mb, target, reqGen, preview, ep, md, key, testSplit, trEp, trMd, trKey,
+    auto lease = aiTestSlot_.restart(mb->cancelFlag());
+    asyncTasks_.spawn([mb, lease, target, preview, ep, md, key, testSplit, trEp, trMd, trKey,
                        testExtAsr, testExtTts, cloudTrMd, cloudDecMd, testTimeoutMs]() {
         std::string msgStr;
-        bool ok = AiClient::testConnection(ep, md, key, msgStr, mb->cancelFlag(), testTimeoutMs);
-        if (ok && testSplit && !mb->isCancelled()) {
+        bool ok = AiClient::testConnection(ep, md, key, msgStr, lease.flag(), testTimeoutMs);
+        if (ok && testSplit && !lease.isCancelled()) {
             std::string trMsg;
-            bool trOk = AiClient::testConnection(trEp, trMd, trKey, trMsg, mb->cancelFlag(), testTimeoutMs);
-            if (!trOk) {
-                ok = false;
-                msgStr = "Primary OK, split translator " + trMsg;
-            } else {
-                msgStr += " (split OK)";
-            }
+            if (!AiClient::testConnection(trEp, trMd, trKey, trMsg, lease.flag(), testTimeoutMs)) {
+                ok = false; msgStr = "Primary OK, split translator " + trMsg;
+            } else msgStr += " (split OK)";
         }
-        if (ok && testExtAsr && !mb->isCancelled()) {
+        if (ok && testExtAsr && !lease.isCancelled()) {
             std::string asrErr;
-            if (!testExternalAsrConnection(preview, asrErr, mb->cancelFlag(), std::min(testTimeoutMs, 12000))) {
-                ok = false;
-                msgStr = "Primary OK, ASR failed (" + asrErr + ")";
-            } else {
-                msgStr += " \xC2\xB7 ASR OK";
-            }
+            if (!testExternalAsrConnection(preview, asrErr, lease.flag(), std::min(testTimeoutMs, 12000))) {
+                ok = false; msgStr = "Primary OK, ASR failed (" + asrErr + ")";
+            } else msgStr += " \xC2\xB7 ASR OK";
         }
-        if (ok && testExtTts && !mb->isCancelled()) {
+        if (ok && testExtTts && !lease.isCancelled()) {
             TtsStreamResult ttsRes = synthesizeCloudTtsStream(
-                TtsCloudConfig::fromAppConfig(preview), "Hi", nullptr, mb->cancelFlag(), "-");
-            if (!ttsRes.ok) {
-                ok = false;
-                msgStr = "Primary OK, TTS failed (" + ttsRes.error + ")";
-            } else {
-                msgStr += " \xC2\xB7 TTS OK";
-            }
+                TtsCloudConfig::fromAppConfig(preview), "Hi", nullptr, lease.flag(), "-");
+            if (!ttsRes.ok) { ok = false; msgStr = "Primary OK, TTS failed (" + ttsRes.error + ")"; }
+            else msgStr += " \xC2\xB7 TTS OK";
         }
-        if (ok && !cloudTrMd.empty() && cloudTrMd != md && !mb->isCancelled()) {
+        if (ok && !cloudTrMd.empty() && cloudTrMd != md && !lease.isCancelled()) {
             std::string trMsg;
-            bool trOk = AiClient::testConnection(ep, cloudTrMd, key, trMsg, mb->cancelFlag(), testTimeoutMs);
-            if (!trOk) {
-                ok = false;
-                msgStr = "Primary OK, translator " + trMsg;
-            } else {
-                msgStr += " · Translate OK";
-            }
+            if (!AiClient::testConnection(ep, cloudTrMd, key, trMsg, lease.flag(), testTimeoutMs)) {
+                ok = false; msgStr = "Primary OK, translator " + trMsg;
+            } else msgStr += " · Translate OK";
         }
         const bool distinctDec = !cloudDecMd.empty() &&
             (isGeminiDecisionsTarget(ep, cloudDecMd) || isBailianDecisionsTarget(ep, cloudDecMd) ||
              (cloudDecMd != md && cloudDecMd != cloudTrMd));
-        if (ok && distinctDec && !mb->isCancelled()) {
+        if (ok && distinctDec && !lease.isCancelled()) {
             std::string decMsg;
-            bool decOk = testDecisionConnection(ep, cloudDecMd, key, decMsg, mb->cancelFlag(), std::min(testTimeoutMs, 10000));
-            if (!decOk) {
-                ok = false;
-                msgStr = "Primary OK, decision " + decMsg;
-            } else {
-                msgStr += " · Decision OK";
-            }
+            if (!testDecisionConnection(ep, cloudDecMd, key, decMsg, lease.flag(), std::min(testTimeoutMs, 10000))) {
+                ok = false; msgStr = "Primary OK, decision " + decMsg;
+            } else msgStr += " · Decision OK";
         }
-        if (mb->isCancelled()) return;
+        if (lease.isCancelled()) return;
         AsyncMsg m;
         m.type = AsyncMsg::Type::TestConn;
         m.connTarget = target;
-        m.reqGen = reqGen;
+        m.reqGen = lease.gen;
         m.ok = ok;
         m.text = std::move(msgStr);
         mb->post(std::move(m));
@@ -325,7 +302,7 @@ void SettingsWindow::drainAsyncMailbox() {
                 break;
 
             case AsyncMsg::Type::AutoDetectExternal:
-                if (m.reqGen != 0 && m.reqGen != asyncReqGen_) break;
+                if (m.reqGen != 0 && !aiTestSlot_.isCurrent(m.reqGen)) break;
                 if (m.ok) {
                     workingCfg_.ai.externalEndpoint = m.endpoint;
                     if (!m.suggestedModel.empty()) workingCfg_.ai.externalModel = m.suggestedModel;
@@ -344,7 +321,7 @@ void SettingsWindow::drainAsyncMailbox() {
                 break;
 
             case AsyncMsg::Type::TestConn: {
-                if (m.reqGen != 0 && m.reqGen != asyncReqGen_) break;
+                if (m.reqGen != 0 && !aiTestSlot_.isCurrent(m.reqGen)) break;
                 std::wstring& dst = (m.connTarget == 0) ? builtinStatusText_
                                   : (m.connTarget == 1 ? externalStatusText_ : cloudStatusText_);
                 int& kind = (m.connTarget == 0) ? builtinStatusKind_

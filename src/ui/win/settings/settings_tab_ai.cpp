@@ -498,6 +498,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
                 AiProvider next = static_cast<AiProvider>(ct.index);
                 if (next != activeProvider_) {
                     stopVoicePreview();
+                    aiTestSlot_.cancel();
                     if (activeProvider_ == AiProvider::CloudApi) stashCloudProfile(workingCfg_, cloudApiMode_);
                     activeProvider_ = next;
                     if (activeProvider_ == AiProvider::ExternalLocal) syncExternalEditsFromConfig();
@@ -552,6 +553,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
 
         case ACT_EXT_ASR_MODE_SEG:
             if ((ct.index == 0 || ct.index == 1) && ct.index != extAsrModeIdx_) {
+                aiTestSlot_.cancel();
                 dropdown_.close();
                 extAsrModeIdx_ = ct.index;
                 workingCfg_.ai.externalAsrMode = (extAsrModeIdx_ == 1) ? "external" : "builtin";
@@ -566,6 +568,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
         case ACT_EXT_TTS_MODE_SEG:
             if (ct.index >= 0 && ct.index <= 2 && ct.index != extTtsModeIdx_) {
                 stopVoicePreview();
+                aiTestSlot_.cancel();
                 dropdown_.close();
                 extTtsModeIdx_ = ct.index;
                 workingCfg_.ai.externalTtsMode = (extTtsModeIdx_ == 2) ? "external" : (extTtsModeIdx_ == 1 ? "builtin" : "system");
@@ -591,6 +594,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
                 CloudApiMode nextMode = static_cast<CloudApiMode>(ct.index);
                 if (nextMode != cloudApiMode_) {
                     stopVoicePreview();
+                    aiTestSlot_.cancel();
                     dropdown_.close();
                     switchCloudProfile(workingCfg_, cloudApiMode_, nextMode);
                     cloudApiMode_ = nextMode;
@@ -631,6 +635,7 @@ bool SettingsWindow::handleAiSetupAction(const ClickTarget& ct) {
             const bool isExt = (ct.kind == ACT_EXT_PRESET);
             const auto& presets = isExt ? externalPresets() : cloudPresets();
             if (ct.index >= 0 && ct.index < static_cast<int>(presets.size())) {
+                aiTestSlot_.cancel();
                 if (isExt) {
                     applyExternalPreset(workingCfg_.ai, presets[ct.index]);
                     syncExternalEditsFromConfig();

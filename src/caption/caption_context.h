@@ -2,6 +2,7 @@
 
 #include "audio/audio_capture.h"
 #include "capture/screen_capture.h"
+#include "common/cancel_signal.h"
 #include "common/types.h"
 
 #include <atomic>
@@ -192,7 +193,7 @@ private:
     bool paused_ = false;
     bool exit_ = false;
     uint64_t sessionGen_ = 0;
-    std::shared_ptr<std::atomic<bool>> cancelFlag_;
+    LatestCancelSlot cancelSlot_;
 
     uint64_t sessionStartedMs_ = 0;
     uint64_t pausedAtMs_ = 0;

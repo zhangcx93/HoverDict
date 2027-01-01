@@ -3,6 +3,7 @@
 #include "app/app_types.h"
 #include "app/ui_presenters.h"
 #include "capture/screen_capture.h"
+#include "common/cancel_signal.h"
 #include "common/latest_worker.h"
 #include "dict/dict_manager.h"
 #include "ocr/cjk_glyph_matcher.h"
@@ -118,7 +119,7 @@ private:
 
     std::atomic<uint64_t> currentReqId_{ 0 };
     std::mutex cancelMu_;
-    std::shared_ptr<std::atomic<bool>> activeCancel_;
+    LatestCancelSlot activeCancel_;
     std::shared_ptr<AiGate> activeAiGate_;
 
     uint64_t prefetchReqId_ = 0;

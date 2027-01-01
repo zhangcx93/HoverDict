@@ -4,6 +4,7 @@
 #include "capture/win/screen_capture_win.h"
 #include "common/types.h"
 #include "platform/win/win32_window_utils.h"
+#include "platform/win/window_driver_win.h"
 #include "ui/word_highlight_core.h"
 #include "ui/win/word_highlight_renderer.h"
 #include "ui/win/word_highlight_watcher.h"
@@ -65,8 +66,11 @@ public:
 private:
     enum class AnimPhase : uint8_t { Hidden = 0, FadingIn, Steady, PostDismissHold, FadingOut };
 
-    static constexpr UINT_PTR kAnimTimerId            = 3101;
-    static constexpr UINT_PTR kPostDismissHoldTimerId = 3102;
+    static constexpr UINT_PTR kFallbackAnimTimerId = 3101;
+    static constexpr UINT_PTR kDeadlineTimerId     = 3102;
+    enum DeadlineSlot : size_t {
+        kDeadlinePostDismissHold = 0,
+    };
     static constexpr UINT WM_APP_HIGHLIGHT_CONTENT_LOST = WM_APP + 160;
     static constexpr UINT WM_APP_HIGHLIGHT_SAMPLE_LOCAL = WM_APP + 161;
     static constexpr UINT WM_APP_HIGHLIGHT_VSYNC        = WM_APP + 162;
@@ -76,16 +80,12 @@ private:
                                           LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
 
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
-    void startAnimTimer();
-    void stopAnimTimer();
-    void armPostDismissHoldTimer();
-    void stopPostDismissHoldTimer();
     void installWatchHooks();
     void uninstallWatchHooks();
     void stopContentWatch();
     void onWatchWinEvent(DWORD event, HWND hwnd, LONG idObject);
     void onInputActivityNotification();
-    void tickAnimation();
+    bool tickAnimation(const ui::FrameTime& ft);
     void startFadeOut(float durationMs);
     void onContentLost(uint64_t sessionId);
     void sampleSameProcessFallbackOnUiThread(uint64_t sessionId);
@@ -114,15 +114,12 @@ private:
     float fadeStartAlpha_ = 0.0f;
     float alpha_ = 0.0f;
     float sweepProgress_ = 0.0f;
-    bool animTimerRunning_ = false;
-    bool postDismissTimerRunning_ = false;
     HWINEVENTHOOK sysEventHook_ = nullptr;
     HWINEVENTHOOK objEventHook_ = nullptr;
 
     WordHighlightRenderer renderer_;
     WordContentWatcher watcher_;
-    platform::win32::VsyncFramePacer vsyncPacer_;
-    bool vsyncReady_ = false;
+    platform::win32::WindowFrameDriver frameDriver_;
     std::function<void()> onHidden_;
 };
 

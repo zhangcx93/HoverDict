@@ -617,12 +617,8 @@ HttpResponse executeRequest(const std::string& method,
                     break;
                 }
                 const uint64_t remainingMs = activeDeadline - now;
-                // ScopedCancelWatch wakes cv immediately on signalCancel(); 100ms ceiling (matching
-                // Windows http_client_win.cpp) preserves compatibility with raw atomic .store(true) callers.
-                const uint64_t waitMs = cancelFlag
-                    ? std::min<uint64_t>(remainingMs, 100ULL)
-                    : remainingMs;
-                ctx->cv.wait_for(lk, std::chrono::milliseconds(waitMs));
+                // Pure event-driven wait: ScopedCancelWatch wakes cv immediately on signalCancel().
+                ctx->cv.wait_for(lk, std::chrono::milliseconds(remainingMs));
             }
             const bool needAbortTask = !ctx->done || ctx->abortedByClient;
             ctx->detachedByCaller = true;
@@ -779,11 +775,7 @@ HttpDownloadResult httpDownloadFile(const std::string& url,
                     lk.lock();
                     break;
                 }
-                if (cancelFlag) {
-                    ctx->cv.wait_for(lk, std::chrono::milliseconds(100));
-                } else {
-                    ctx->cv.wait(lk, [&]() { return ctx->done; });
-                }
+                ctx->cv.wait(lk, [&]() { return ctx->done || ctx->cancelledByClient; });
             }
             // Detach caller-owned pointers and close file under ctx->mu so any late
             // NSURLSession delegate callback cannot touch them after we return.

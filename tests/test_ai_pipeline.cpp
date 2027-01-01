@@ -5,6 +5,7 @@
 #include "ai/ai_decision.h"
 #include "ai/ai_internal.h"
 #include "ai/ai_pipeline.h"
+#include "common/cancel_signal.h"
 #include "common/json_lite.h"
 #include "dict/phonetic_utils.h"
 #include "platform/platform.h"
@@ -276,7 +277,7 @@ void testSmartCloudConcurrentPipelineInvariants() {
     std::atomic<bool> cancelFlag{ false };
     std::thread cancelThread([&]() {
         if (srv.waitForRequests(1, 2500)) {
-            cancelFlag.store(true, std::memory_order_release);
+            signalCancel(cancelFlag);
         }
     });
     const auto outCan = runSmartCloudHoverPipeline(cfg, proseHit, {}, nullptr, &dict, &cancelFlag, nullptr);

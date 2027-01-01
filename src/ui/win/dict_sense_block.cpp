@@ -474,19 +474,8 @@ void DictSenseBlock::applySenseMatches(const DictCardModel& model, bool snapImme
 
 bool DictSenseBlock::advanceReelScroll(float dt, float epsDip) {
     bool moving = false;
-    const float factor = 1.0f - std::exp(-13.5f * dt);
     for (auto& b : blocks) {
-        if (!b.useReel) continue;
-        if (std::fabs(b.targetReelScrollY - b.reelScrollY) > epsDip) {
-            b.reelScrollY += (b.targetReelScrollY - b.reelScrollY) * factor;
-            if (std::fabs(b.targetReelScrollY - b.reelScrollY) <= epsDip) {
-                b.reelScrollY = b.targetReelScrollY;
-            } else {
-                moving = true;
-            }
-        } else {
-            b.reelScrollY = b.targetReelScrollY;
-        }
+        if (b.useReel && stepSmoothValue(b.reelScrollY, b.targetReelScrollY, dt, 13.5f, epsDip)) moving = true;
     }
     return moving;
 }

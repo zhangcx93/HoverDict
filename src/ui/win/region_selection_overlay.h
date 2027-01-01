@@ -2,6 +2,7 @@
 
 #include "common/i18n.h"
 #include "common/types.h"
+#include "platform/win/window_driver_win.h"
 #include "platform/win/win32_window_utils.h"
 #include "ui/win/d2d_surface.h"
 
@@ -76,9 +77,7 @@ private:
     bool dark_ = true;
     RectI pendingRect_{};
     bool hasPendingRender_ = false;
-    bool throttleTimerRunning_ = false;
-    platform::win32::VsyncFramePacer vsyncPacer_;
-    bool vsyncReady_ = false;
+    platform::win32::WindowFrameDriver frameDriver_;
 
     // Keyboard snip mode state
     bool snipActive_ = false;

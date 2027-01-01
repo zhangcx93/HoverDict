@@ -52,17 +52,14 @@ bool WordHighlightOverlay::create(HINSTANCE hInst, ScreenCapture* capture) {
         logWarn("WordHighlightOverlay: WDA_EXCLUDEFROMCAPTURE unavailable; using structural watch fallback");
     }
 
-    vsyncReady_ = vsyncPacer_.start(hwnd_, WM_APP_HIGHLIGHT_VSYNC);
+    frameDriver_.attach(hwnd_, WM_APP_HIGHLIGHT_VSYNC, kDeadlineTimerId, kFallbackAnimTimerId);
     watcher_.startThread(hwnd_, capture, WM_APP_HIGHLIGHT_CONTENT_LOST, WM_APP_HIGHLIGHT_SAMPLE_LOCAL);
     return true;
 }
 
 void WordHighlightOverlay::destroy() {
-    stopAnimTimer();
-    stopPostDismissHoldTimer();
+    frameDriver_.reset();
     uninstallWatchHooks();
-    vsyncPacer_.shutdown();
-    vsyncReady_ = false;
     watcher_.shutdown();
     renderer_.releaseAll();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
@@ -84,7 +81,7 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
     MultiStrokeLayout nextLayout = buildMultiStrokeLayout(allRects, monitorRect, dpi);
     if (!nextLayout.valid) { hideImmediate(); return; }
 
-    stopPostDismissHoldTimer();
+    frameDriver_.disarmDeadline(kDeadlinePostDismissHold);
     const bool sameRequestUpdate = (requestId != 0 && activeReqId_ == requestId &&
                                     phase_ != AnimPhase::Hidden && phase_ != AnimPhase::FadingOut);
 
@@ -115,11 +112,11 @@ void WordHighlightOverlay::showWord(uint64_t requestId, const RectI& wordRect, u
     renderer_.rebuildGeometries(layout_);
     if (!renderer_.ensureReady(layout_.surfaceWidthPx, layout_.surfaceHeightPx)) return;
 
-    vsyncPacer_.updateTargetMonitorAt({ layout_.surfaceLeftPx, layout_.surfaceTopPx });
+    frameDriver_.updateTargetMonitorAt({ layout_.surfaceLeftPx, layout_.surfaceTopPx });
     SetWindowPos(hwnd_, HWND_TOPMOST, layout_.surfaceLeftPx, layout_.surfaceTopPx,
                  layout_.surfaceWidthPx, layout_.surfaceHeightPx, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     renderFrame();
-    if (phase_ == AnimPhase::FadingIn) startAnimTimer();
+    if (phase_ == AnimPhase::FadingIn) frameDriver_.requestAnimation();
 
     if (anchor_.enableContentWatch) {
         installWatchHooks();
@@ -138,7 +135,7 @@ bool WordHighlightOverlay::promoteOrAcknowledgeArmed(uint64_t requestId) {
     armed_ = true;
     if (contentLost_ || phase_ == AnimPhase::Hidden || phase_ == AnimPhase::FadingOut) return true;
     if (phase_ == AnimPhase::PostDismissHold) {
-        stopPostDismissHoldTimer();
+        frameDriver_.disarmDeadline(kDeadlinePostDismissHold);
         phase_ = AnimPhase::Steady;
     }
     return true;
@@ -147,7 +144,7 @@ bool WordHighlightOverlay::promoteOrAcknowledgeArmed(uint64_t requestId) {
 void WordHighlightOverlay::cancelUnarmed(uint64_t requestId) {
     if (phase_ == AnimPhase::Hidden || armed_ || (requestId != 0 && activeReqId_ != requestId)) return;
     ++watchSessionId_;
-    stopPostDismissHoldTimer();
+    frameDriver_.disarmDeadline(kDeadlinePostDismissHold);
     stopContentWatch();
     startFadeOut(100.0f);
 }
@@ -156,7 +153,7 @@ void WordHighlightOverlay::onPopupDismissed(bool quickFade) {
     if (phase_ == AnimPhase::Hidden || phase_ == AnimPhase::FadingOut) return;
     if (quickFade) {
         ++watchSessionId_;
-        stopPostDismissHoldTimer();
+        frameDriver_.disarmDeadline(kDeadlinePostDismissHold);
         stopContentWatch();
         startFadeOut(110.0f);
         return;
@@ -165,15 +162,15 @@ void WordHighlightOverlay::onPopupDismissed(bool quickFade) {
     phaseStart_ = std::chrono::steady_clock::now();
     postDismissHoldMs_ = 650.0f;
     if (alpha_ < 0.85f) { alpha_ = sweepProgress_ = 1.0f; renderFrame(); }
-    stopAnimTimer();
-    armPostDismissHoldTimer();
+    frameDriver_.cancelAnimation();
+    frameDriver_.armDeadlineAfter(kDeadlinePostDismissHold, 650ULL);
 }
 
 void WordHighlightOverlay::hideImmediate() {
     const bool wasVisible = (phase_ != AnimPhase::Hidden);
     ++watchSessionId_;
-    stopAnimTimer();
-    stopPostDismissHoldTimer();
+    frameDriver_.cancelAnimation();
+    frameDriver_.disarmDeadline(kDeadlinePostDismissHold);
     stopContentWatch();
     phase_ = AnimPhase::Hidden;
     armed_ = false;
@@ -191,7 +188,7 @@ void WordHighlightOverlay::finishAnimationsNow() {
     if (phase_ == AnimPhase::FadingIn) {
         alpha_ = sweepProgress_ = 1.0f;
         phase_ = AnimPhase::Steady;
-        stopAnimTimer();
+        frameDriver_.cancelAnimation();
         renderFrame();
     } else if (phase_ == AnimPhase::FadingOut) {
         hideImmediate();
@@ -204,42 +201,6 @@ bool WordHighlightOverlay::saveSnapshotPng(const std::wstring& path, uint32_t ba
 
 bool WordHighlightOverlay::saveCompositeOnImagePng(const std::wstring& path, const CapturedImage& bgImg) const {
     return (phase_ != AnimPhase::Hidden) && renderer_.saveCompositeOnImagePng(path, layout_, bgImg, alpha_);
-}
-
-void WordHighlightOverlay::startAnimTimer() {
-    if (!animTimerRunning_ && hwnd_) {
-        if (vsyncReady_) {
-            vsyncPacer_.setActive(true);
-        } else {
-            const UINT fbMs = static_cast<UINT>(std::max(1, 1000 / std::max(30, vsyncPacer_.refreshHz())));
-            SetTimer(hwnd_, kAnimTimerId, fbMs, nullptr);
-        }
-        animTimerRunning_ = true;
-    }
-}
-
-void WordHighlightOverlay::stopAnimTimer() {
-    if (animTimerRunning_ && hwnd_) {
-        if (vsyncReady_) {
-            vsyncPacer_.setActive(false);
-        } else {
-            KillTimer(hwnd_, kAnimTimerId);
-        }
-        animTimerRunning_ = false;
-    }
-}
-
-void WordHighlightOverlay::armPostDismissHoldTimer() {
-    if (!hwnd_) return;
-    SetTimer(hwnd_, kPostDismissHoldTimerId, 650, nullptr);
-    postDismissTimerRunning_ = true;
-}
-
-void WordHighlightOverlay::stopPostDismissHoldTimer() {
-    if (postDismissTimerRunning_ && hwnd_) {
-        KillTimer(hwnd_, kPostDismissHoldTimerId);
-    }
-    postDismissTimerRunning_ = false;
 }
 
 void CALLBACK WordHighlightOverlay::winEventHookProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
@@ -332,21 +293,21 @@ void WordHighlightOverlay::onInputActivityNotification() {
 
 void WordHighlightOverlay::startFadeOut(float durationMs) {
     if (phase_ == AnimPhase::Hidden) return;
-    stopPostDismissHoldTimer();
+    frameDriver_.disarmDeadline(kDeadlinePostDismissHold);
     stopContentWatch();
     if (alpha_ <= 0.01f) { hideImmediate(); return; }
     phase_ = AnimPhase::FadingOut;
     phaseStart_ = std::chrono::steady_clock::now();
     fadeStartAlpha_ = alpha_;
     fadeOutDurationMs_ = std::max(50.0f, durationMs);
-    startAnimTimer();
+    frameDriver_.requestAnimation();
 }
 
 void WordHighlightOverlay::onContentLost(uint64_t sessionId) {
     if (sessionId != watchSessionId_ || phase_ == AnimPhase::Hidden) return;
     contentLost_ = true;
     ++watchSessionId_;
-    stopPostDismissHoldTimer();
+    frameDriver_.disarmDeadline(kDeadlinePostDismissHold);
     stopContentWatch();
     startFadeOut(120.0f);
 }
@@ -369,30 +330,30 @@ void WordHighlightOverlay::sampleSameProcessFallbackOnUiThread(uint64_t sessionI
     if (localFallbackMisses_ >= 2) onContentLost(sessionId);
 }
 
-void WordHighlightOverlay::tickAnimation() {
-    if (phase_ == AnimPhase::Hidden) { stopAnimTimer(); return; }
-    float elapsedMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - phaseStart_).count();
+bool WordHighlightOverlay::tickAnimation(const ui::FrameTime& ft) {
+    if (phase_ == AnimPhase::Hidden) return false;
+    const float elapsedMs = ft.elapsedMsSince(phaseStart_);
     if (phase_ == AnimPhase::FadingIn) {
-        float t = std::max(0.0f, std::min(1.0f, elapsedMs / fadeInDurationMs_));
+        const float t = std::clamp(elapsedMs / fadeInDurationMs_, 0.0f, 1.0f);
         alpha_ = std::max(0.04f, easeOutCubic(t));
         sweepProgress_ = std::min(1.0f, easeOutQuad(std::min(1.0f, t * 1.08f)));
-        renderFrame();
         if (t >= 1.0f) {
             alpha_ = sweepProgress_ = 1.0f;
             phase_ = AnimPhase::Steady;
             renderFrame();
-            stopAnimTimer();
+            return false;
         }
-        return;
+        renderFrame();
+        return true;
     }
     if (phase_ == AnimPhase::FadingOut) {
-        float t = std::max(0.0f, std::min(1.0f, elapsedMs / fadeOutDurationMs_));
+        const float t = std::clamp(elapsedMs / fadeOutDurationMs_, 0.0f, 1.0f);
         alpha_ = fadeStartAlpha_ * (1.0f - easeOutCubic(t));
-        if (t >= 1.0f || alpha_ <= 0.005f) { hideImmediate(); return; }
+        if (t >= 1.0f || alpha_ <= 0.005f) { hideImmediate(); return false; }
         renderFrame();
-        return;
+        return true;
     }
-    stopAnimTimer();
+    return false;
 }
 
 void WordHighlightOverlay::renderFrame() {
@@ -405,21 +366,20 @@ LRESULT WordHighlightOverlay::handleMessage(UINT msg, WPARAM wParam, LPARAM lPar
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_NCHITTEST:     return HTTRANSPARENT;
         case WM_TIMER:
-            if (wParam == kAnimTimerId) { tickAnimation(); return 0; }
-            if (wParam == kPostDismissHoldTimerId) {
-                KillTimer(hwnd_, wParam);
-                postDismissTimerRunning_ = false;
-                if (phase_ == AnimPhase::PostDismissHold) {
-                    startFadeOut(420.0f);
-                }
+            if (frameDriver_.handleTimer(
+                    wParam,
+                    [this](const ui::FrameTime& ft) { return tickAnimation(ft); },
+                    [this](size_t slot) {
+                        if (slot == kDeadlinePostDismissHold && phase_ == AnimPhase::PostDismissHold) {
+                            startFadeOut(420.0f);
+                        }
+                    })) {
                 return 0;
             }
             break;
-        case WM_APP_HIGHLIGHT_VSYNC: {
-            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
-            tickAnimation();
+        case WM_APP_HIGHLIGHT_VSYNC:
+            frameDriver_.handleVsync([this](const ui::FrameTime& ft) { return tickAnimation(ft); });
             return 0;
-        }
         case WM_APP_HIGHLIGHT_ACTIVITY:     onInputActivityNotification(); return 0;
         case WM_APP_HIGHLIGHT_CONTENT_LOST: onContentLost(static_cast<uint64_t>(wParam)); return 0;
         case WM_APP_HIGHLIGHT_SAMPLE_LOCAL: sampleSameProcessFallbackOnUiThread(static_cast<uint64_t>(wParam)); return 0;

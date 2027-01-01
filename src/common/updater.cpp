@@ -269,7 +269,6 @@ void UpdateManager::cancelAndJoin() {
         std::lock_guard<std::mutex> lk(mu_);
         ++cancellingCount_;
         ++cancelEpoch_;
-        cancelFlag_.store(true, std::memory_order_release);
         if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) {
             t = std::move(worker_);
         }

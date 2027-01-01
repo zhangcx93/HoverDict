@@ -3,7 +3,9 @@
 #include "app/ui_presenters.h"
 #include "common/i18n.h"
 #include "common/types.h"
+#include "platform/win/window_driver_win.h"
 #include "platform/win/win32_window_utils.h"
+#include "ui/reactive_kit.h"
 #include "ui/win/d2d_surface.h"
 #include "ui/win/dict_card_primitives.h"
 #include "ui/popup_layout.h"
@@ -17,6 +19,7 @@
 #include <chrono>
 #include <functional>
 #include <string>
+#include <tuple>
 
 namespace hoverdict {
 
@@ -134,10 +137,8 @@ private:
     bool anyHoverActive() const;
     void toggleLemmaView();
     void toggleDictBlockExpand(size_t blockIndex);
-    void startAnimTimer();
-    void stopAnimTimer();
     void requestVsyncRepaint();
-    void tickAnimation();
+    bool tickAnimation(const ui::FrameTime& ft);
     float scrollConvergenceEpsDip() const;
     bool isActivelyScrolling() const;
     void updateHoverStateAtClientPt(int clientX, int clientY, bool scheduleRepaint);
@@ -146,6 +147,7 @@ private:
 
     // Implemented in popup_render.cpp
     void releaseCachedLayoutsAndSurface();
+    void invalidateOnlineMemos();
     void buildOfflineLayouts();
     void syncOfflineSenseMatches(bool snapImmediate = false);
     void rebuildEmptyHintLayout();
@@ -216,7 +218,6 @@ private:
     float shimmerPhase_ = 0.0f, speakPulse_ = 0.0f;
     SpeakerController speaker_;
     bool copiedToastActive_ = false;
-    std::chrono::steady_clock::time_point copiedToastStart_;
 
     RectF headwordRect_{}, lemmaChipRect_{}, wordSpeakerBtn_{}, sentenceSpeakerBtn_{}, pinBtn_{};
     std::wstring lemmaChipWord_;
@@ -230,10 +231,15 @@ private:
     POINT lastCursorClientPt_{};
     ui::SentenceWordHover sentenceHover_{};
 
-    platform::win32::VsyncFramePacer vsyncPacer_;
-    bool vsyncReady_ = false;
-    bool animTimerRunning_ = false;
-    std::chrono::steady_clock::time_point lastTick_;
+    enum DeadlineSlot : size_t { kDeadlineCopiedToast = 0 };
+    platform::win32::WindowFrameDriver frameDriver_;
+    bool hasPresentedFrame_ = false;
+
+    using SenseMatchKey = std::tuple<uint64_t, bool, std::string, std::string>;
+    using TextMemoKey = std::tuple<std::string, int32_t, UiLang, bool>;
+    uint64_t offlineLayoutVer_ = 0;
+    ui::MemoCell<SenseMatchKey> senseMatchMemo_;
+    ui::MemoCell<TextMemoKey, float> aiHeaderMemo_, aiProviderMemo_, aiContextMemo_, aiErrorMemo_;
 
     float headwordMidY_ = 0.0f, phoneticY_ = 0.0f, stickyHeaderH_ = 56.0f;
     float emptyHintY_ = 0.0f, emptyHintH_ = 0.0f;

@@ -88,14 +88,13 @@ bool RegionSelectionOverlay::ensureWindowsCreated() {
     SetWindowDisplayAffinity(boxHwnd_,  kWdaExcludeFromCapture);
     SetWindowDisplayAffinity(veilHwnd_, kWdaExcludeFromCapture);
     SetWindowDisplayAffinity(hintHwnd_, kWdaExcludeFromCapture);
-    if (!vsyncReady_) vsyncReady_ = vsyncPacer_.start(boxHwnd_, WM_APP_REGION_VSYNC);
+    frameDriver_.attach(boxHwnd_, WM_APP_REGION_VSYNC, 0, kThrottleTimerId, true);
     return true;
 }
 
 void RegionSelectionOverlay::destroy() {
     hideImmediate();
-    vsyncPacer_.shutdown();
-    vsyncReady_ = false;
+    frameDriver_.reset();
     boxBrush_.Reset();
     draftDashStyle_.Reset();
     cachedBoxRt_ = nullptr;
@@ -108,13 +107,7 @@ void RegionSelectionOverlay::destroy() {
 }
 
 void RegionSelectionOverlay::hideBoxOnly() {
-    if (vsyncReady_) {
-        vsyncPacer_.setActive(false);
-    }
-    if (throttleTimerRunning_ && boxHwnd_) {
-        KillTimer(boxHwnd_, kThrottleTimerId);
-        throttleTimerRunning_ = false;
-    }
+    frameDriver_.cancelAnimation();
     hasPendingRender_ = false;
     boxVisible_ = false;
     pendingRect_ = {};
@@ -160,24 +153,13 @@ void RegionSelectionOverlay::updateDragRect(const RectI& screenRect, bool dark) 
 
     const POINT midPt{ (screenRect.left + screenRect.right) / 2,
                        (screenRect.top + screenRect.bottom) / 2 };
-    vsyncPacer_.updateTargetMonitorAt(midPt);
+    frameDriver_.updateTargetMonitorAt(midPt);
 
     if (!boxVisible_) {
-        if (throttleTimerRunning_) {
-            KillTimer(boxHwnd_, kThrottleTimerId);
-            throttleTimerRunning_ = false;
-        }
         renderBoxNow();
         return;
     }
-
-    if (vsyncReady_) {
-        vsyncPacer_.requestSingleFrame();
-    } else if (!throttleTimerRunning_) {
-        const UINT fbMs = static_cast<UINT>(std::max(1, 1000 / std::max(30, vsyncPacer_.refreshHz())));
-        SetTimer(boxHwnd_, kThrottleTimerId, fbMs, nullptr);
-        throttleTimerRunning_ = true;
-    }
+    frameDriver_.requestFrame();
 }
 
 void RegionSelectionOverlay::renderBoxNow(bool isRetry) {
@@ -351,16 +333,11 @@ LRESULT RegionSelectionOverlay::handleBoxMessage(UINT msg, WPARAM wParam, LPARAM
     switch (msg) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_NCHITTEST:     return HTTRANSPARENT;
-        case WM_APP_REGION_VSYNC: {
-            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
-            if (hasPendingRender_) renderBoxNow();
+        case WM_APP_REGION_VSYNC:
+            frameDriver_.handleVsync([this](const ui::FrameTime&) { if (hasPendingRender_) renderBoxNow(); return false; });
             return 0;
-        }
         case WM_TIMER:
-            if (wParam == kThrottleTimerId) {
-                KillTimer(boxHwnd_, kThrottleTimerId);
-                throttleTimerRunning_ = false;
-                if (hasPendingRender_) renderBoxNow();
+            if (frameDriver_.handleTimer(wParam, [this](const ui::FrameTime&) { if (hasPendingRender_) renderBoxNow(); return false; }, [](size_t) {})) {
                 return 0;
             }
             break;

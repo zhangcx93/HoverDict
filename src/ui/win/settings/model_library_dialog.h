@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/model_manager.h"
+#include "common/cancel_signal.h"
 #include "common/i18n.h"
 #include "common/types.h"
 #include "ui/win/settings/model_dialogs.h"
@@ -167,7 +168,7 @@ private:
     std::vector<MarketRowLayout> marketHitRows_, marketQuantRows_;
 
     uint64_t modelObsToken_ = 0;
-    uint64_t marketReqGen_ = 0;
+    LatestCancelSlot marketReqSlot_;
     std::shared_ptr<std::atomic<bool>> deleteBusy_ = std::make_shared<std::atomic<bool>>(false);
     settings_ui::JoinableTaskGroup asyncTasks_;
 };

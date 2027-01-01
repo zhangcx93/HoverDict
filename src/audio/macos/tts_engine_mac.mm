@@ -167,7 +167,7 @@ struct MacTtsRuntime {
     std::atomic<bool> alive{ true };
     std::atomic<uint64_t> latestGen{ 0 };
     std::mutex cancelMu;
-    std::shared_ptr<std::atomic<bool>> activeCloudCancel;
+    LatestCancelSlot activeCloudCancel;
     std::weak_ptr<AudioQueuePcmStreamer> activeStreamer;
     dispatch_queue_t streamQueue = nil;
     // Accessed strictly on main queue:
@@ -346,11 +346,10 @@ float mapMultiplierToAvSpeechRate(double speed) {
     return std::clamp(r, minRate, maxRate);
 }
 
-std::shared_ptr<std::atomic<bool>> cancelActiveStreamLocked(const std::shared_ptr<MacTtsRuntime>& rt) {
-    auto prev = rt->activeCloudCancel;
-    if (prev) prev->store(true, std::memory_order_release);
-    if (auto sp = rt->activeStreamer.lock()) sp->notifyCancel();
-    return prev;
+void notifyActiveStreamerCancel(const std::shared_ptr<MacTtsRuntime>& rt) {
+    std::shared_ptr<AudioQueuePcmStreamer> sp;
+    { std::lock_guard<std::mutex> lk(rt->cancelMu); sp = rt->activeStreamer.lock(); }
+    if (sp) sp->notifyCancel();
 }
 
 } // namespace
@@ -500,12 +499,8 @@ void TtsEngine::stop() {
     }
     if (rt) {
         rt->alive.store(false, std::memory_order_release);
-        std::shared_ptr<std::atomic<bool>> cancelToSignal;
-        {
-            std::lock_guard<std::mutex> lk(rt->cancelMu);
-            cancelToSignal = cancelActiveStreamLocked(rt);
-        }
-        if (cancelToSignal) signalCancel(*cancelToSignal);
+        rt->activeCloudCancel.cancel();
+        notifyActiveStreamerCancel(rt);
         {
             std::lock_guard<std::mutex> lk(rt->cbMu);
             rt->onState = nullptr;
@@ -613,15 +608,8 @@ uint64_t TtsEngine::speakAsync(const std::string& text, const std::string& langH
     auto rt = lookupRuntime(this);
     if (!rt) return 0;
     rt->latestGen.store(gen, std::memory_order_release);
-
-    auto cloudCancel = std::make_shared<std::atomic<bool>>(false);
-    std::shared_ptr<std::atomic<bool>> cancelToSignal;
-    {
-        std::lock_guard<std::mutex> lk(rt->cancelMu);
-        cancelToSignal = cancelActiveStreamLocked(rt);
-        rt->activeCloudCancel = cloudCancel;
-    }
-    if (cancelToSignal) signalCancel(*cancelToSignal);
+    auto cloudCancel = rt->activeCloudCancel.restart().cancel;
+    notifyActiveStreamerCancel(rt);
 
     std::string textCopy = std::move(trimmed);
     std::string langHintCopy = langHint;
@@ -780,15 +768,8 @@ uint64_t TtsEngine::previewAsync(const TtsPreviewRequest& req, PreviewCallback o
         rt->onPreviewState = std::move(onPreviewState);
     }
     rt->latestGen.store(gen, std::memory_order_release);
-
-    auto cloudCancel = std::make_shared<std::atomic<bool>>(false);
-    std::shared_ptr<std::atomic<bool>> cancelToSignal;
-    {
-        std::lock_guard<std::mutex> lk(rt->cancelMu);
-        cancelToSignal = cancelActiveStreamLocked(rt);
-        rt->activeCloudCancel = cloudCancel;
-    }
-    if (cancelToSignal) signalCancel(*cancelToSignal);
+    auto cloudCancel = rt->activeCloudCancel.restart().cancel;
+    notifyActiveStreamerCancel(rt);
 
     if (req.engine == TtsPreviewRequest::Engine::System) {
         std::string textCopy = std::move(trimmed);
@@ -916,12 +897,8 @@ void TtsEngine::cancelPlayback() {
     auto rt = lookupRuntime(this);
     if (!rt) return;
     rt->latestGen.store(gen, std::memory_order_release);
-    std::shared_ptr<std::atomic<bool>> cancelToSignal;
-    {
-        std::lock_guard<std::mutex> lk(rt->cancelMu);
-        cancelToSignal = cancelActiveStreamLocked(rt);
-    }
-    if (cancelToSignal) signalCancel(*cancelToSignal);
+    rt->activeCloudCancel.cancel();
+    notifyActiveStreamerCancel(rt);
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!rt->alive.load(std::memory_order_acquire)) return;
         if (rt->synth && (rt->synth.isSpeaking || rt->synth.isPaused)) {

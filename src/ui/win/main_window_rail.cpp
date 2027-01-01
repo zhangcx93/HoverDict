@@ -42,8 +42,8 @@ void MainWindow::resetPillHoverState() {
 
 void MainWindow::scrollHistoryRailBy(float delta) {
     targetHistoryScrollX_ = std::clamp(targetHistoryScrollX_ + delta, 0.0f, historyMaxScrollX_);
-    if (vsyncReady_) {
-        startAnimPacer();
+    if (frameDriver_.isVsyncReady()) {
+        frameDriver_.requestAnimation();
     } else {
         historyScrollX_ = targetHistoryScrollX_;
         if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
@@ -87,11 +87,11 @@ void MainWindow::syncPillDeleteRevealTimer(int nextPillIdx) {
     uint64_t nextId = (nextPillIdx >= 0 && nextPillIdx < static_cast<int>(histPills_.size()))
         ? histPills_[static_cast<size_t>(nextPillIdx)].id : 0;
     if (nextId == pillRevealTargetId_) return;
-    if (hwnd_) KillTimer(hwnd_, kTimerPillDeleteReveal);
+    frameDriver_.disarmDeadline(kDeadlinePillDeleteReveal);
     pillRevealTargetId_ = nextId;
     pillDeleteRevealed_ = false;
     if (nextId != 0 && hwnd_ && !railDragging_) {
-        SetTimer(hwnd_, kTimerPillDeleteReveal, kPillDeleteRevealDelayMs, nullptr);
+        frameDriver_.armDeadlineAfter(kDeadlinePillDeleteReveal, kPillDeleteRevealDelayMs);
     }
 }
 
@@ -155,6 +155,7 @@ void MainWindow::selectHistoryItem(uint64_t id, bool resetScroll) {
         targetScrollY_ = 0.0f;
     }
     copiedToast_ = false;
+    frameDriver_.disarmDeadline(kDeadlineCopiedToast);
     activeEncounterSpeakerIdx_ = -1;
     speaker_.reset();
 

@@ -12,6 +12,7 @@
 #include "caption/local_speech_stream.h"
 #include "common/config.h"
 #include "common/json_lite.h"
+#include "platform/net.h"
 #include "platform/platform.h"
 
 #include <atomic>
@@ -928,5 +929,47 @@ void testEventDrivenPrimitivesAndScaleDown() {
         fb.pipe.setLocalOnly(true);
         EXPECT_TRUE(fb.waitDone(3));
         fb.shutdown();
+    }
+
+    // 3) WebSocketClient duplex close FSM: server-side close/drop immediately fails subsequent/concurrent sends
+    {
+        LoopbackMockWsServer srv;
+        std::atomic<bool> allowDrop{ false };
+        EXPECT_TRUE(srv.start([&](const LoopbackMockWsServer::ClientConn& cc) {
+            uint8_t op = 0; std::string msg;
+            if (cc.recvMsg(op, msg)) {
+                cc.sendClose(1011, "server-drop");
+            }
+            const uint64_t dl = platform::monotonicMs() + 1500ULL;
+            while (!allowDrop.load(std::memory_order_acquire) && platform::monotonicMs() < dl) {
+                platform::sleepMs(10);
+            }
+        }));
+        std::mutex mu; std::condition_variable cv; bool closedOrErr = false;
+        platform::WebSocketClient ws;
+        platform::WebSocketConnectOptions opts; opts.url = srv.wsBaseUrl() + "/duplex";
+        platform::WebSocketCallbacks cbs;
+        cbs.onClosed = [&](uint16_t, const std::string&) {
+            std::lock_guard<std::mutex> lk(mu); closedOrErr = true; cv.notify_all();
+        };
+        cbs.onError = [&](const std::string&) {
+            std::lock_guard<std::mutex> lk(mu); closedOrErr = true; cv.notify_all();
+        };
+        std::string err;
+        EXPECT_TRUE(ws.connect(opts, std::move(cbs), nullptr, err));
+        EXPECT_TRUE(ws.sendText("trigger-drop", err));
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(2), [&]() { return closedOrErr; }));
+        }
+        const auto tSend0 = std::chrono::steady_clock::now();
+        std::string sendErr;
+        const bool sendOk = ws.sendText("after-drop", sendErr);
+        const double sendMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tSend0).count();
+        EXPECT_FALSE(sendOk);
+        EXPECT_TRUE(sendMs < 500.0);
+        allowDrop.store(true, std::memory_order_release);
+        ws.close();
+        srv.stop();
     }
 }

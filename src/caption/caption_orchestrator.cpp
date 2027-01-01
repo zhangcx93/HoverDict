@@ -1,4 +1,5 @@
 #include "caption/caption_orchestrator.h"
+#include "common/cancel_signal.h"
 #include "common/fs_utils.h"
 #include "common/i18n.h"
 #include "common/log.h"
@@ -22,8 +23,6 @@ bool routeSupportsTranslation(CaptionDisplayMode mode, bool routeResolved, const
 } // namespace
 
 CaptionOrchestrator::CaptionOrchestrator() {
-    sessionCancel_ = std::make_shared<std::atomic<bool>>(false);
-    clearCancel_ = std::make_shared<std::atomic<bool>>(false);
     wireWorkerRetirementCallbacks();
     wireFallbackCallbacks();
     wireLocalSpeechCallbacks();
@@ -70,12 +69,6 @@ void CaptionOrchestrator::routeCapturedPcm(const int16_t* pcm, size_t count) {
         hearingSpeech_.store(fallbackPipeline_.feedPcm16(pcm, count, true), std::memory_order_release);
     }
 }
-void CaptionOrchestrator::rotateClearCancelLocked() {
-    clearEpoch_.fetch_add(1, std::memory_order_acq_rel);
-    if (clearCancel_) clearCancel_->store(true, std::memory_order_release);
-    clearCancel_ = std::make_shared<std::atomic<bool>>(false);
-}
-
 bool CaptionOrchestrator::canAcceptTranslationCallback(uint64_t sessGen) const {
     return !shuttingDown_.load(std::memory_order_acquire) && sessGen == sessionGen_.load(std::memory_order_acquire) &&
            active_.load(std::memory_order_acquire) &&
@@ -145,7 +138,7 @@ void CaptionOrchestrator::wireFallbackCallbacks() {
         out.active = active_.load(std::memory_order_acquire);
         out.displayMode = static_cast<CaptionDisplayMode>(displayMode_.load(std::memory_order_acquire));
         out.cfg = cfgSnap_; out.modelMgr = modelMgr_; out.prepareLocalLlm = prepareLocalLlm_;
-        out.cancelFlag = clearCancel_; out.routeResolved = routeResolved_;
+        out.cancelFlag = clearCancel_.currentFlag(); out.routeResolved = routeResolved_;
         if (routeResolved_) out.route = cachedRoute_;
         return true;
     };
@@ -480,12 +473,11 @@ void CaptionOrchestrator::start(const AppConfig& cfg) {
     const uint64_t newGen = sessionGen_.fetch_add(1, std::memory_order_acq_rel) + 1;
     localSpeechStream_.resetWindow();
 
-    auto newCancel = std::make_shared<std::atomic<bool>>(false);
+    sessionCancel_.restart();
+    clearEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    clearCancel_.restart();
     {
         std::lock_guard<std::mutex> lk(stateMu_);
-        if (sessionCancel_) sessionCancel_->store(true, std::memory_order_release);
-        sessionCancel_ = newCancel;
-        rotateClearCancelLocked();
         minLocalWindowEpoch_ = localSpeechStream_.currentWindowEpoch();
         cfgSnap_ = cfg;
         routeResolved_ = wsFallbackForced_ = forceAsrReconnect_ = false;
@@ -524,14 +516,15 @@ void CaptionOrchestrator::stopAsync() {
     contextAccumulator_.stopSession(newGen);
     {
         std::lock_guard<std::mutex> lk(stateMu_);
-        if (sessionCancel_) sessionCancel_->store(true, std::memory_order_release);
-        rotateClearCancelLocked();
+        clearEpoch_.fetch_add(1, std::memory_order_acq_rel);
         minLocalWindowEpoch_ = localSpeechStream_.currentWindowEpoch();
         forceAsrReconnect_ = warmingUp_ = false;
         center_.sealForStop(platform::monotonicMs());
         llmWatcher_.resetInFlight();
         (void)llmWatcher_.drainEffects();
     }
+    sessionCancel_.cancel();
+    clearCancel_.cancel();
     fallbackPipeline_.stopSession(newGen);
     bool ctrlRunning = false;
     { std::lock_guard<std::mutex> clk(ctrlMu_); ctrlRunning = ctrlWorkerRunning_; }
@@ -702,9 +695,10 @@ void CaptionOrchestrator::clearTranscript() {
     const auto src = static_cast<AudioCaptureSource>(source_.load(std::memory_order_acquire));
     const bool isP = paused_.load(std::memory_order_acquire);
     localSpeechStream_.resetWindow();
+    clearEpoch_.fetch_add(1, std::memory_order_acq_rel);
+    clearCancel_.restart();
     {
         std::lock_guard<std::mutex> lk(stateMu_);
-        rotateClearCancelLocked();
         minLocalWindowEpoch_ = localSpeechStream_.currentWindowEpoch();
         center_.clear();
         (void)llmWatcher_.drainEffects();
@@ -842,7 +836,7 @@ void CaptionOrchestrator::ctrlWorkerLoop() {
                 cfg = cfgSnap_; mgr = modelMgr_;
                 needRoute = !routeResolved_; forcedFallback = wsFallbackForced_;
                 forceReconnect = forceAsrReconnect_; forceAsrReconnect_ = false;
-                route = cachedRoute_; cancelSnap = sessionCancel_;
+                route = cachedRoute_; cancelSnap = sessionCancel_.currentFlag();
             }
 
             bool needLocalWarmup = false;

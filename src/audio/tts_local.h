@@ -125,6 +125,8 @@ public:
 
     // Lock-free idle-unload eligibility check reading atomic activity/startup state (never locks mu_).
     bool shouldUnloadForIdle(uint64_t nowMs, uint64_t idleTimeoutMs = kDefaultIdleUnloadMs) const;
+    uint64_t nextIdleUnloadDeadlineMs(uint64_t nowMs = 0,
+                                      uint64_t idleTimeoutMs = kDefaultIdleUnloadMs) const;
 
     bool isRunning() const;
     int activePort() const;

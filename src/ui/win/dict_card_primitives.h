@@ -1,11 +1,14 @@
 #pragma once
 
 #include "ui/dict_view_model.h"
+#include "ui/reactive_kit.h"
 #include "ui/win/design_system.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wrl/client.h>
+
+#include <tuple>
 
 #include <cstdint>
 #include <string>
@@ -243,6 +246,9 @@ struct SentenceWordHover {
 
 // Shared inset bilingual sentence card with editorial highlights, interactive hover word-pair mapping & top-right speaker glyph.
 struct BilingualSentenceBlock {
+    using SideKey = std::tuple<std::string, std::vector<TextSpan>, int32_t, IDWriteTextFormat*, IDWriteTextFormat*>;
+    using AlignKey = std::tuple<uint64_t, uint64_t, std::vector<WordAlignment>>;
+
     Microsoft::WRL::ComPtr<IDWriteTextLayout> enLay;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> zhLay;
     std::wstring enWide;
@@ -254,8 +260,14 @@ struct BilingualSentenceBlock {
     bool trIsCjk = false;
     float enRelY = 0.0f;
     float zhRelY = 0.0f;
+    float enH_ = 0.0f;
+    float zhH_ = 0.0f;
+    float enOptMid_ = 0.0f;
     float boxH = 0.0f;
     RectF speakerRelRect{}; // Relative to box top-left (boxX, boxY)
+    MemoCell<SideKey> srcMemo_;
+    MemoCell<SideKey> trMemo_;
+    MemoCell<AlignKey> alignMemo_;
 
     void clear();
 

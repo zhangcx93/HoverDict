@@ -464,17 +464,11 @@ struct MacSettingsWindow::Impl {
     std::string hfLastStatus;
     std::vector<MarketSearchHit> hfHits;
     MarketRepoInspect hfInspect;
-    uint64_t aiTestGen = 0;
-    std::shared_ptr<std::atomic<bool>> aiTestCancel;
+    LatestCancelSlot aiTestSlot;
     std::shared_ptr<std::atomic<bool>> aliveToken = std::make_shared<std::atomic<bool>>(true);
 
     uint64_t cancelPendingAiTest() {
-        const uint64_t nextGen = ++aiTestGen;
-        if (aiTestCancel) {
-            signalCancel(*aiTestCancel);
-            aiTestCancel.reset();
-        }
-        return nextGen;
+        return aiTestSlot.cancel();
     }
 
     ~Impl() {
@@ -4696,9 +4690,9 @@ struct MacSettingsWindow::Impl {
         hoverdict::MacSettingsWindow::Impl::AiTestState::Testing,
         hoverdict::trUtf8(lang, isExtProv ? hoverdict::StrId::SetStatusTestingExt : hoverdict::StrId::SetStatusTestingCloud));
 
-    const uint64_t reqGen = self.owner->cancelPendingAiTest();
-    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
-    self.owner->aiTestCancel = cancelFlag;
+    auto lease = self.owner->aiTestSlot.restart();
+    const uint64_t reqGen = lease.gen;
+    auto cancelFlag = lease.cancel;
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -4762,7 +4756,7 @@ struct MacSettingsWindow::Impl {
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!token->load(std::memory_order_acquire) || owner->aiTestGen != reqGen) return;
+            if (!token->load(std::memory_order_acquire) || !owner->aiTestSlot.isCurrent(reqGen)) return;
             owner->setAiTestStatus(
                 ok ? hoverdict::MacSettingsWindow::Impl::AiTestState::Success
                    : hoverdict::MacSettingsWindow::Impl::AiTestState::Error,
@@ -4778,13 +4772,15 @@ struct MacSettingsWindow::Impl {
     self.owner->setAiTestStatus(
         hoverdict::MacSettingsWindow::Impl::AiTestState::Testing,
         hoverdict::trUtf8(lang, hoverdict::StrId::SetStatusScanningExt));
-    const uint64_t reqGen = self.owner->cancelPendingAiTest();
+    auto lease = self.owner->aiTestSlot.restart();
+    const uint64_t reqGen = lease.gen;
+    auto cancelFlag = lease.cancel;
     auto token = self.owner->aliveToken;
     auto* owner = self.owner;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        auto det = hoverdict::LocalRuntimeManager::probeExternalServers();
+        auto det = hoverdict::LocalRuntimeManager::probeExternalServers(cancelFlag.get());
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (!token->load(std::memory_order_acquire) || owner->aiTestGen != reqGen) return;
+            if (!token->load(std::memory_order_acquire) || !owner->aiTestSlot.isCurrent(reqGen)) return;
             hoverdict::UiLang l = owner->currentLang();
             if (det.found) {
                 owner->draft.ai.externalEndpoint = det.endpoint;

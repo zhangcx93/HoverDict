@@ -135,7 +135,7 @@ private:
     RectF cloudKeyFieldRect_{};
     std::wstring cloudTestStatus_;
     int cloudTestStatusKind_ = 0;
-    uint64_t cloudTestGen_ = 0;
+    LatestCancelSlot cloudTestSlot_;
 
     DictDownloader* dictDownloader_ = nullptr;
     ModelManager* modelManager_ = nullptr;

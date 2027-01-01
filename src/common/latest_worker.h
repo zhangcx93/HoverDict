@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/cancel_signal.h"
 #include "platform/platform.h"
 
 #include <atomic>
@@ -123,10 +124,10 @@ private:
             std::lock_guard<std::mutex> lock(mu_);
             running_.store(false, std::memory_order_release);
             if (flush) flushOnStop_ = true;
-            stop_.store(true, std::memory_order_release);
             workerActive_ = false;
             toJoin = std::move(thread_);
         }
+        signalCancel(stop_);
         cv_.notify_all();
         if (toJoin.joinable()) toJoin.join();
 
@@ -209,10 +210,10 @@ public:
         {
             std::lock_guard<std::mutex> lock(mu_);
             running_ = false;
-            stop_.store(true, std::memory_order_release);
             workerActive_ = false;
             toJoin = std::move(thread_);
         }
+        signalCancel(stop_);
         cv_.notify_all();
         if (toJoin.joinable()) toJoin.join();
         std::lock_guard<std::mutex> lock(mu_);

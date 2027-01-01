@@ -33,22 +33,23 @@
 
 ## Architecture Map (`src/`)
 
-- `common/`: config, JSON (`json_lite.h`), UTF-8/FS utils, i18n (`i18n_en.inc` single source of truth; sorted locale tables in `i18n_zh.cpp`, `i18n_tr.cpp`, `i18n_locales.cpp`).
-- `platform/`: OS abstractions (`platform.h`, `mapped_file.h`, `net.h`, `win/win32_window_utils.h`, `macos/`).
+- `common/`: config, JSON (`json_lite.h`), UTF-8/FS utils, structured cancellation (`cancel_signal.h`: `signalCancel`, `ScopedCancelWatch`, `LatestCancelSlot`), i18n (`i18n_en.inc` single source of truth; sorted locale tables in `i18n_zh.cpp`, `i18n_tr.cpp`, `i18n_locales.cpp`).
+- `platform/`: OS abstractions (`platform.h`, `mapped_file.h`, `net.h`, `win/win32_window_utils.h`, `win/window_driver_win.h`, `win/pointer_watch_win.h`, `macos/`).
 - `dict/`: offline dictionary engines (`hdict`, StarDict, MDX, macOS system dict), lemmatizer, phonetic normalization, downloader/catalog.
 - `ocr/`: WinRT/Vision OCR, tokenizer, paragraph layout, CJK glyph look-alike matcher.
 - `capture/`: screen/window capture + VLM ROI/region JPEG encoding (`screen_capture.*`).
 - `ai/`: prompts (`ai_prompts.cpp`), transport/SSE/JSON (`ai_transport.cpp`), provider connectors (`ai_connectors.cpp`), client orchestration (`ai_client.cpp`), highlight reconciliation & word/dict alignment (`highlight_reconcile.cpp`, `word_alignment.cpp`, `dict_alignment.cpp`), managed `llama-server` & model catalog/manager.
 - `input/` & `audio/`: global hotkey state machine + Win32/macOS hooks; TTS engine.
 - `app/`: lookup orchestrator, lookup history store, app services, Win32 (`win/main_win.cpp`) & macOS entrypoints.
-- `ui/`: shared theme tokens, typography, layout engine, popup placement, dictionary view-model, word-highlight geometry; Win32 D2D UI (`ui/win/` + `ui/win/settings/`); macOS Cocoa UI (`ui/macos/`).
+- `ui/`: shared theme tokens, typography, layout engine, reactive primitives (`reactive_kit.h`: `MemoCell`, `DeadlineTable`, `ReactiveFrameController`), popup placement, dictionary view-model, word-highlight geometry; Win32 D2D UI (`ui/win/` + `ui/win/settings/`); macOS Cocoa UI (`ui/macos/`).
 - `qa/win/`: live Windows QA harness (`qa_ui_runner.cpp`, `qa_ocr_vision.cpp`, `qa_helpers.cpp`) invoked via `HoverDict.exe --qa-test <dir>`.
 
 ## Enforced Invariants (Rule -> Enforcer)
 
 | Invariant | Enforced By |
 | --- | --- |
-| No blocking Win32 calls or hardware D3D/D2D devices in `src/ui/win/` | `testNonBlockingUiSourceInvariants()` in `tests/test_codebase_invariants.cpp` |
+| No blocking Win32 calls, hardware D3D/D2D, raw `SetTimer`, or raw `VsyncFramePacer` in `src/ui/win/` | `testNonBlockingUiSourceInvariants()` in `tests/test_codebase_invariants.cpp` |
+| No short-timeout `WaitForSingleObject(<50ms)` polling in Win32 audio/AI or raw `cancel*->store(true)` bypassing `signalCancel()` | `testNonBlockingUiSourceInvariants()` in `tests/test_codebase_invariants.cpp` |
 | No Windows/MSVC headers or APIs in shared `src/` layer | `testCrossPlatformSourceInvariants()` in `tests/test_codebase_invariants.cpp` |
 | Non-macOS `.cpp` files stay `<= 1,050` lines (keep modules split cleanly) | `testStructuralCodebaseInvariants()` in `tests/test_codebase_invariants.cpp` |
 | Zero unused `StrId` keys in `src/common/i18n_en.inc` | `testStructuralCodebaseInvariants()` in `tests/test_codebase_invariants.cpp` |

@@ -435,9 +435,9 @@ public:
                 return false;
             }
             const uint64_t remainingMs = activeDeadline - now;
-            const uint64_t waitMs = cancelFlag
-                ? std::min<uint64_t>(remainingMs, 100ULL)
-                : std::min<uint64_t>(remainingMs, 0x7FFFFFFFULL);
+            // Pure event-driven kernel wait: `ScopedCancelWatch` signals `cancelEvent` instantaneously
+            // on `signalCancel()` / `CancelSource::cancel()`, eliminating periodic cancel polling.
+            const uint64_t waitMs = std::min<uint64_t>(remainingMs, 0x7FFFFFFFULL);
             HANDLE handles[2] = { state_->stepEvent, state_->cancelEvent };
             const DWORD handleCount = cancelFlag ? 2u : 1u;
             const DWORD waitRc = WaitForMultipleObjects(handleCount, handles, FALSE, static_cast<DWORD>(waitMs));

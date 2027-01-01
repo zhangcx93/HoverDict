@@ -124,7 +124,7 @@ void MainWindow::speakSentenceText(const std::string& text, const std::string& l
         [this](const std::string& t, const std::string& l) { return cbs_.onSpeak ? cbs_.onSpeak(t, l) : 0ULL; },
         [this]() { if (cbs_.onStopSpeak) cbs_.onStopSpeak(); },
         langHint);
-    if (speaker_.speaking) startAnimPacer();
+    if (speaker_.speaking) frameDriver_.requestAnimation();
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -141,56 +141,25 @@ void MainWindow::beginManualQuery(const std::string& q, int64_t timestampMs) {
     dict_ = (!displayIsSentence_ && cbs_.onOfflineLookup) ? cbs_.onOfflineLookup(q) : DictEntry{};
 }
 
-void MainWindow::startAnimPacer() {
-    if (!hwnd_ || !vsyncReady_ || animRunning_ || IsIconic(hwnd_)) return;
-    lastAnimTick_ = std::chrono::steady_clock::now();
-    vsyncPacer_.setActive(true);
-    animRunning_ = true;
-}
-
-void MainWindow::stopAnimPacer() {
-    if (!animRunning_) return;
-    vsyncPacer_.setActive(false);
-    animRunning_ = false;
-}
-
-void MainWindow::tickAnimation() {
-    if (!hwnd_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) { stopAnimPacer(); return; }
-    const auto now = std::chrono::steady_clock::now();
-    const float dt = std::clamp(std::chrono::duration<float>(now - lastAnimTick_).count(), 0.0005f, 0.05f);
-    lastAnimTick_ = now;
-
+bool MainWindow::tickAnimation(const ui::FrameTime& ft) {
+    if (!hwnd_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) return false;
     const float eps = 0.35f / std::max(1.0f, dpiScale_);
-    const float blend = 1.0f - std::exp(-24.0f * dt);
-    bool keepRunning = false, railMoved = false;
 
     targetScrollY_ = std::clamp(targetScrollY_, 0.0f, maxScrollY_);
-    if (std::fabs(targetScrollY_ - scrollY_) > eps) {
-        scrollY_ += (targetScrollY_ - scrollY_) * blend;
-        if (std::fabs(targetScrollY_ - scrollY_) > eps) keepRunning = true;
-        else scrollY_ = targetScrollY_;
-    } else {
-        scrollY_ = targetScrollY_;
-    }
-
+    bool keepRunning = ui::stepSmoothValue(scrollY_, targetScrollY_, ft.dt, 24.0f, eps);
+    bool railMoved = false;
     if (!railDragging_) {
         targetHistoryScrollX_ = std::clamp(targetHistoryScrollX_, 0.0f, historyMaxScrollX_);
-        if (std::fabs(targetHistoryScrollX_ - historyScrollX_) > eps) {
-            historyScrollX_ += (targetHistoryScrollX_ - historyScrollX_) * blend;
-            railMoved = true;
-            if (std::fabs(targetHistoryScrollX_ - historyScrollX_) > eps) keepRunning = true;
-            else historyScrollX_ = targetHistoryScrollX_;
-        } else {
-            historyScrollX_ = targetHistoryScrollX_;
-        }
+        const float prevRail = historyScrollX_;
+        if (ui::stepSmoothValue(historyScrollX_, targetHistoryScrollX_, ft.dt, 24.0f, eps)) keepRunning = true;
+        railMoved = (historyScrollX_ != prevRail);
     }
-
-    if (speaker_.speaking) { speakPulse_ = std::fmod(speakPulse_ + dt * 2.5f, 1.0f); keepRunning = true; }
+    if (speaker_.speaking) { speakPulse_ = std::fmod(speakPulse_ + ft.dt * 2.5f, 1.0f); keepRunning = true; }
     else speakPulse_ = 0.0f;
 
     InvalidateRect(hwnd_, nullptr, FALSE);
     if (railMoved && !keepRunning) refreshHoverAtCursor();
-    if (!keepRunning) stopAnimPacer();
+    return keepRunning;
 }
 
 bool MainWindow::create(HINSTANCE hInst, const AppConfig& cfg, size_t totalDictEntries,
@@ -239,8 +208,8 @@ bool MainWindow::ensureWindowCreated() {
                             pos.x, pos.y, outer.cx, outer.cy, nullptr, nullptr, hInst_, this);
     if (!hwnd_) return false;
 
-    vsyncReady_ = vsyncPacer_.start(hwnd_, WM_APP_MAIN_VSYNC);
-    if (vsyncReady_) vsyncPacer_.updateTargetMonitor(hwnd_);
+    frameDriver_.attach(hwnd_, WM_APP_MAIN_VSYNC, kDeadlineTimerId);
+    frameDriver_.updateTargetMonitor();
     appIcons_.applyTo(hwnd_);
     chrome_.attach(hwnd_);
     syncHistoryPills();
@@ -252,9 +221,7 @@ bool MainWindow::ensureWindowCreated() {
 }
 
 void MainWindow::destroy() {
-    stopAnimPacer();
-    vsyncPacer_.shutdown();
-    vsyncReady_ = false;
+    frameDriver_.reset();
     cachedTips_ = {};
     surf_.releaseTargetOnly();
     if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
@@ -284,9 +251,9 @@ void MainWindow::showAndFocus() {
 }
 
 void MainWindow::hide() {
-    stopAnimPacer();
+    frameDriver_.cancelAnimation();
     syncPillDeleteRevealTimer(-1);
-    if (hwnd_) KillTimer(hwnd_, kTimerCopiedToast);
+    frameDriver_.disarmDeadline(kDeadlineCopiedToast);
     copiedToast_ = false;
     lastMouseClientPx_ = { -99999, -99999 };
     lastMouseX_ = lastMouseY_ = -1.0f;
@@ -388,12 +355,6 @@ void MainWindow::cancelPendingAiLoading() {
     if (!aiLoading_) return;
     aiLoading_ = false;
     ++activeReqId_;
-    const float eps = 0.35f / std::max(1.0f, dpiScale_);
-    if (!speaker_.speaking &&
-        std::fabs(targetScrollY_ - scrollY_) <= eps &&
-        std::fabs(targetHistoryScrollX_ - historyScrollX_) <= eps) {
-        stopAnimPacer();
-    }
     rebuildContentLayouts();
     if (hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_)) {
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -402,7 +363,7 @@ void MainWindow::cancelPendingAiLoading() {
 
 void MainWindow::setSpeaking(uint64_t gen, bool speaking) {
     if (speaker_.onTtsState(gen, speaking) && hwnd_ && IsWindowVisible(hwnd_)) {
-        if (speaker_.speaking) startAnimPacer();
+        if (speaker_.speaking) frameDriver_.requestAnimation();
         else speakPulse_ = 0.0f;
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -742,38 +703,33 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_SIZE:
             if (wParam == SIZE_MINIMIZED) {
-                stopAnimPacer();
+                frameDriver_.cancelAnimation();
                 syncPillDeleteRevealTimer(-1);
-                KillTimer(hwnd_, kTimerCopiedToast);
+                frameDriver_.disarmDeadline(kDeadlineCopiedToast);
                 copiedToast_ = false;
                 scrollY_ = targetScrollY_;
                 historyScrollX_ = targetHistoryScrollX_;
                 surf_.releaseBackBuffer();
                 return 0;
             }
-            if (speaker_.speaking) startAnimPacer();
+            if (speaker_.speaking) frameDriver_.requestAnimation();
             updateSearchEditFontAndLayout();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
         case WM_WINDOWPOSCHANGED: {
             const LRESULT res = DefWindowProcW(hwnd_, msg, wParam, lParam);
-            if (vsyncReady_ && lParam) {
-                const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
-                if ((wp->flags & SWP_NOMOVE) == 0) vsyncPacer_.updateTargetMonitor(hwnd_);
-            }
+            frameDriver_.handleWindowPosChanged(lParam);
             return res;
         }
 
         case WM_MOVE:
-            if (vsyncReady_) vsyncPacer_.updateTargetMonitor(hwnd_);
+            frameDriver_.updateTargetMonitor();
             return 0;
 
-        case WM_APP_MAIN_VSYNC: {
-            platform::win32::VsyncFramePacer::ScopedTickAck ack(vsyncPacer_);
-            tickAnimation();
+        case WM_APP_MAIN_VSYNC:
+            frameDriver_.handleVsync([this](const ui::FrameTime& ft) { return tickAnimation(ft); });
             return 0;
-        }
 
         case WM_DPICHANGED:
             ui::applyDpiChanged(hwnd_, wParam, lParam, dpiScale_, inDpiChange_,
@@ -820,7 +776,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (std::fabs(stepDip) > 0.01f) {
                     if (maxScrollY_ > 0.5f) sentenceHover_ = {};
                     targetScrollY_ = std::clamp(targetScrollY_ - stepDip, 0.0f, maxScrollY_);
-                    if (vsyncReady_) startAnimPacer();
+                    if (frameDriver_.isVsyncReady()) frameDriver_.requestAnimation();
                     else { scrollY_ = targetScrollY_; InvalidateRect(hwnd_, nullptr, FALSE); }
                 }
                 return 0;
@@ -857,24 +813,23 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_TIMER:
-            if (wParam == kTimerCopiedToast) {
-                KillTimer(hwnd_, kTimerCopiedToast);
-                if (copiedToast_) {
-                    copiedToast_ = false;
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                }
-                return 0;
-            }
-            if (wParam == kTimerPillDeleteReveal) {
-                KillTimer(hwnd_, kTimerPillDeleteReveal);
-                if (!railDragging_ && hoveredPillIdx_ >= 0 &&
-                    hoveredPillIdx_ < static_cast<int>(histPills_.size()) &&
-                    histPills_[static_cast<size_t>(hoveredPillIdx_)].id == pillRevealTargetId_) {
-                    pillDeleteRevealed_ = true;
-                    const auto& hp = histPills_[static_cast<size_t>(hoveredPillIdx_)];
-                    hoveredPillDelete_ = !hp.deleteRect.empty() && hp.deleteRect.contains(lastMouseX_, lastMouseY_);
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                }
+            if (frameDriver_.handleDeadlineTimer(wParam, [this](size_t slot) {
+                    if (slot == kDeadlineCopiedToast) {
+                        if (copiedToast_) {
+                            copiedToast_ = false;
+                            InvalidateRect(hwnd_, nullptr, FALSE);
+                        }
+                    } else if (slot == kDeadlinePillDeleteReveal) {
+                        if (!railDragging_ && hoveredPillIdx_ >= 0 &&
+                            hoveredPillIdx_ < static_cast<int>(histPills_.size()) &&
+                            histPills_[static_cast<size_t>(hoveredPillIdx_)].id == pillRevealTargetId_) {
+                            pillDeleteRevealed_ = true;
+                            const auto& hp = histPills_[static_cast<size_t>(hoveredPillIdx_)];
+                            hoveredPillDelete_ = !hp.deleteRect.empty() && hp.deleteRect.contains(lastMouseX_, lastMouseY_);
+                            InvalidateRect(hwnd_, nullptr, FALSE);
+                        }
+                    }
+                })) {
                 return 0;
             }
             break;
@@ -941,7 +896,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 activeEncounterSpeakerIdx_ = -1;
                 speaker_.clickWord((dict_.found && !dict_.headword.empty()) ? dict_.headword : currentQuery_,
                                    cbs_.onSpeak, activeSourceLang());
-                if (speaker_.speaking) startAnimPacer();
+                if (speaker_.speaking) frameDriver_.requestAnimation();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             } else if (ctrl == CtrlSentSpeaker) {
                 activeEncounterSpeakerIdx_ = -1;
@@ -956,8 +911,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!text.empty()) {
                     ui::copyUtf8ToClipboard(hwnd_, text);
                     copiedToast_ = true;
-                    copiedToastEndTick_ = GetTickCount64() + 1100ULL;
-                    SetTimer(hwnd_, kTimerCopiedToast, 1150, nullptr);
+                    frameDriver_.armDeadlineAfter(kDeadlineCopiedToast, 1100ULL);
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 }
             } else if (ctrl == CtrlLemmaChip && !dict_.lemma.empty()) {
@@ -997,7 +951,7 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         ? normalizeLanguageHintTag(cfg_.targetLanguage)
                         : encSrcLang;
                     speaker_.clickInlineWord(hit.speakText, cbs_.onSpeak, lang);
-                    if (speaker_.speaking) startAnimPacer();
+                    if (speaker_.speaking) frameDriver_.requestAnimation();
                     InvalidateRect(hwnd_, nullptr, FALSE);
                 }
             } else if (searchBoxRect_.contains(x, y) && searchEdit_) {
@@ -1022,12 +976,8 @@ LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_DESTROY:
-            stopAnimPacer();
-            vsyncPacer_.shutdown();
-            vsyncReady_ = false;
+            frameDriver_.reset();
             cachedTips_ = {};
-            KillTimer(hwnd_, kTimerCopiedToast);
-            KillTimer(hwnd_, kTimerPillDeleteReveal);
             if (searchEdit_) { RemoveWindowSubclass(searchEdit_, editSubProc, 1); searchEdit_ = nullptr; }
             tooltip_ = nullptr;
             return 0;

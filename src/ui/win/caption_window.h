@@ -4,6 +4,8 @@
 #include "common/config.h"
 #include "common/i18n.h"
 #include "common/types.h"
+#include "platform/win/pointer_watch_win.h"
+#include "platform/win/window_driver_win.h"
 #include "platform/win/win32_window_utils.h"
 #include "ui/caption_animator.h"
 #include "ui/caption_layout.h"
@@ -24,6 +26,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -94,7 +97,7 @@ public:
     bool isMinimized() const { return minimized_; }
     bool shouldKeepTopmost() const { return state_.shouldKeepTopmost(); }
     bool isTopmostApplied() const;
-    bool isAnimTimerRunning() const { return animTimerRunning_; }
+    bool isAnimTimerRunning() const { return frameDriver_.isAnimating(); }
     HWND hwnd() const { return hwnd_; }
     RectI windowScreenRect() const {
         return { winLeftPx_, winTopPx_, winLeftPx_ + winWPx_, winTopPx_ + winHPx_ };
@@ -156,14 +159,11 @@ private:
     };
 
     struct CachedStaticTextLayout {
-        std::string utf8;
-        float maxWidthDip = 0.0f;
-        int fontPt = 0;
-        UiLang uiLang = UiLang::En;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         float widthDip = 0.0f;
         float heightDip = 0.0f;
     };
+    using StaticTextMemoKey = std::tuple<std::string, int32_t, int, UiLang>;
 
     struct LineTextBlob {
         std::string utf8;
@@ -251,12 +251,14 @@ private:
         int transLineIdx = -1;
     };
 
-    static constexpr UINT_PTR kAnimTimerId         = 4201;
-    static constexpr UINT_PTR kLockHoverTimerId    = 4202;
-    static constexpr UINT_PTR kToolbarHoldTimerId  = 4204;
-    static constexpr UINT_PTR kCaretFadeTimerId    = 4205;
-    static constexpr UINT WM_APP_CAPTION_VSYNC     = WM_APP + 188;
+    static constexpr UINT_PTR kAnimTimerId          = 4201;
+    static constexpr UINT_PTR kDeadlineTimerId      = 4202;
+    static constexpr UINT WM_APP_CAPTION_VSYNC      = WM_APP + 188;
     static constexpr UINT WM_APP_CAPTION_METER_WAKE = WM_APP + 189;
+    enum DeadlineSlot : size_t {
+        kDeadlineToolbarHold = 0,
+        kDeadlineCaretFade = 1
+    };
 
     static void CALLBACK winEventHookProc(HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
                                           LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
@@ -291,7 +293,6 @@ private:
     void syncMeterWakeTarget();
     void syncMeterWakeTimer() { syncMeterWakeTarget(); }
     void armToolbarHoldTimerIfNeeded();
-    void cancelToolbarHoldTimer();
 
     DragKind hitTestResizeGripDip(float xDip, float yDip) const;
     LPCWSTR cursorForDragKind(DragKind kind) const;
@@ -315,7 +316,7 @@ private:
     void requestVsyncRepaint();
     void armCaretFadeTimerIfNeeded();
     void cancelCaretFadeTimer();
-    void tickAnimation();
+    bool tickAnimation(const ui::FrameTime& ft);
 
     HINSTANCE hInst_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -343,8 +344,7 @@ private:
     bool pendingResizeLayout_ = false;
     bool layoutDirty_ = false;
     bool singleFramePending_ = false;
-    bool caretFadeTimerArmed_ = false;
-    bool toolbarHoldTimerArmed_ = false;
+    bool lockHoverDirty_ = false;
     std::chrono::steady_clock::time_point showTime_;
 
     ui::CaptionControlHit hoveredControl_ = ui::CaptionControlHit::None;
@@ -363,8 +363,8 @@ private:
     ui::CaptionToolbarLabels labels_;
     ui::CaptionToolbarMeasure toolbarMeasure_;
     std::array<CachedStaticTextLayout, kTbSlotCount> toolbarLabelLayouts_;
-    CachedStaticTextLayout statusLayout_;
-    CachedStaticTextLayout errorTextLayout_;
+    ui::MemoCell<StaticTextMemoKey, CachedStaticTextLayout> statusLayout_;
+    ui::MemoCell<StaticTextMemoKey, CachedStaticTextLayout> errorTextLayout_;
     ui::CaptionErrorBannerContent errorBannerContent_;
     UiLang measuredToolbarLang_ = UiLang::En;
     int measuredToolbarFontPt_ = 0;
@@ -398,10 +398,8 @@ private:
     int builtFontSizePt_ = 0;
     UiLang builtUiLang_ = UiLang::En;
 
-    platform::win32::VsyncFramePacer vsyncPacer_;
-    bool vsyncReady_ = false;
-    bool animTimerRunning_ = false;
-    std::chrono::steady_clock::time_point lastTick_;
+    platform::win32::WindowFrameDriver frameDriver_;
+    platform::win32::Win32BackgroundPointerWatch lockPointerWatch_;
     HWINEVENTHOOK fgEventHook_ = nullptr;
     FocalPointTelemetry telemetry_;
 };

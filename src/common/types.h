@@ -209,6 +209,7 @@ struct DictEntry {
 struct TextSpan {
     size_t start = 0;   // UTF-16 code unit offset (or byte offset before conversion)
     size_t length = 0;
+    bool operator==(const TextSpan& o) const { return start == o.start && length == o.length; }
 };
 
 struct HighlightedText {
@@ -219,6 +220,9 @@ struct HighlightedText {
 struct WordAlignment {
     std::vector<TextSpan> sourceSpans;      // Byte spans in sentence.text
     std::vector<TextSpan> translationSpans; // Byte spans in translation.text
+    bool operator==(const WordAlignment& o) const {
+        return sourceSpans == o.sourceSpans && translationSpans == o.translationSpans;
+    }
 };
 
 struct AiExplainResult {

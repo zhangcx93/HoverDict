@@ -107,6 +107,7 @@ public:
                    bool preserveCapacity = false);
     bool endDrawAndBlit(HDC targetDc, int wPx, int hPx);
     bool endDrawToLayeredWindow(HWND hwnd, POINT ptDst, BYTE constAlpha);
+    bool presentLayeredAlphaOnly(HWND hwnd, BYTE constAlpha) const;
     const UiBrushes& brushes(const UiPalette& pal, bool dark);
     const UiBrushes& brushes(bool dark) { return brushes(getPalette(dark), dark); }
 

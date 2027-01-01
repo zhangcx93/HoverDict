@@ -30,6 +30,7 @@
 #import <Foundation/Foundation.h>
 
 #include <signal.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -346,8 +347,12 @@ public:
     bool hasInteractivePermissionUiOpen() const {
         return onboarding_.isOpen() || mainWnd_.isVisible() || settings_.isOpen();
     }
-    bool needsPeriodicIdleTimer() const {
-        return services_.hasLoadedLocalRuntimes() || tts_.isLocalRuntimeRunning();
+    uint64_t nextIdleUnloadDeadlineMs() const {
+        const uint64_t now = platform::monotonicMs();
+        uint64_t earliest = services_.nextIdleUnloadDeadlineMs(cfg_, now);
+        const uint64_t ttsDl = tts_.nextLocalIdleUnloadDeadlineMs(now);
+        if (ttsDl != 0 && (earliest == 0 || ttsDl < earliest)) earliest = ttsDl;
+        return earliest;
     }
 
     bool onDockReopen(bool /*hasVisibleWindows*/) {
@@ -1181,7 +1186,7 @@ static NSImage* buildMenuBarTemplateIcon() {
 @interface HoverDictAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, strong) NSStatusItem* statusItem;
 @property (nonatomic, strong) NSTimer* healthTimer;
-@property (nonatomic, assign) NSTimeInterval healthIntervalSec;
+@property (nonatomic, assign) uint64_t healthScheduleKey;
 @property (nonatomic, strong) dispatch_source_t sigtermSource;
 @property (nonatomic, strong) dispatch_source_t sigintSource;
 @property (nonatomic, assign) hoverdict::MacHoverDictController* controller;
@@ -1217,49 +1222,41 @@ static NSImage* buildMenuBarTemplateIcon() {
 }
 
 - (void)scheduleAdaptiveHealthTimer {
-    NSTimeInterval desiredInterval = 0.0;
-    NSTimeInterval desiredTolerance = 0.0;
+    NSTimeInterval delaySec = 0.0, tolerance = 0.0;
+    BOOL repeats = NO;
+    uint64_t scheduleKey = 0;
     if (self.controller != nullptr) {
         if (!self.controller->isHotkeysStarted()) {
-            // Poll every 3s (1s tolerance) ONLY while an interactive permission UI window is open;
-            // otherwise stay completely dormant until applicationDidBecomeActive: or window open.
             if (self.controller->hasInteractivePermissionUiOpen()) {
-                desiredInterval = 3.0;
-                desiredTolerance = 1.0;
+                delaySec = 3.0; tolerance = 1.0; repeats = YES; scheduleKey = 1;
             }
-        } else if (self.controller->needsPeriodicIdleTimer()) {
-            // Once CGEventTap is active, run the 60s (15s tolerance) idle-unload timer strictly
-            // while a local runtime (llama-server / Speech / Local TTS) is loaded -> 0 wakeups/hour at idle!
-            desiredInterval = 60.0;
-            desiredTolerance = 15.0;
+        } else if (const uint64_t dl = self.controller->nextIdleUnloadDeadlineMs(); dl != 0) {
+            const uint64_t nowMs = hoverdict::platform::monotonicMs();
+            const uint64_t targetMs = std::max<uint64_t>(nowMs + 1000ULL, dl + 250ULL);
+            delaySec = static_cast<NSTimeInterval>(targetMs - nowMs) / 1000.0;
+            tolerance = std::min<NSTimeInterval>(15.0, delaySec * 0.1);
+            scheduleKey = dl + 2ULL;
         }
     }
-
-    if (desiredInterval <= 0.0) {
-        if (self.healthTimer) {
-            [self.healthTimer invalidate];
-            self.healthTimer = nil;
-        }
-        self.healthIntervalSec = 0.0;
+    if (scheduleKey == 0) {
+        [self.healthTimer invalidate]; self.healthTimer = nil; self.healthScheduleKey = 0;
         return;
     }
-    if (self.healthTimer && self.healthIntervalSec == desiredInterval) return;
-
-    if (self.healthTimer) {
-        [self.healthTimer invalidate];
-        self.healthTimer = nil;
-    }
-    self.healthIntervalSec = desiredInterval;
+    if (self.healthTimer && self.healthScheduleKey == scheduleKey) return;
+    [self.healthTimer invalidate]; self.healthTimer = nil;
+    self.healthScheduleKey = scheduleKey;
 
     HoverDictAppDelegate* __weak weakSelf = self;
-    NSTimer* timer = [NSTimer scheduledTimerWithTimeInterval:desiredInterval repeats:YES block:^(NSTimer* /*t*/) {
+    NSTimer* timer = [NSTimer scheduledTimerWithTimeInterval:delaySec repeats:repeats block:^(NSTimer* /*t*/) {
         HoverDictAppDelegate* strongSelf = weakSelf;
-        if (strongSelf && strongSelf.controller) {
+        if (!strongSelf) return;
+        if (!repeats) { strongSelf.healthTimer = nil; strongSelf.healthScheduleKey = 0; }
+        if (strongSelf.controller) {
             strongSelf.controller->onPeriodicHealthCheck();
             [strongSelf scheduleAdaptiveHealthTimer];
         }
     }];
-    timer.tolerance = desiredTolerance;
+    timer.tolerance = tolerance;
     self.healthTimer = timer;
 }
 

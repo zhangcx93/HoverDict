@@ -8,6 +8,7 @@
 #include "common/updater.h"
 #include "dict/dict_downloader.h"
 #include "platform/platform.h"
+#include "platform/win/window_driver_win.h"
 #include "platform/win/win32_window_utils.h"
 #include "ui/win/d2d_widgets.h"
 #include "ui/win/settings/settings_widgets.h"
@@ -203,10 +204,7 @@ private:
     void updateCloudApiKeyCue();
     void destroyEditControls();
     void relayoutAndRepaint();
-    void startAnimPacer();
-    void stopAnimPacer();
-    void tickAnimation();
-    void requestHoverRepaint();
+    bool tickAnimation(const ui::FrameTime& ft);
     void releaseIdleResources();
     void openModelLibraryDialog();
     void onModelsChangedFromLibrary(const std::string& deletedModelId);
@@ -333,7 +331,7 @@ private:
     uint64_t modelObsToken_ = 0;
     uint64_t dictObsToken_ = 0;
     uint64_t updateObsToken_ = 0;
-    uint64_t asyncReqGen_ = 0;
+    LatestCancelSlot aiTestSlot_;
     std::shared_ptr<settings_ui::AsyncMailbox<AsyncMsg>> mailbox_;
     settings_ui::JoinableTaskGroup asyncTasks_;
 
@@ -409,11 +407,7 @@ private:
     float dpiScale_ = 1.0f, clientW_ = 940.0f, clientH_ = 672.0f, sidebarW_ = 204.0f;
     float scrollY_ = 0.0f, targetScrollY_ = 0.0f, maxScrollY_ = 0.0f, bodyContentH_ = 0.0f;
     POINT lastMouseClientPx_{ -99999, -99999 };
-    platform::win32::VsyncFramePacer vsyncPacer_;
-    bool vsyncReady_ = false;
-    bool animRunning_ = false;
-    bool hoverPaintPending_ = false;
-    std::chrono::steady_clock::time_point lastAnimTick_{};
+    platform::win32::WindowFrameDriver frameDriver_;
 
     std::vector<ClickTarget> targets_;
     int hoveredTargetIdx_ = -1;

@@ -8,6 +8,7 @@
 #include "caption/caption_translator.h"
 #include "caption/caption_types.h"
 #include "caption/vad_chunker.h"
+#include "common/cancel_signal.h"
 #include "common/types.h"
 
 #include <atomic>
@@ -114,7 +115,6 @@ private:
         uint64_t epoch = 0;
     };
 
-    void rotateQueueEpochLocked();
     void resetQueueSession(uint64_t newGen, bool keepSessionActive);
     bool isChunkEpochCurrent(uint64_t gen, uint64_t epoch) const;
     void spawnSlotLocked(size_t idx);
@@ -137,7 +137,7 @@ private:
     std::deque<QueuedAudioChunk> chunkQueue_;
     uint64_t activeQueueGen_ = 0;
     uint64_t queueEpoch_ = 1;
-    std::shared_ptr<std::atomic<bool>> decodeCancel_;
+    LatestCancelSlot decodeCancel_;
     bool workerExit_ = false;
     bool sessionActive_ = false;
     bool slotLive_[2]{ false, false };

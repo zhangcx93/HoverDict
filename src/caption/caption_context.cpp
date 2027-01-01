@@ -2,6 +2,7 @@
 #include "ai/ai_chat_transport.h"
 #include "ai/model_manager.h"
 #include "caption/caption_translator.h"
+#include "common/cancel_signal.h"
 #include "common/log.h"
 #include "common/utf8.h"
 #include "platform/display.h"
@@ -50,17 +51,15 @@ bool isUsableContextReasonerConfig(const AppConfig& cfg,
 
 } // namespace
 
-CaptionContextAccumulator::CaptionContextAccumulator() {
-    cancelFlag_ = std::make_shared<std::atomic<bool>>(false);
-}
+CaptionContextAccumulator::CaptionContextAccumulator() = default;
 
 CaptionContextAccumulator::~CaptionContextAccumulator() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         exit_ = true;
         active_ = paused_ = false;
-        if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
     }
+    cancelSlot_.cancel();
     cv_.notify_all();
     shutdownBlocking();
     if (worker_.joinable()) worker_.join();
@@ -96,9 +95,12 @@ void CaptionContextAccumulator::setOnWorkerRetired(std::function<void()> fn) {
 
 void CaptionContextAccumulator::shutdownBlocking() {
     {
-        std::unique_lock<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> lk(mu_);
         active_ = paused_ = false;
-        if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
+    }
+    cancelSlot_.cancel();
+    {
+        std::unique_lock<std::mutex> lk(mu_);
         cv_.notify_all();
         retiredCv_.wait(lk, [&]() { return !workerRunning_; });
     }
@@ -129,10 +131,9 @@ void CaptionContextAccumulator::resetWarmupTrackingLocked(uint64_t now, bool cle
 
 void CaptionContextAccumulator::startSession(uint64_t sessionGen, const AppConfig& cfg, AudioCaptureSource source) {
     const uint64_t now = platform::monotonicMs();
+    cancelSlot_.restart();
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
-        cancelFlag_ = std::make_shared<std::atomic<bool>>(false);
         sessionGen_ = sessionGen;
         cfgSnap_ = cfg;
         source_ = source;
@@ -150,25 +151,29 @@ void CaptionContextAccumulator::stopSession(uint64_t newSessionGen) {
         std::lock_guard<std::mutex> lk(mu_);
         active_ = paused_ = false;
         sessionGen_ = newSessionGen;
-        if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
         ctx_ = CaptionSessionContext{};
         lastSentFrameSig_ = CaptionFrameLumaSig{};
         lastWindowCtx_ = ScreenContext{};
     }
+    cancelSlot_.cancel();
     cv_.notify_all();
 }
 
 void CaptionContextAccumulator::setPaused(bool paused) {
     const uint64_t now = platform::monotonicMs();
+    if (!paused) {
+        { std::lock_guard<std::mutex> lk(mu_); if (!active_ || !paused_) return; }
+        cancelSlot_.restart();
+    }
+    bool didPause = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!active_ || paused_ == paused) return;
         paused_ = paused;
         if (paused) {
             pausedAtMs_ = now;
-            if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
+            didPause = true;
         } else {
-            cancelFlag_ = std::make_shared<std::atomic<bool>>(false);
             if (pausedAtMs_ != 0 && now >= pausedAtMs_ && (now - pausedAtMs_) >= policy_.resumeRefreshPauseMs) {
                 resetWarmupTrackingLocked(now, false, false, true);
             }
@@ -176,28 +181,30 @@ void CaptionContextAccumulator::setPaused(bool paused) {
             ensureWorkerStartedLocked();
         }
     }
+    if (didPause) cancelSlot_.cancel();
     cv_.notify_one();
 }
 
 void CaptionContextAccumulator::setSource(AudioCaptureSource source) {
     const uint64_t now = platform::monotonicMs();
+    bool restartCancel = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (source_ == source) return;
         source_ = source;
         if (active_) {
-            if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
-            cancelFlag_ = std::make_shared<std::atomic<bool>>(false);
+            restartCancel = true;
             resetWarmupTrackingLocked(now, true, true, true);
             segmentsAtLastRefresh_ = totalFinalizedSegments_;
         }
     }
+    if (restartCancel) cancelSlot_.restart();
     cv_.notify_one();
 }
 
 void CaptionContextAccumulator::updateConfig(const AppConfig& cfg) {
     const uint64_t now = platform::monotonicMs();
-    bool shouldWake = false;
+    bool shouldWake = false, restartCancel = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         const AppConfig& prev = cfgSnap_;
@@ -217,8 +224,7 @@ void CaptionContextAccumulator::updateConfig(const AppConfig& cfg) {
             retryNotBeforeMs_ = 0;
             consecutiveFailures_ = 0;
             if (active_) {
-                if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
-                cancelFlag_ = std::make_shared<std::atomic<bool>>(false);
+                restartCancel = true;
                 resetWarmupTrackingLocked(now, true, false, true);
                 segmentsAtLastRefresh_ = totalFinalizedSegments_;
                 ensureWorkerStartedLocked();
@@ -234,15 +240,15 @@ void CaptionContextAccumulator::updateConfig(const AppConfig& cfg) {
             lastSentFrameSig_ = CaptionFrameLumaSig{};
         }
     }
+    if (restartCancel) cancelSlot_.restart();
     if (shouldWake) cv_.notify_one();
 }
 
 void CaptionContextAccumulator::clearContext() {
     const uint64_t now = platform::monotonicMs();
+    cancelSlot_.restart();
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (cancelFlag_) cancelFlag_->store(true, std::memory_order_release);
-        cancelFlag_ = std::make_shared<std::atomic<bool>>(false);
         totalFinalizedSegments_ = segmentsAtLastRefresh_ = 0;
         resetWarmupTrackingLocked(now, true, true, true);
     }
@@ -422,7 +428,7 @@ void CaptionContextAccumulator::workerLoop() {
                     gen = sessionGen_; segsSnapshot = totalFinalizedSegments_; lastRefreshSnap = lastRefreshMs_;
                     cfg = cfgSnap_; src = source_; pol = policy_;
                     prevCtx = ctx_; lastSig = lastSentFrameSig_; prevWinCtx = lastWindowCtx_;
-                    cancel = cancelFlag_; prepLocal = prepareLocalLlm_;
+                    cancel = cancelSlot_.currentFlag(); prepLocal = prepareLocalLlm_;
                     getDialogue = getRecentDialogue_; isLocalBusy = isLocalBusy_; onUpdated = onContextUpdated_;
                     break;
                 }

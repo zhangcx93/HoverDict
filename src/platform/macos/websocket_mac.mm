@@ -454,8 +454,7 @@ struct WebSocketClient::Impl {
                         break;
                     }
                     const uint64_t remMs = deadline - now;
-                    const uint64_t waitMs = cancelFlag ? std::min<uint64_t>(remMs, 100ULL) : remMs;
-                    st->openCv.wait_for(lk, std::chrono::milliseconds(waitMs));
+                    st->openCv.wait_for(lk, std::chrono::milliseconds(remMs));
                 }
                 if (st->openResolved) {
                     ok = st->openOk;

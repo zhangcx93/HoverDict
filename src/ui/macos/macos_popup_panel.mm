@@ -434,7 +434,8 @@ struct MacPopupPresenter::Impl {
     // Speaker & toast state
     SpeakerController speaker;
     bool copiedToastActive = false;
-    uint64_t copiedToastUntilMs = 0;
+    uint64_t copiedToastGen = 0;
+    std::shared_ptr<std::atomic<bool>> aliveToken = std::make_shared<std::atomic<bool>>(true);
 
     // Placement & smooth height animation state
     PopupPlacement placement{};
@@ -1066,11 +1067,11 @@ struct MacPopupPresenter::Impl {
     }
 
     void ensureAnimTimer() {
-        // aiPending shimmer, loading dot, and streaming caret run on GPU CABasicAnimation layers
-        // (zero CADisplayLink CPU wakeups while waiting for LLM TTFB).
+        // aiPending shimmer/dot/caret run on GPU CABasicAnimation layers and copiedToastActive uses
+        // a single one-shot deadline timer (zero CADisplayLink CPU wakeups while static or awaiting TTFB).
         const bool needTimer = visible && (heightAnimating || streamingHeightLerp || paraLayoutDirty ||
                                            aiRevealProgress < 0.999f || isAnyReelAnimating() ||
-                                           speaker.speaking || copiedToastActive);
+                                           speaker.speaking);
         if (needTimer) {
             if (!animPacer.isRunning()) {
                 lastTickSec = CACurrentMediaTime();
@@ -1105,7 +1106,6 @@ struct MacPopupPresenter::Impl {
             return;
         }
         const CFTimeInterval nowSec = CACurrentMediaTime();
-        const uint64_t nowMs = platform::monotonicMs();
         const float dt = std::clamp(static_cast<float>(nowSec - lastTickSec), 0.0005f, 0.1f);
         lastTickSec = nowSec;
 
@@ -1120,10 +1120,6 @@ struct MacPopupPresenter::Impl {
             speakPulse = std::fmod(speakPulse + dt * 1.45f, 1.0f);
             if (speaker.isWordPulsing()) pulseWordSpeakerOnly = true;
             if (speaker.isSentencePulsing()) pulseSentenceSpeakerOnly = true;
-        }
-        if (copiedToastActive && nowMs >= copiedToastUntilMs) {
-            copiedToastActive = false;
-            headerChanged = true;
         }
         if (aiRevealProgress < 1.0f) {
             float t = static_cast<float>((nowSec - aiRevealStartSec) / 0.220);
@@ -2457,8 +2453,15 @@ struct MacPopupPresenter::Impl {
         [pb clearContents];
         [pb setString:macui::nsFromUtf8(text) forType:NSPasteboardTypeString];
         copiedToastActive = true;
-        copiedToastUntilMs = platform::monotonicMs() + 1400;
-        ensureAnimTimer();
+        const uint64_t gen = ++copiedToastGen;
+        auto alive = aliveToken;
+        Impl* raw = this;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(1.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!alive->load(std::memory_order_acquire) || raw->copiedToastGen != gen) return;
+            raw->copiedToastActive = false;
+            if (raw->visible && raw->headerView) [raw->headerView setNeedsDisplay:YES];
+        });
         if (headerView) [headerView setNeedsDisplay:YES];
     }
 
@@ -2905,6 +2908,7 @@ namespace hoverdict {
 
 MacPopupPresenter::MacPopupPresenter() : impl_(std::make_unique<Impl>()) {}
 MacPopupPresenter::~MacPopupPresenter() {
+    if (impl_) impl_->aliveToken->store(false, std::memory_order_release);
     if (impl_ && impl_->scrollObserver) {
         [[NSNotificationCenter defaultCenter] removeObserver:impl_->scrollObserver];
         [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:impl_->scrollObserver];
@@ -2946,6 +2950,7 @@ void MacPopupPresenter::showOffline(uint64_t requestId, const DictEntry& entry, 
         impl_->viewingLemma = false;
         impl_->expandedBlocks.clear();
         impl_->copiedToastActive = false;
+        ++impl_->copiedToastGen;
         impl_->paraLayoutDirty = false;
         impl_->uiLang = resolveUiLanguage(cfg.uiLanguage);
         impl_->targetLang = cfg.targetLanguage;
@@ -3006,6 +3011,7 @@ void MacPopupPresenter::showVisionFallbackPending(uint64_t requestId, const Capt
         impl_->viewingLemma = false;
         impl_->expandedBlocks.clear();
         impl_->copiedToastActive = false;
+        ++impl_->copiedToastGen;
         impl_->paraLayoutDirty = false;
         impl_->uiLang = resolveUiLanguage(cfg.uiLanguage);
         impl_->targetLang = cfg.targetLanguage;
@@ -3247,6 +3253,7 @@ void MacPopupPresenter::showParagraphPending(uint64_t requestId, const RectI& re
         impl_->visionFallbackPending = false;
         impl_->pinned = false;
         impl_->copiedToastActive = false;
+        ++impl_->copiedToastGen;
         impl_->paraLayoutDirty = false;
         impl_->uiLang = resolveUiLanguage(cfg.uiLanguage);
         impl_->targetLang = cfg.targetLanguage;
@@ -3356,6 +3363,8 @@ void MacPopupPresenter::hide() {
         impl_->visible = false;
         impl_->initializingShow = false;
         impl_->pinned = false;
+        impl_->copiedToastActive = false;
+        ++impl_->copiedToastGen;
         impl_->aiPending = false;
         impl_->paraLayoutDirty = false;
         impl_->heightAnimating = false;

@@ -212,7 +212,7 @@ void RealtimeCaptionSession::start(const RealtimeSessionConfig& cfg, RealtimeCap
 }
 
 void RealtimeCaptionSession::stop() {
-    stopRequested_.store(true, std::memory_order_release);
+    signalCancel(stopRequested_);
     signalCancel(connectCancel_);
     running_.store(false, std::memory_order_release);
     connected_.store(false, std::memory_order_release);

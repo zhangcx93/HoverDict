@@ -32,7 +32,7 @@ public:
     // Releases an idle IDXGIOutputDuplication session when unused for `idleMs` so DWM can re-enable
     // Multi-Plane Overlay (MPO) hardware video presentation and avoid continuous desktop duplication.
     void releaseIdleDuplicator(uint64_t idleMs);
-    bool hasActiveDuplicator() const;
+    uint64_t nextIdleReleaseDeadlineMs(uint64_t idleMs, bool deferDuplicatorRelease = false) const;
 
     // Event-driven notification fired (outside `mu_`) whenever `duplication_` transitions from nullptr to non-null.
     void setDuplicatorActivatedCallback(std::function<void()> cb);
